@@ -208,8 +208,11 @@ impl Render for InstallingZedModal {
 }
 
 fn should_offer_to_move(app_path: &Path) -> bool {
-    app_path.starts_with(Path::new("/Volumes"))
-        || app_path.to_string_lossy().contains("/AppTranslocation/")
+    app_path
+        .extension()
+        .is_some_and(|extension| extension == "app")
+        && (app_path.starts_with(Path::new("/Volumes"))
+            || app_path.to_string_lossy().contains("/AppTranslocation/"))
 }
 
 async fn move_to_applications(app_path: &Path, cx: &mut AsyncWindowContext) -> Result<()> {

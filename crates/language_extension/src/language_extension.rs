@@ -1,4 +1,5 @@
 mod extension_lsp_adapter;
+mod language_icons;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,6 +11,9 @@ use language::{
     ExtensionLanguagesUpdateOutcome, LanguageName, LanguageRegistration, LanguageRegistry,
 };
 use project::LspStore;
+use theme::ThemeRegistry;
+
+use crate::language_icons::LanguageIconProxy;
 
 #[derive(Clone)]
 pub enum LspAccess {
@@ -30,6 +34,14 @@ pub fn init(
     extension_host_proxy.register_grammar_proxy(language_server_registry_proxy.clone());
     extension_host_proxy.register_language_proxy(language_server_registry_proxy.clone());
     extension_host_proxy.register_language_server_proxy(language_server_registry_proxy);
+}
+
+/// Shows the icons that extensions give to their languages.
+pub fn init_language_icons(
+    extension_host_proxy: &ExtensionHostProxy,
+    theme_registry: Arc<ThemeRegistry>,
+) {
+    extension_host_proxy.register_language_icon_proxy(LanguageIconProxy { theme_registry });
 }
 
 #[derive(Clone)]

@@ -583,6 +583,7 @@ pub struct RecentProjectsDelegate {
     render_paths: bool,
     create_new_window: bool,
     keeps_selection: bool,
+    has_query: bool,
     focus_handle: FocusHandle,
     style: ProjectPickerStyle,
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -604,6 +605,7 @@ impl RecentProjectsDelegate {
             create_new_window,
             render_paths,
             keeps_selection: false,
+            has_query: false,
             focus_handle,
             style,
             actions_menu_handle: PopoverMenuHandle::default(),
@@ -656,7 +658,14 @@ impl PickerDelegate for RecentProjectsDelegate {
         _: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> gpui::Task<()> {
+        if self.workspaces.is_empty() {
+            self.matches.clear();
+            self.selected_index = 0;
+            return Task::ready(());
+        }
+
         let query = query.trim_start();
+        self.has_query = !query.is_empty();
         let current_workspace_id = self
             .workspace
             .upgrade()
@@ -712,6 +721,8 @@ impl PickerDelegate for RecentProjectsDelegate {
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
         let text = if self.workspaces.is_empty() {
             "Recently opened projects will show up here".into()
+        } else if !self.has_query {
+            "No other recent projects".into()
         } else {
             "No matches".into()
         };

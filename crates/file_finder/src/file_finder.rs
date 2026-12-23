@@ -1981,7 +1981,15 @@ impl PickerDelegate for FileFinderDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Search project files...".into()
+        "Search project files…".into()
+    }
+
+    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        Some(if self.latest_search_query.is_none() {
+            "Type to find a file. Recently opened files show up here.".into()
+        } else {
+            "No matches".into()
+        })
     }
 
     fn searchbar_trailer(

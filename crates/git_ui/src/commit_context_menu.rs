@@ -11,7 +11,7 @@ use gpui::{
 use project::{GIT_COMMAND_TASK_TAG, git_store::Repository};
 
 use task::{TaskContext, TaskVariables, VariableName};
-use ui::{ContextMenu, ContextMenuEntry, prelude::*};
+use ui::{ContextMenu, prelude::*};
 use workspace::Workspace;
 
 actions!(
@@ -119,11 +119,7 @@ pub(crate) fn commit_context_menu(
                     let copy_tag_label = "Copy Tag";
 
                     match tag_names.as_slice() {
-                        [] => menu.item(
-                            ContextMenuEntry::new(copy_tag_label)
-                                .action(CopyCommitTag.boxed_clone())
-                                .disabled(true),
-                        ),
+                        [] => menu,
                         [tag_name] => {
                             let tag_name = tag_name.clone();
                             let label = format!("{copy_tag_label}: {tag_name}");
@@ -168,14 +164,10 @@ pub(crate) fn commit_context_menu(
                 None => add_commit_entries(menu, sha, &git, cx),
             })
             .map(|mut menu| {
-                menu = menu.separator().header("Custom Commands");
-
                 if git_tasks.is_empty() {
-                    return menu.action(
-                        "Edit tasks.json…",
-                        flycode_actions::OpenProjectTasks.boxed_clone(),
-                    );
+                    return menu;
                 }
+                menu = menu.separator().header("Custom Commands");
 
                 for (task_source_kind, resolved_task) in git_tasks {
                     let label = resolved_task.display_label().to_string();

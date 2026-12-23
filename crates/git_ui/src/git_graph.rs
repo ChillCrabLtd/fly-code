@@ -79,6 +79,8 @@ const LINE_WIDTH: Pixels = px(2.0);
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
 const COMMIT_TAG_LIST_WIDTH_IN_REMS: Rems = rems(10.);
 const COLUMN_COUNT: usize = 4;
+/// Below this width, the view leaves out labels and columns that would not fit.
+const COMPACT_WIDTH: Pixels = px(620.);
 const COLUMN_LABELS: [&str; COLUMN_COUNT] = ["Description", "Author", "Commit", "Date"];
 /// How much of the first column the graph can take from the descriptions.
 const MAX_GRAPH_FRACTION: f32 = 0.6;
@@ -306,7 +308,6 @@ actions!(
         /// Shows the commits.
         ShowAllCommits,
         /// Shows or hides the list of branches, tags, stashes, worktrees and submodules.
-        ToggleRefsSidebar,
         /// Shows or hides commits that no branch or tag leads to anymore, to restore them.
         ToggleLostCommits,
     ]
@@ -1096,14 +1097,10 @@ impl RefMenuEntry {
             menu = git_ref.add_menu_entries(menu, git, cx);
         }
 
-        menu = menu.separator().header("Custom Commands");
-
         if self.git_tasks.is_empty() {
-            return menu.action(
-                "Edit tasks.json…",
-                flycode_actions::OpenProjectTasks.boxed_clone(),
-            );
+            return menu;
         }
+        menu = menu.separator().header("Custom Commands");
 
         for (task_source_kind, resolved_task) in self.git_tasks {
             let label = resolved_task.display_label().to_string();
@@ -1137,6 +1134,8 @@ pub struct GitGraph {
     /// Per-column visibility mask owned by the view (not the resize state) so columns can be
     /// hidden regardless of whether the table is resizable. `true` means the column is hidden.
     column_visibility: TableRow<bool>,
+    /// Whether the view is too narrow for all columns and for labels in the toolbar.
+    is_compact: bool,
     selected_entry_idx: Option<usize>,
     selected_commit_sha: Option<Oid>,
     hovered_entry_idx: Option<usize>,
@@ -1224,6 +1223,42 @@ impl GitGraph {
         matches!(self.log_source, LogSource::Path(_))
     }
 
+    /// Returns which columns are not shown: those the user hid, and in a narrow view also the
+    /// author and the hash, as long as another column is left.
+    fn hidden_columns(&self) -> TableRow<bool> {
+        let mut hidden = self.column_visibility.clone();
+        if self.is_compact && (self.is_column_visible(0) || self.is_column_visible(3)) {
+            hidden.as_mut_slice()[1] = true;
+            hidden.as_mut_slice()[2] = true;
+        }
+        hidden
+    }
+
+    /// Follows the width of the view to switch between the full and the compact layout.
+    fn track_width(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let is_compact = bounds.size.width < COMPACT_WIDTH;
+                let has_changed = this
+                    .read_with(cx, |this, _| this.is_compact != is_compact)
+                    .unwrap_or(false);
+                if has_changed {
+                    window.defer(cx, move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.is_compact = is_compact;
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
     fn is_column_visible(&self, col_idx: usize) -> bool {
         !self
             .column_visibility
@@ -1286,9 +1321,9 @@ impl GitGraph {
             .column_widths
             .read(cx)
             .preview_fractions(window.rem_size());
-        let fractions = redistribute_hidden_fractions(&raw, Some(&self.column_visibility));
+        let fractions = redistribute_hidden_fractions(&raw, Some(&self.hidden_columns()));
         std::array::from_fn(|column| {
-            if self.is_column_visible(column) {
+            if !self.hidden_columns().as_slice()[column] {
                 fractions[column]
             } else {
                 0.0
@@ -1389,6 +1424,7 @@ impl GitGraph {
             table_interaction_state,
             column_widths,
             column_visibility,
+            is_compact: false,
             selected_entry_idx: None,
             selected_commit_sha: None,
             hovered_entry_idx: None,
@@ -2875,38 +2911,6 @@ impl GitGraph {
     }
 
     /// Whether the panel with the branches is open.
-    fn is_sidebar_open(&self, cx: &App) -> bool {
-        self.workspace.upgrade().is_some_and(|workspace| {
-            let workspace = workspace.read(cx);
-            let panel = workspace.panel::<GitPanel>(cx);
-            let visible = workspace.left_dock().read(cx).visible_panel();
-            panel
-                .zip(visible)
-                .is_some_and(|(panel, visible)| panel.entity_id() == visible.panel_id())
-        })
-    }
-
-    fn toggle_refs_sidebar(
-        &mut self,
-        _: &ToggleRefsSidebar,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let is_open = self.is_sidebar_open(cx);
-        let workspace = self.workspace.clone();
-        window.defer(cx, move |window, cx| {
-            workspace
-                .update(cx, |workspace, cx| {
-                    if is_open {
-                        workspace.close_panel::<GitPanel>(window, cx);
-                    } else {
-                        workspace.open_panel::<GitPanel>(window, cx);
-                    }
-                })
-                .log_err();
-        });
-    }
-
     /// Shows or hides the commits that no branch or tag leads to anymore.
     fn toggle_lost_commits(
         &mut self,
@@ -3033,19 +3037,21 @@ impl GitGraph {
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .child(
-                                Label::new(format!(
-                                    "{}/{}",
-                                    self.search_state
-                                        .selected_index
-                                        .map(|index| index + 1)
-                                        .unwrap_or(0),
-                                    self.search_state.matches.len()
-                                ))
-                                .size(LabelSize::Small)
-                                .when(self.search_state.matches.is_empty(), |this| {
-                                    this.color(Color::Disabled)
-                                }),
+                            .when(
+                                matches!(self.search_state.state, QueryState::Confirmed(_)),
+                                |this| {
+                                    this.child(match self.search_state.selected_index {
+                                        Some(index) => Label::new(format!(
+                                            "{}/{}",
+                                            index + 1,
+                                            self.search_state.matches.len()
+                                        ))
+                                        .size(LabelSize::Small),
+                                        None => Label::new("No results")
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    })
+                                },
                             )
                             .when(
                                 matches!(
@@ -3467,7 +3473,7 @@ impl GitGraph {
             .width_config(ColumnWidthConfig::explicit(
                 fractions.map(DefiniteLength::Fraction).to_vec(),
             ))
-            .column_filter(self.column_visibility.clone())
+            .column_filter(self.hidden_columns())
             .map_row(move |(index, row), _, cx| {
                 let is_highlighted =
                     selected_entry_idx == Some(index) || context_menu_target_index == Some(index);
@@ -3559,7 +3565,7 @@ impl GitGraph {
             })
             .child(render_redistributable_columns_resize_handles(
                 &self.column_widths,
-                Some(&self.column_visibility),
+                Some(&self.hidden_columns()),
                 false,
                 window,
                 cx,
@@ -3567,7 +3573,7 @@ impl GitGraph {
         bind_redistributable_columns(
             list,
             self.column_widths.clone(),
-            Some(self.column_visibility.clone()),
+            Some(self.hidden_columns()),
         )
     }
 
@@ -3678,9 +3684,10 @@ impl Render for GitGraph {
             .key_context("GitGraph")
             .track_focus(&self.focus_handle)
             .size_full()
+            .relative()
             .bg(cx.theme().colors().editor_background)
+            .child(self.track_width(cx))
             .on_action(cx.listener(Self::open_search))
-            .on_action(cx.listener(Self::toggle_refs_sidebar))
             .on_action(cx.listener(|this, _: &ShowLocalChanges, window, cx| {
                 this.show_page(Page::LocalChanges, window, cx);
             }))

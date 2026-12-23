@@ -16,14 +16,14 @@ use git::{
 };
 use git_ui_core::{askpass_modal::AskPassModal, notifications::show_error_toast};
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PathPromptOptions,
-    PromptLevel, SharedString, Task, WeakEntity, Window, actions,
+    Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    PathPromptOptions, PromptLevel, SharedString, Task, WeakEntity, Window, actions,
 };
 use menu::{Cancel, Confirm};
 use notifications::status_toast::StatusToast;
 use project::git_store::Repository;
 use std::path::Path;
-use ui::{ContextMenu, ContextMenuEntry, IconPosition, Tooltip, prelude::*};
+use ui::{ContextMenu, ContextMenuEntry, IconPosition, KeyBinding, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace, notifications::DetachAndPromptErr as _};
 
@@ -1506,7 +1506,6 @@ impl Render for AddRemoteModal {
             )
             .elevation_2(cx)
             .w(rems(34.))
-            .pb_3()
             .gap_1p5()
             .child(
                 h_flex()
@@ -1518,6 +1517,7 @@ impl Render for AddRemoteModal {
             )
             .child(modal_field("Name", &self.name))
             .child(modal_field("URL", &self.url))
+            .child(modal_footer("Add Remote", self.name.focus_handle(cx), cx))
     }
 }
 
@@ -1532,6 +1532,30 @@ pub(crate) fn modal_field(label: &'static str, editor: &Entity<Editor>) -> impl 
                 .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
         )
         .child(div().flex_1().child(editor.clone()))
+}
+
+/// The buttons at the bottom of a dialog. They do the same as Escape and Enter in its input.
+pub(crate) fn modal_footer(
+    confirm_label: &'static str,
+    focus_handle: FocusHandle,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let button = |label: &'static str, action: Box<dyn Action>| {
+        let focus_handle = focus_handle.clone();
+        Button::new(label, label).on_click(move |_, window, cx| {
+            focus_handle.dispatch_action(action.as_ref(), window, cx);
+        })
+    };
+    let confirm_key = KeyBinding::for_action_in(&Confirm, &focus_handle, cx);
+    h_flex()
+        .w_full()
+        .p_1p5()
+        .gap_1()
+        .justify_end()
+        .border_t_1()
+        .border_color(cx.theme().colors().border_variant)
+        .child(button("Cancel", Box::new(Cancel)))
+        .child(button(confirm_label, Box::new(Confirm)).key_binding(confirm_key))
 }
 
 type ConfirmName = Box<dyn FnOnce(String, &GitContext, &mut Window, &mut App)>;
@@ -1594,7 +1618,8 @@ impl Render for NameModal {
                     .child(Icon::new(IconName::GitBranch).size(IconSize::XSmall))
                     .child(Headline::new(self.title.clone()).size(HeadlineSize::XSmall)),
             )
-            .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
+            .child(div().px_3().pb_2().w_full().child(self.editor.clone()))
+            .child(modal_footer("OK", self.editor.focus_handle(cx), cx))
     }
 }
 

@@ -33,18 +33,6 @@ pub enum PanelEvent {
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn persistent_name() -> &'static str;
     fn panel_key() -> &'static str;
-    /// Whether a workspace can hold several panels of this type. They are then told apart by
-    /// [`Panel::instance_persistent_name`] and [`Panel::instance_panel_key`].
-    ///
-    /// The names of other panels are known without reading the panel, so that a panel can use its
-    /// workspace while it is being updated.
-    const HAS_INSTANCES: bool = false;
-    fn instance_persistent_name(&self) -> &'static str {
-        Self::persistent_name()
-    }
-    fn instance_panel_key(&self) -> &'static str {
-        Self::panel_key()
-    }
     /// The `Focusable::focus_handle` root identifies the panel's subtree for containment checks
     /// and must be tracked by the panel's root element. This method returns the handle that should
     /// receive focus when the panel is activated, such as a filter, commit, or message editor; it
@@ -160,20 +148,12 @@ where
         Entity::entity_id(self)
     }
 
-    fn persistent_name(&self, cx: &App) -> &'static str {
-        if T::HAS_INSTANCES {
-            self.read(cx).instance_persistent_name()
-        } else {
-            T::persistent_name()
-        }
+    fn persistent_name(&self, _: &App) -> &'static str {
+        T::persistent_name()
     }
 
-    fn panel_key(&self, cx: &App) -> &'static str {
-        if T::HAS_INSTANCES {
-            self.read(cx).instance_panel_key()
-        } else {
-            T::panel_key()
-        }
+    fn panel_key(&self, _: &App) -> &'static str {
+        T::panel_key()
     }
 
     fn position(&self, window: &Window, cx: &App) -> DockPosition {
@@ -522,12 +502,6 @@ impl Dock {
         self.panel_entries
             .iter()
             .position(|entry| entry.panel.persistent_name(cx) == ui_name)
-    }
-
-    pub fn panel_index_for_id(&self, panel_id: EntityId) -> Option<usize> {
-        self.panel_entries
-            .iter()
-            .position(|entry| entry.panel.panel_id() == panel_id)
     }
 
     pub fn panel_for_id(&self, panel_id: EntityId) -> Option<&Arc<dyn PanelHandle>> {
@@ -885,47 +859,10 @@ impl Dock {
         if self.is_open && self.active_panel_index.is_none() {
             if let Ok(index) = self.first_enabled_panel_idx(cx) {
                 self.activate_panel_internal(index, window, cx);
-            } else if !self.accepts_late_panels() {
+            } else {
                 self.set_open_internal(false, window, cx);
             }
         }
-    }
-
-    /// Whether panels can still arrive long after the workspace has opened, as those of
-    /// extensions do. Such a dock can be open without a panel.
-    fn accepts_late_panels(&self) -> bool {
-        self.position == DockPosition::Right
-    }
-
-    /// Whether the dock is open but has nothing to show, and nothing is about to arrive.
-    pub(crate) fn shows_placeholder(&self) -> bool {
-        self.is_open
-            && self.panel_entries.is_empty()
-            && self.accepts_late_panels()
-            && matches!(self.restoration, DockRestoreState::Finished)
-    }
-
-    fn render_placeholder(&self) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_2()
-            .items_center()
-            .justify_center()
-            .child(
-                Label::new("Panels from extensions appear here.")
-                    .color(Color::Muted)
-                    .size(LabelSize::Small),
-            )
-            .child(
-                Button::new("browse-extensions", "Browse Extensions")
-                    .style(ButtonStyle::Outlined)
-                    .label_size(LabelSize::Small)
-                    .on_click(|_, window, cx| {
-                        window
-                            .dispatch_action(Box::new(flycode_actions::Extensions::default()), cx);
-                    }),
-            )
     }
 
     pub fn remove_panel<T: Panel>(
@@ -1408,13 +1345,6 @@ impl Render for Dock {
                 .id("dock-panel")
                 .key_context(dispatch_context)
                 .track_focus(&self.focus_handle(cx))
-                .when(self.shows_placeholder(), |this| {
-                    this.size_full()
-                        .bg(cx.theme().colors().panel_background)
-                        .border_color(cx.theme().colors().border)
-                        .border_l_1()
-                        .child(self.render_placeholder())
-                })
         }
     }
 }
@@ -1601,7 +1531,7 @@ impl Render for PanelButtons {
                                     .clone()
                                     .filter(|_| !is_active_button)
                                     .and_then(|label| label.parse::<usize>().ok()),
-                                |this, count| this.child(CountBadge::new(count)),
+                                |this, count| this.pr_1p5().child(CountBadge::new(count)),
                             )
                         }),
                 )

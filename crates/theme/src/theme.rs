@@ -13,8 +13,8 @@ mod color_space;
 mod default_colors;
 mod fallback_themes;
 mod font_family_cache;
+mod icon_color;
 mod icon_theme;
-mod icon_theme_schema;
 mod registry;
 mod scale;
 mod schema;
@@ -37,8 +37,8 @@ pub use crate::color_space::*;
 pub use crate::default_colors::*;
 pub use crate::fallback_themes::{apply_status_color_defaults, apply_theme_color_defaults};
 pub use crate::font_family_cache::*;
+pub use crate::icon_color::*;
 pub use crate::icon_theme::*;
-pub use crate::icon_theme_schema::*;
 pub use crate::registry::*;
 pub use crate::scale::*;
 pub use crate::schema::*;
@@ -308,13 +308,6 @@ impl Theme {
         hsla.l = (hsla.l - amount).max(0.0);
         hsla
     }
-}
-
-/// Deserializes an icon theme from the given bytes.
-pub fn deserialize_icon_theme(bytes: &[u8]) -> anyhow::Result<IconThemeFamilyContent> {
-    let icon_theme_family: IconThemeFamilyContent = serde_json_lenient::from_slice(bytes)?;
-
-    Ok(icon_theme_family)
 }
 
 /// The active theme.

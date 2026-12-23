@@ -1,4 +1,4 @@
-use crate::{Divider, DividerColor, KeyBinding, prelude::*};
+use crate::{KeyBinding, prelude::*};
 use gpui::{ClickEvent, FocusHandle};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -47,7 +47,6 @@ impl ProjectEmptyState {
 impl RenderOnce for ProjectEmptyState {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let id = format!("empty-state-{}", self.label);
-        let label = format!("Choose one of the options below to use the {}", self.label);
 
         v_flex()
             .id(id)
@@ -62,13 +61,15 @@ impl RenderOnce for ProjectEmptyState {
                     .max_w_full()
                     .gap_1()
                     .child(
-                        div()
-                            .text_center()
-                            .mb_2()
-                            .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
+                        div().text_center().mb_2().child(
+                            Label::new("No project open")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
                     )
                     .child(
                         Button::new("open_project", "Open Project")
+                            .style(ButtonStyle::Outlined)
                             .full_width()
                             .key_binding(self.open_project_key_binding)
                             .wrap_key_binding(true)
@@ -77,14 +78,8 @@ impl RenderOnce for ProjectEmptyState {
                             }),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(Divider::horizontal().color(DividerColor::Border))
-                            .child(Label::new("or").size(LabelSize::XSmall).color(Color::Muted))
-                            .child(Divider::horizontal().color(DividerColor::Border)),
-                    )
-                    .child(
                         Button::new("clone_repo", "Clone Repository")
+                            .style(ButtonStyle::Outlined)
                             .full_width()
                             .when_some(self.on_clone_repo, |button, handler| {
                                 button.on_click(handler)

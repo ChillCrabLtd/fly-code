@@ -4,6 +4,7 @@ members = [
     "crates/acp_thread",
     "crates/action_log",
     "crates/activity_indicator",
+    "crates/agent_panel",
     "crates/agent_servers",
     "crates/askpass",
     "crates/assets",
@@ -25,7 +26,6 @@ members = [
     "crates/dap",
     "crates/dap_adapters",
     "crates/db",
-    "crates/debug_adapter_extension",
     "crates/debugger_tools",
     "crates/debugger_ui",
     "crates/dev_container",
@@ -92,7 +92,6 @@ members = [
     "crates/open_path_prompt",
     "crates/outline",
     "crates/outline_panel",
-    "crates/panel_extension",
     "crates/path",
     "crates/paths",
     "crates/picker",
@@ -143,8 +142,6 @@ members = [
     "crates/terminal_view",
     "crates/text",
     "crates/theme",
-    "crates/theme_extension",
-    "crates/theme_selector",
     "crates/theme_settings",
     "crates/time_format",
     "crates/title_bar",
@@ -188,6 +185,7 @@ edition = "2024"
 acp_thread = { path = "crates/acp_thread" }
 action_log = { path = "crates/action_log" }
 activity_indicator = { path = "crates/activity_indicator" }
+agent_panel = { path = "crates/agent_panel" }
 agent_servers = { path = "crates/agent_servers" }
 askpass = { path = "crates/askpass" }
 assets = { path = "crates/assets" }
@@ -208,7 +206,6 @@ credentials_provider = { path = "crates/credentials_provider" }
 dap = { path = "crates/dap" }
 dap_adapters = { path = "crates/dap_adapters" }
 db = { path = "crates/db" }
-debug_adapter_extension = { path = "crates/debug_adapter_extension" }
 debugger_tools = { path = "crates/debugger_tools" }
 debugger_ui = { path = "crates/debugger_ui" }
 dev_container = { path = "crates/dev_container" }
@@ -270,7 +267,6 @@ oauth_callback_server = { path = "crates/oauth_callback_server" }
 open_path_prompt = { path = "crates/open_path_prompt" }
 outline = { path = "crates/outline" }
 outline_panel = { path = "crates/outline_panel" }
-panel_extension = { path = "crates/panel_extension" }
 path = { path = "crates/path" }
 paths = { path = "crates/paths" }
 perf = { path = "tooling/perf", default-features = false }
@@ -319,8 +315,6 @@ terminal = { path = "crates/terminal" }
 terminal_view = { path = "crates/terminal_view" }
 text = { path = "crates/text" }
 theme = { path = "crates/theme" }
-theme_extension = { path = "crates/theme_extension" }
-theme_selector = { path = "crates/theme_selector" }
 theme_settings = { path = "crates/theme_settings" }
 time_format = { path = "crates/time_format" }
 title_bar = { path = "crates/title_bar" }
@@ -470,7 +464,6 @@ minidumper = "0.11"
 moka = { version = "0.12.10", features = ["sync"] }
 nix = "0.30"
 nucleo = { package = "nucleo-matcher", version = "0.3" }
-objc2 = "0.6.3"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSArray",
     "NSAttributedString",
@@ -732,7 +725,6 @@ reqwest_client = { codegen-units = 1 }
 session = { codegen-units = 1 }
 snippet = { codegen-units = 1 }
 snippets_ui = { codegen-units = 1 }
-theme_selector = { codegen-units = 1 }
 time_format = { codegen-units = 1 }
 ui_input = { codegen-units = 1 }
 flycode_actions = { codegen-units = 1 }

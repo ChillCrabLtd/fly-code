@@ -171,8 +171,6 @@ impl HeadlessProject {
         init_worktree_trust: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        debug_adapter_extension::init(proxy.clone(), cx);
-
         languages::init(languages.clone(), managed_resources.clone(), cx);
         let outgoing = cx.subscribe(&managed_resources, |this, _, event: &StateUpdated, cx| {
             let snapshot = event.0.clone().into_content();

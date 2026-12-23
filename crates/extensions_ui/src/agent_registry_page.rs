@@ -13,7 +13,8 @@ use crate::agent_registry_components::{
     self as registry, RegistryAction, RegistryCard, RegistryFilter, RegistryPage,
 };
 
-const TITLE: &str = "ACP Registry";
+const TITLE: &str = "Agent Registry";
+const DESCRIPTION: &str = "Agents that work in the agent panel over the Agent Client Protocol.";
 
 pub struct AgentRegistryPage {
     registry_store: Entity<AgentRegistryStore>,
@@ -175,7 +176,6 @@ impl AgentRegistryPage {
         })
         .collect();
         RegistryCard {
-            id: id.0.clone(),
             name: agent.name().clone(),
             version: agent.version().clone(),
             description: agent.description().clone(),
@@ -247,6 +247,7 @@ impl Render for AgentRegistryPage {
         };
         RegistryPage {
             title: TITLE,
+            description: DESCRIPTION,
             query_editor: self.query_editor.clone(),
             filters: self.filter.buttons(cx, |this, filter, cx| {
                 this.filter = filter;

@@ -7,10 +7,9 @@ use gpui::{Anchor, ElementId, Entity, Point, SharedString, prelude::*};
 use release_channel::ReleaseChannel;
 use ui::{Chip, ContextMenu, PopoverMenu, Tooltip, prelude::*, utils::format_number_with_commas};
 
-type ContextMenuBuilder = Box<
-    dyn Fn(Arc<str>, SharedString, &mut Window, &mut App) -> Option<Entity<ContextMenu>> + 'static,
->;
-type ExtensionCardActions = [Option<Button>; 3];
+type ContextMenuBuilder =
+    Box<dyn Fn(Arc<str>, &mut Window, &mut App) -> Option<Entity<ContextMenu>> + 'static>;
+type ExtensionCardActions = [Option<Button>; 2];
 
 /// Local state of a published extension, derived from the `ExtensionStore`.
 #[derive(Clone)]
@@ -37,6 +36,8 @@ impl PublishedExtensionState {
 enum LocalExtensionKind {
     Dev,
     Installed,
+    /// Installed, but not a language extension, so it can only be uninstalled.
+    Unsupported,
 }
 
 struct ExtensionCardDetails {
@@ -47,7 +48,6 @@ struct ExtensionCardDetails {
     authors: SharedString,
     repository_url: Option<SharedString>,
     repository_icon: IconName,
-    provided_features: Vec<&'static str>,
     source: ExtensionCardSource,
 }
 
@@ -55,6 +55,7 @@ struct ExtensionCardDetails {
 enum ExtensionCardSource {
     Dev,
     Installed,
+    Unsupported,
     Remote {
         state: PublishedExtensionState,
         download_count: u64,
@@ -75,7 +76,7 @@ impl ExtensionCardSource {
     fn download_count(&self) -> Option<u64> {
         match self {
             Self::Remote { download_count, .. } => Some(*download_count),
-            Self::Dev | Self::Installed => None,
+            Self::Dev | Self::Installed | Self::Unsupported => None,
         }
     }
 
@@ -115,6 +116,15 @@ impl ExtensionCard {
         Self::manifest(extension, status, LocalExtensionKind::Installed)
     }
 
+    /// Describes an installed extension that Fly Code does not load.
+    pub fn for_unsupported(
+        extension: Arc<ExtensionManifest>,
+        extension_store: &ExtensionStore,
+    ) -> Self {
+        let status = extension_store.extension_status(&extension.id);
+        Self::manifest(extension, status, LocalExtensionKind::Unsupported)
+    }
+
     pub fn for_remote(
         extension: &ExtensionMetadata,
         extension_store: &ExtensionStore,
@@ -138,10 +148,10 @@ impl ExtensionCard {
             authors: extension.authors.join(", ").into(),
             repository_url: extension.repository.clone().map(Into::into),
             repository_icon: IconName::Link,
-            provided_features: provided_feature_labels(extension.provides()),
             source: match kind {
                 LocalExtensionKind::Dev => ExtensionCardSource::Dev,
                 LocalExtensionKind::Installed => ExtensionCardSource::Installed,
+                LocalExtensionKind::Unsupported => ExtensionCardSource::Unsupported,
             },
         };
 
@@ -162,7 +172,6 @@ impl ExtensionCard {
             authors: extension.manifest.authors.join(", ").into(),
             repository_url: Some(extension.manifest.repository.clone().into()),
             repository_icon: IconName::Link,
-            provided_features: provided_feature_labels(extension.manifest.provides.iter().copied()),
             source: ExtensionCardSource::Remote {
                 state,
                 download_count: extension.download_count,
@@ -189,11 +198,19 @@ impl ExtensionCard {
         (SharedString::from(extension_id.clone()), operation as usize).into()
     }
 
-    fn uninstall_button(extension_id: &Arc<str>) -> Button {
+    fn uninstall_button(extension_id: &Arc<str>, status: &ExtensionStatus) -> Button {
+        let label = if matches!(status, ExtensionStatus::Removing) {
+            "Uninstalling…"
+        } else {
+            "Uninstall"
+        };
         Button::new(
             Self::button_id(extension_id, ExtensionOperation::Remove),
-            "Uninstall",
+            label,
         )
+        .style(ButtonStyle::OutlinedGhost)
+        .disabled(Self::disables_actions(status))
+        .tab_index(0isize)
         .on_click({
             let extension_id = extension_id.clone();
             move |_, _, cx| {
@@ -206,47 +223,24 @@ impl ExtensionCard {
         })
     }
 
-    fn configure_button(
-        extension_id: &Arc<str>,
-        manifest: Option<Arc<ExtensionManifest>>,
-    ) -> Button {
-        Button::new(
-            SharedString::from(format!("configure-{extension_id}")),
-            "Configure",
-        )
-        .on_click({
-            let extension_id = extension_id.clone();
-            move |_, _, cx| {
-                let manifest = manifest.clone().or_else(|| {
-                    ExtensionStore::global(cx)
-                        .read(cx)
-                        .extension_manifest_for_id(&extension_id)
-                        .cloned()
-                });
-                if let Some(manifest) = manifest
-                    && let Some(events) = extension::ExtensionEvents::try_global(cx)
-                {
-                    events.update(cx, |this, cx| {
-                        this.emit(extension::Event::ConfigureExtensionRequested(manifest), cx)
-                    });
-                }
-            }
-        })
-    }
-
     fn actions_for_manifest_extension(
         extension: &Arc<ExtensionManifest>,
         status: &ExtensionStatus,
         kind: LocalExtensionKind,
     ) -> ExtensionCardActions {
-        let is_dev = kind == LocalExtensionKind::Dev;
-        let rebuild = is_dev.then(|| {
+        let rebuild = (kind == LocalExtensionKind::Dev).then(|| {
+            let label = if matches!(status, ExtensionStatus::Upgrading) {
+                "Rebuilding…"
+            } else {
+                "Rebuild"
+            };
             Button::new(
                 SharedString::from(format!("rebuild-{}", extension.id)),
-                "Rebuild",
+                label,
             )
-            .color(Color::Accent)
+            .style(ButtonStyle::OutlinedGhost)
             .disabled(Self::disables_actions(status))
+            .tab_index(0isize)
             .on_click({
                 let extension_id = extension.id.clone();
                 move |_, _, cx| {
@@ -256,34 +250,18 @@ impl ExtensionCard {
                 }
             })
         });
-        let uninstall = Self::uninstall_button(&extension.id)
-            .when_else(
-                is_dev,
-                |button| button.color(Color::Accent),
-                |button| button.style(ButtonStyle::OutlinedGhost),
-            )
-            .disabled(Self::disables_actions(status));
-        let configure = (!extension.context_servers.is_empty()).then(|| {
-            Self::configure_button(&extension.id, Some(extension.clone()))
-                .when_else(
-                    is_dev,
-                    |button| button.color(Color::Accent),
-                    |button| button.style(ButtonStyle::OutlinedGhost),
-                )
-                .disabled(Self::disables_actions(status))
-        });
-
-        if is_dev {
-            [rebuild, Some(uninstall), configure]
-        } else {
-            [None, configure, Some(uninstall)]
-        }
+        [rebuild, Some(Self::uninstall_button(&extension.id, status))]
     }
 
-    fn install_button(extension_id: &Arc<str>) -> Button {
+    fn install_button(extension_id: &Arc<str>, status: &ExtensionStatus) -> Button {
+        let label = if matches!(status, ExtensionStatus::Installing) {
+            "Installing…"
+        } else {
+            "Install"
+        };
         Button::new(
             Self::button_id(extension_id, ExtensionOperation::Install),
-            "Install",
+            label,
         )
         .style(ButtonStyle::Tinted(ui::TintColor::Accent))
         .start_icon(
@@ -291,6 +269,8 @@ impl ExtensionCard {
                 .size(IconSize::Small)
                 .color(Color::Muted),
         )
+        .disabled(Self::disables_actions(status))
+        .tab_index(0isize)
         .on_click({
             let extension_id = extension_id.clone();
             move |_, _, cx| {
@@ -301,95 +281,66 @@ impl ExtensionCard {
         })
     }
 
+    fn update_button(extension: &ExtensionMetadata, status: &ExtensionStatus, cx: &App) -> Button {
+        let is_updating = matches!(status, ExtensionStatus::Upgrading);
+        let is_compatible =
+            extension_host::is_version_compatible(ReleaseChannel::global(cx), extension);
+        Button::new(
+            Self::button_id(&extension.id, ExtensionOperation::Upgrade),
+            if is_updating { "Updating…" } else { "Update" },
+        )
+        .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+        .when(!is_compatible, |button| {
+            button.tooltip(Tooltip::text(format!(
+                "v{} is not compatible with this version of Fly Code.",
+                extension.manifest.version
+            )))
+        })
+        .disabled(is_updating || !is_compatible)
+        .tab_index(0isize)
+        .on_click({
+            let extension_id = extension.id.clone();
+            let version = extension.manifest.version.clone();
+            move |_, _, cx| {
+                ExtensionStore::global(cx).update(cx, |store, cx| {
+                    store
+                        .upgrade_extension(extension_id.clone(), version.clone(), cx)
+                        .detach_and_log_err(cx)
+                });
+            }
+        })
+    }
+
     fn actions_for_remote_extension(
         extension: &ExtensionMetadata,
         state: &PublishedExtensionState,
         cx: &App,
     ) -> ExtensionCardActions {
-        let is_configurable = extension
-            .manifest
-            .provides
-            .contains(&ExtensionProvides::ContextServers);
-
         let status = match state {
             PublishedExtensionState::OverriddenByDevExtension => {
-                return [
-                    None,
-                    None,
-                    Some(Self::install_button(&extension.id).disabled(true)),
-                ];
+                let button = Self::install_button(&extension.id, &ExtensionStatus::NotInstalled);
+                return [None, Some(button.disabled(true))];
             }
             PublishedExtensionState::Store(status) => status,
         };
 
         match status {
-            ExtensionStatus::NotInstalled | ExtensionStatus::Installing => [
-                None,
-                None,
-                Some(Self::install_button(&extension.id).disabled(Self::disables_actions(status))),
-            ],
-            ExtensionStatus::Upgrading | ExtensionStatus::Removing => {
-                let uninstall = Self::uninstall_button(&extension.id)
-                    .style(ButtonStyle::OutlinedGhost)
-                    .disabled(Self::disables_actions(status));
-                let upgrade = matches!(status, ExtensionStatus::Upgrading).then(|| {
-                    Button::new(
-                        Self::button_id(&extension.id, ExtensionOperation::Upgrade),
-                        "Upgrade",
-                    )
-                    .disabled(Self::disables_actions(status))
-                });
-                let configure = is_configurable.then(|| {
-                    Self::configure_button(&extension.id, None)
-                        .disabled(Self::disables_actions(status))
-                });
-
-                [upgrade, configure, Some(uninstall)]
+            ExtensionStatus::NotInstalled | ExtensionStatus::Installing => {
+                [None, Some(Self::install_button(&extension.id, status))]
             }
-            ExtensionStatus::Installed(installed_version) => {
-                let uninstall =
-                    Self::uninstall_button(&extension.id).style(ButtonStyle::OutlinedGhost);
-                let upgrade = (installed_version != &extension.manifest.version).then(|| {
-                    let is_compatible = extension_host::is_version_compatible(
-                        ReleaseChannel::global(cx),
-                        extension,
-                    );
-                    Button::new(
-                        Self::button_id(&extension.id, ExtensionOperation::Upgrade),
-                        "Upgrade",
-                    )
-                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .when(!is_compatible, |button| {
-                        button.tooltip({
-                            let version = extension.manifest.version.clone();
-                            move |_, cx| {
-                                Tooltip::simple(
-                                    format!(
-                                        "v{version} is not compatible with this version of Fly Code."
-                                    ),
-                                    cx,
-                                )
-                            }
-                        })
-                    })
-                    .disabled(!is_compatible)
-                    .on_click({
-                        let extension_id = extension.id.clone();
-                        let version = extension.manifest.version.clone();
-                        move |_, _, cx| {
-                            ExtensionStore::global(cx).update(cx, |store, cx| {
-                                store
-                                    .upgrade_extension(extension_id.clone(), version.clone(), cx)
-                                    .detach_and_log_err(cx)
-                            });
-                        }
-                    })
-                });
-                let configure = is_configurable.then(|| {
-                    Self::configure_button(&extension.id, None).style(ButtonStyle::OutlinedGhost)
-                });
-
-                [upgrade, configure, Some(uninstall)]
+            ExtensionStatus::Upgrading
+            | ExtensionStatus::Removing
+            | ExtensionStatus::Installed(_) => {
+                let has_update = match status {
+                    ExtensionStatus::Installed(installed) => {
+                        *installed != extension.manifest.version
+                    }
+                    _ => matches!(status, ExtensionStatus::Upgrading),
+                };
+                [
+                    has_update.then(|| Self::update_button(extension, status, cx)),
+                    Some(Self::uninstall_button(&extension.id, status)),
+                ]
             }
         }
     }
@@ -401,38 +352,10 @@ impl ExtensionCard {
 
     pub fn context_menu(
         mut self,
-        builder: impl Fn(Arc<str>, SharedString, &mut Window, &mut App) -> Option<Entity<ContextMenu>>
-        + 'static,
+        builder: impl Fn(Arc<str>, &mut Window, &mut App) -> Option<Entity<ContextMenu>> + 'static,
     ) -> Self {
         self.context_menu = Some(Box::new(builder));
         self
-    }
-}
-
-fn provided_feature_labels(
-    provides: impl IntoIterator<Item = ExtensionProvides>,
-) -> Vec<&'static str> {
-    provides
-        .into_iter()
-        .filter(|provides| !provides.is_deprecated())
-        .map(extension_provides_label)
-        .collect()
-}
-
-pub(crate) fn extension_provides_label(provides: ExtensionProvides) -> &'static str {
-    match provides {
-        ExtensionProvides::Themes => "Themes",
-        ExtensionProvides::IconThemes => "Icon Themes",
-        ExtensionProvides::Languages => "Languages",
-        ExtensionProvides::Grammars => "Grammars",
-        ExtensionProvides::LanguageServers => "Language Servers",
-        ExtensionProvides::ContextServers => "MCP Servers",
-        ExtensionProvides::AgentServers => "Agent Servers",
-        ExtensionProvides::SlashCommands => "Slash Commands",
-        ExtensionProvides::IndexedDocsProviders => "Indexed Docs Providers",
-        ExtensionProvides::Snippets => "Snippets",
-        ExtensionProvides::DebugAdapters => "Debug Adapters",
-        ExtensionProvides::Panels => "Panels",
     }
 }
 
@@ -452,7 +375,6 @@ impl Component for ExtensionCard {
             version: &'static str,
             description: &'static str,
             download_count: u64,
-            provides: impl IntoIterator<Item = ExtensionProvides>,
         ) -> ExtensionMetadata {
             ExtensionMetadata {
                 id: id.into(),
@@ -464,7 +386,7 @@ impl Component for ExtensionCard {
                     repository: "https://github.com/octocat/hello-world".to_owned(),
                     schema_version: Some(1),
                     wasm_api_version: None,
-                    provides: BTreeSet::from_iter(provides),
+                    provides: BTreeSet::from_iter([ExtensionProvides::Languages]),
                 },
                 published_at: Default::default(),
                 download_count,
@@ -473,27 +395,18 @@ impl Component for ExtensionCard {
 
         fn dev_extension() -> Arc<ExtensionManifest> {
             Arc::new(ExtensionManifest {
-                id: "demo-theme".into(),
-                name: "Local Theme".to_owned(),
+                id: "demo-language".into(),
+                name: "Local Language".to_owned(),
                 version: "0.1.0".into(),
                 schema_version: SchemaVersion::ZERO,
                 description: Some("A locally installed extension under development.".to_owned()),
                 repository: Some("https://github.com/octocat/hello-world".to_owned()),
                 authors: vec!["Extension Developer".to_owned()],
                 lib: Default::default(),
-                themes: Vec::new(),
-                icon_themes: Vec::new(),
                 languages: Vec::new(),
                 grammars: Default::default(),
                 language_servers: Default::default(),
-                context_servers: Default::default(),
-                slash_commands: Default::default(),
-                snippets: None,
                 capabilities: Vec::new(),
-                debug_adapters: Default::default(),
-                debug_locators: Default::default(),
-                language_model_providers: Default::default(),
-                panels: Default::default(),
             })
         }
 
@@ -507,7 +420,6 @@ impl Component for ExtensionCard {
                         "0.6.2",
                         "TOML language support.",
                         482_391,
-                        [ExtensionProvides::Languages],
                     ),
                     PublishedExtensionState::Store(ExtensionStatus::NotInstalled),
                     cx,
@@ -523,11 +435,6 @@ impl Component for ExtensionCard {
                         "0.5.1",
                         "Python language support powered by basedpyright.",
                         1_284_613,
-                        [
-                            ExtensionProvides::Languages,
-                            ExtensionProvides::LanguageServers,
-                            ExtensionProvides::ContextServers,
-                        ],
                     ),
                     PublishedExtensionState::Store(ExtensionStatus::Installed("0.5.1".into())),
                     cx,
@@ -543,10 +450,6 @@ impl Component for ExtensionCard {
                         "0.4.0",
                         "Rust language support powered by rust-analyzer.",
                         2_947_028,
-                        [
-                            ExtensionProvides::Languages,
-                            ExtensionProvides::LanguageServers,
-                        ],
                     ),
                     PublishedExtensionState::Store(ExtensionStatus::Installed("0.3.1".into())),
                     cx,
@@ -563,15 +466,23 @@ impl Component for ExtensionCard {
                 .into_any_element(),
             ),
             single_example(
+                "Not Supported",
+                ExtensionCard::manifest(
+                    dev_extension(),
+                    ExtensionStatus::Installed("0.1.0".into()),
+                    LocalExtensionKind::Unsupported,
+                )
+                .into_any_element(),
+            ),
+            single_example(
                 "Overridden by Development Extension",
                 ExtensionCard::remote(
                     &remote_extension(
-                        "preview-overridden-theme",
-                        "Local Theme",
+                        "preview-overridden-language",
+                        "Local Language",
                         "1.3.0",
                         "The published version of a locally developed extension.",
                         36_512,
-                        [ExtensionProvides::Themes],
                     ),
                     PublishedExtensionState::OverriddenByDevExtension,
                     cx,
@@ -602,17 +513,16 @@ impl RenderOnce for ExtensionCard {
             authors,
             repository_url,
             repository_icon,
-            provided_features,
             source,
         } = details;
         let installed_version = source.installed_version(&version);
         let download_count = source.download_count();
         let is_dev = source.is_dev();
+        let is_unsupported = matches!(source, ExtensionCardSource::Unsupported);
         let is_overridden = source.is_overridden();
         let repository_button_id = SharedString::from(format!("repository-{id}"));
         let context_menu_button_id = SharedString::from(format!("more-{id}"));
         let context_menu_extension_id = id;
-        let context_menu_authors = authors.clone();
 
         div().w_full().child(
             v_flex()
@@ -650,11 +560,13 @@ impl RenderOnce for ExtensionCard {
                                     Headline::new(format!("(v{installed_version} installed)"))
                                         .size(HeadlineSize::XSmall)
                                 }))
-                                .when(!provided_features.is_empty(), |parent| {
+                                .when(is_unsupported, |parent| {
                                     parent.child(
-                                        h_flex()
-                                            .gap_1()
-                                            .children(provided_features.into_iter().map(Chip::new)),
+                                        Chip::new("Not Supported")
+                                            .label_color(Color::Warning)
+                                            .tooltip(Tooltip::text(
+                                                "Fly Code only loads extensions that add a language.",
+                                            )),
                                     )
                                 }),
                         )
@@ -681,6 +593,8 @@ impl RenderOnce for ExtensionCard {
                                 format_number_with_commas(u128::from(download_count))
                             ))
                             .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .flex_none()
                         })),
                 )
                 .child(
@@ -715,7 +629,7 @@ impl RenderOnce for ExtensionCard {
                                             .icon_size(IconSize::Small)
                                             .tooltip(move |_, cx| {
                                                 Tooltip::with_meta(
-                                                    "Visit Extension Repository",
+                                                    "Open Repository",
                                                     None,
                                                     repository_url_for_tooltip.clone(),
                                                     cx,
@@ -734,7 +648,8 @@ impl RenderOnce for ExtensionCard {
                                                     context_menu_button_id,
                                                     IconName::Ellipsis,
                                                 )
-                                                .icon_size(IconSize::Small),
+                                                .icon_size(IconSize::Small)
+                                                .aria_label("More actions"),
                                             )
                                             .anchor(Anchor::TopRight)
                                             .offset(Point {
@@ -744,7 +659,6 @@ impl RenderOnce for ExtensionCard {
                                             .menu(move |window, cx| {
                                                 context_menu(
                                                     context_menu_extension_id.clone(),
-                                                    context_menu_authors.clone(),
                                                     window,
                                                     cx,
                                                 )

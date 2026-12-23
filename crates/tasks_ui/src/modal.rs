@@ -675,9 +675,9 @@ impl PickerDelegate for TasksModalDelegate {
                         .boxed_clone();
                         this.child({
                             let spawn_oneshot_label = if current_modifiers.secondary(cx) {
-                                "Spawn Oneshot Without History"
+                                "Run Once Without History"
                             } else {
-                                "Spawn Oneshot"
+                                "Run Once"
                             };
 
                             Button::new("spawn-onehshot", spawn_oneshot_label)
@@ -691,7 +691,7 @@ impl PickerDelegate for TasksModalDelegate {
                             let label = if is_recent_selected {
                                 "Rerun Without History"
                             } else {
-                                "Spawn Without History"
+                                "Run Without History"
                             };
                             Button::new("spawn", label)
                                 .key_binding(KeyBinding::for_action(&menu::SecondaryConfirm, cx))
@@ -701,8 +701,7 @@ impl PickerDelegate for TasksModalDelegate {
                         })
                     } else {
                         this.child({
-                            let run_entry_label =
-                                if is_recent_selected { "Rerun" } else { "Spawn" };
+                            let run_entry_label = if is_recent_selected { "Rerun" } else { "Run" };
 
                             Button::new("spawn", run_entry_label)
                                 .key_binding(KeyBinding::for_action(&menu::Confirm, cx))

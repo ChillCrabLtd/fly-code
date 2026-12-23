@@ -1,20 +1,14 @@
-use anyhow::Result;
 use context_server::test::create_fake_transport;
 use context_server::{ContextServer, ContextServerId};
-use gpui::{AppContext, AsyncApp, Entity, Subscription, Task, TestAppContext, UpdateGlobal as _};
+use gpui::{AppContext, Entity, Subscription, TestAppContext, UpdateGlobal as _};
 use http_client::{FakeHttpClient, Response};
-use project::context_server_store::registry::ContextServerDescriptorRegistry;
 use project::context_server_store::*;
 use project::project_settings::ContextServerSettings;
-use project::worktree_store::WorktreeStore;
-use project::{
-    FakeFs, Project, context_server_store::registry::ContextServerDescriptor,
-    project_settings::ProjectSettings,
-};
+use project::{FakeFs, Project, project_settings::ProjectSettings};
 use serde_json::json;
 use settings::{ContextServerCommand, Settings, SettingsStore};
 use std::sync::Arc;
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 use util::path;
 
 #[gpui::test]
@@ -24,10 +18,8 @@ async fn test_context_server_status(cx: &mut TestAppContext) {
 
     let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
 
-    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
     let store = cx.new(|cx| {
         ContextServerStore::test(
-            registry.clone(),
             project.read(cx).worktree_store(),
             Some(project.downgrade()),
             cx,
@@ -98,10 +90,8 @@ async fn test_context_server_status_events(cx: &mut TestAppContext) {
 
     let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
 
-    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
     let store = cx.new(|cx| {
         ContextServerStore::test(
-            registry.clone(),
             project.read(cx).worktree_store(),
             Some(project.downgrade()),
             cx,
@@ -153,10 +143,8 @@ async fn test_context_server_concurrent_starts(cx: &mut TestAppContext) {
 
     let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
 
-    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
     let store = cx.new(|cx| {
         ContextServerStore::test(
-            registry.clone(),
             project.read(cx).worktree_store(),
             Some(project.downgrade()),
             cx,
@@ -210,8 +198,6 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
     let server_1_id = ContextServerId(SERVER_1_ID.into());
     let server_2_id = ContextServerId(SERVER_2_ID.into());
 
-    let fake_descriptor_1 = Arc::new(FakeContextServerDescriptor::new(SERVER_1_ID));
-
     let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
 
     let executor = cx.executor();
@@ -223,24 +209,9 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
                 Arc::new(create_fake_transport(id.0.to_string(), executor.clone())),
             ))
         }));
-        store.registry().update(cx, |registry, cx| {
-            registry.register_context_server_descriptor(SERVER_1_ID.into(), fake_descriptor_1, cx);
-        });
     });
 
-    set_context_server_configuration(
-        vec![(
-            server_1_id.0.clone(),
-            settings::ContextServerSettingsContent::Extension {
-                enabled: true,
-                remote: false,
-                settings: json!({
-                    "somevalue": true
-                }),
-            },
-        )],
-        cx,
-    );
+    set_context_server_configuration(vec![(server_1_id.0.clone(), stdio_settings("true"))], cx);
 
     {
         let _server_events = assert_server_events(
@@ -265,16 +236,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
             cx,
         );
         set_context_server_configuration(
-            vec![(
-                server_1_id.0.clone(),
-                settings::ContextServerSettingsContent::Extension {
-                    enabled: true,
-                    remote: false,
-                    settings: json!({
-                        "somevalue": false
-                    }),
-                },
-            )],
+            vec![(server_1_id.0.clone(), stdio_settings("false"))],
             cx,
         );
 
@@ -284,16 +246,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
     {
         let _server_events = assert_server_events(&store, vec![], cx);
         set_context_server_configuration(
-            vec![(
-                server_1_id.0.clone(),
-                settings::ContextServerSettingsContent::Extension {
-                    enabled: true,
-                    remote: false,
-                    settings: json!({
-                        "somevalue": false
-                    }),
-                },
-            )],
+            vec![(server_1_id.0.clone(), stdio_settings("false"))],
             cx,
         );
 
@@ -311,16 +264,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
         );
         set_context_server_configuration(
             vec![
-                (
-                    server_1_id.0.clone(),
-                    settings::ContextServerSettingsContent::Extension {
-                        enabled: true,
-                        remote: false,
-                        settings: json!({
-                            "somevalue": false
-                        }),
-                    },
-                ),
+                (server_1_id.0.clone(), stdio_settings("false")),
                 (
                     server_2_id.0.clone(),
                     settings::ContextServerSettingsContent::Stdio {
@@ -353,16 +297,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
         );
         set_context_server_configuration(
             vec![
-                (
-                    server_1_id.0.clone(),
-                    settings::ContextServerSettingsContent::Extension {
-                        enabled: true,
-                        remote: false,
-                        settings: json!({
-                            "somevalue": false
-                        }),
-                    },
-                ),
+                (server_1_id.0.clone(), stdio_settings("false")),
                 (
                     server_2_id.0.clone(),
                     settings::ContextServerSettingsContent::Stdio {
@@ -390,16 +325,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
             cx,
         );
         set_context_server_configuration(
-            vec![(
-                server_1_id.0.clone(),
-                settings::ContextServerSettingsContent::Extension {
-                    enabled: true,
-                    remote: false,
-                    settings: json!({
-                        "somevalue": false
-                    }),
-                },
-            )],
+            vec![(server_1_id.0.clone(), stdio_settings("false"))],
             cx,
         );
 
@@ -413,16 +339,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
     {
         let _server_events = assert_server_events(&store, vec![], cx);
         set_context_server_configuration(
-            vec![(
-                server_1_id.0.clone(),
-                settings::ContextServerSettingsContent::Extension {
-                    enabled: true,
-                    remote: false,
-                    settings: json!({
-                        "somevalue": false
-                    }),
-                },
-            )],
+            vec![(server_1_id.0.clone(), stdio_settings("false"))],
             cx,
         );
 
@@ -1322,10 +1239,8 @@ async fn test_context_server_global_timeout(cx: &mut TestAppContext) {
 
     let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
 
-    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
     let store = cx.new(|cx| {
         ContextServerStore::test(
-            registry.clone(),
             project.read(cx).worktree_store(),
             Some(project.downgrade()),
             cx,
@@ -1382,10 +1297,8 @@ async fn test_context_server_per_server_timeout_override(cx: &mut TestAppContext
     )
     .await;
 
-    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
     let store = cx.new(|cx| {
         ContextServerStore::test(
-            registry.clone(),
             project.read(cx).worktree_store(),
             Some(project.downgrade()),
             cx,
@@ -1416,10 +1329,8 @@ async fn test_context_server_per_server_timeout_override(cx: &mut TestAppContext
 async fn test_context_server_stdio_timeout(cx: &mut TestAppContext) {
     let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
 
-    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
     let store = cx.new(|cx| {
         ContextServerStore::test(
-            registry.clone(),
             project.read(cx).worktree_store(),
             Some(project.downgrade()),
             cx,
@@ -1619,7 +1530,6 @@ async fn test_is_server_enabled(cx: &mut TestAppContext) {
     const SERVER_1_ID: &str = "mcp-1";
     const SERVER_2_ID: &str = "mcp-2";
     const SERVER_3_ID: &str = "mcp-3";
-    const SERVER_4_ID: &str = "mcp-4";
 
     let (_fs, project) = setup_context_server_test(
         cx,
@@ -1627,35 +1537,26 @@ async fn test_is_server_enabled(cx: &mut TestAppContext) {
         vec![
             (
                 SERVER_1_ID.into(),
-                ContextServerSettings::Extension {
+                ContextServerSettings::Stdio {
                     enabled: true,
                     remote: false,
-                    settings: json!({}),
+                    command: server_command("arg"),
                 },
             ),
             (
                 SERVER_2_ID.into(),
-                ContextServerSettings::Extension {
+                ContextServerSettings::Stdio {
                     enabled: false,
                     remote: false,
-                    settings: json!({}),
+                    command: server_command("arg"),
                 },
             ),
         ],
     )
     .await;
 
-    let registry = cx.new(|cx| {
-        let mut registry = ContextServerDescriptorRegistry::new();
-        let descriptor = Arc::new(FakeContextServerDescriptor::new(SERVER_3_ID));
-        registry.register_context_server_descriptor(SERVER_3_ID.into(), descriptor, cx);
-
-        registry
-    });
-
     let store = cx.new(|cx| {
         ContextServerStore::test(
-            registry.clone(),
             project.read(cx).worktree_store(),
             Some(project.downgrade()),
             cx,
@@ -1668,25 +1569,16 @@ async fn test_is_server_enabled(cx: &mut TestAppContext) {
         assert!(settings.context_servers.contains_key(SERVER_1_ID));
         assert!(settings.context_servers.contains_key(SERVER_2_ID));
         assert!(!settings.context_servers.contains_key(SERVER_3_ID));
-        assert!(!settings.context_servers.contains_key(SERVER_4_ID));
-    });
-
-    registry.update(cx, |registry, _cx| {
-        let descriptors = registry.context_server_descriptors();
-        assert_eq!(descriptors.len(), 1);
-        assert_eq!(descriptors[0].0.as_ref(), SERVER_3_ID);
     });
 
     let server_1_id = ContextServerId(SERVER_1_ID.into());
     let server_2_id = ContextServerId(SERVER_2_ID.into());
     let server_3_id = ContextServerId(SERVER_3_ID.into());
-    let server_4_id = ContextServerId(SERVER_4_ID.into());
 
-    store.read_with(cx, |store, cx| {
-        assert!(store.is_server_enabled(&server_1_id, cx));
-        assert!(!store.is_server_enabled(&server_2_id, cx));
-        assert!(store.is_server_enabled(&server_3_id, cx));
-        assert!(!store.is_server_enabled(&server_4_id, cx));
+    store.read_with(cx, |store, _| {
+        assert!(store.is_server_enabled(&server_1_id));
+        assert!(!store.is_server_enabled(&server_2_id));
+        assert!(!store.is_server_enabled(&server_3_id));
     })
 }
 
@@ -1752,35 +1644,19 @@ async fn setup_context_server_test(
     (fs, project)
 }
 
-struct FakeContextServerDescriptor {
-    path: PathBuf,
-}
-
-impl FakeContextServerDescriptor {
-    fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+fn server_command(argument: &str) -> ContextServerCommand {
+    ContextServerCommand {
+        path: "somebinary".into(),
+        args: vec![argument.to_string()],
+        env: None,
+        timeout: None,
     }
 }
 
-impl ContextServerDescriptor for FakeContextServerDescriptor {
-    fn command(
-        &self,
-        _worktree_store: Entity<WorktreeStore>,
-        _cx: &AsyncApp,
-    ) -> Task<Result<ContextServerCommand>> {
-        Task::ready(Ok(ContextServerCommand {
-            path: self.path.clone(),
-            args: vec!["arg1".to_string(), "arg2".to_string()],
-            env: None,
-            timeout: None,
-        }))
-    }
-
-    fn configuration(
-        &self,
-        _worktree_store: Entity<WorktreeStore>,
-        _cx: &AsyncApp,
-    ) -> Task<Result<Option<::extension::ContextServerConfiguration>>> {
-        Task::ready(Ok(None))
+fn stdio_settings(argument: &str) -> settings::ContextServerSettingsContent {
+    settings::ContextServerSettingsContent::Stdio {
+        enabled: true,
+        remote: false,
+        command: server_command(argument),
     }
 }

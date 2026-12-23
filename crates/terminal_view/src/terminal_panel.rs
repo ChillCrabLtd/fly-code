@@ -192,7 +192,11 @@ impl TerminalPanel {
                             }))
                             .tooltip(move |_window, cx| {
                                 Tooltip::for_action(
-                                    if zoomed { "Zoom Out" } else { "Zoom In" },
+                                    if zoomed {
+                                        "Restore Panel"
+                                    } else {
+                                        "Maximize Panel"
+                                    },
                                     &ToggleZoom,
                                     cx,
                                 )

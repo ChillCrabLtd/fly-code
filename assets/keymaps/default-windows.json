@@ -446,8 +446,6 @@
       "ctrl-alt-b": "workspace::ToggleRightDock",
       "ctrl-b": "workspace::ToggleLeftDock",
       "ctrl-j": "workspace::ToggleBottomDock",
-      "ctrl-alt-j": "multi_workspace::ToggleWorkspaceSidebar",
-      "ctrl-alt-;": "multi_workspace::FocusWorkspaceSidebar",
       "ctrl-shift-y": "workspace::ToggleAllDocks",
       "alt-r": "workspace::ResetActiveDockSize",
       // For 0px parameter, uses UI font size value.
@@ -459,8 +457,7 @@
       "ctrl-shift-t": "pane::ReopenClosedItem",
       "ctrl-k ctrl-p": "workspace::ReopenLastPicker",
       "ctrl-k ctrl-s": "flycode::OpenKeymap",
-      "ctrl-k ctrl-t": "theme_selector::Toggle",
-      "ctrl-k ctrl-shift-t": "theme::ToggleMode",
+      "ctrl-k ctrl-t": "theme::ToggleMode",
       "ctrl-alt-super-p": "settings_profile_selector::Toggle",
       "ctrl-t": "project_symbols::Toggle",
       "ctrl-p": "file_finder::Toggle",
@@ -474,6 +471,7 @@
       "ctrl-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "ctrl-shift-d": "debug_panel::ToggleFocus",
+      "ctrl-shift-a": "agent_panel::ToggleFocus",
       "ctrl-k s": "workspace::SaveAll",
       "ctrl-k n": "encoding_selector::Toggle",
       "ctrl-k m": "language_selector::Toggle",
@@ -1309,6 +1307,23 @@
       "ctrl-shift-home": ["tabular_data::ExtendSelection", { "direction": "up", "unit": "edge" }],
       "ctrl-shift-end": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "edge" }],
       "escape": "tabular_data::ClearSelection",
+    },
+  },
+  {
+    "context": "AgentPanel || (AgentPanel > Editor)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-n": "agent_panel::NewSession",
+      "alt-y": "agent_panel::AllowPermission",
+      "alt-shift-y": "agent_panel::RejectPermission",
+      "escape": "agent_panel::StopGeneration",
+    },
+  },
+  {
+    "context": "AgentComposer > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "agent_panel::SendMessage",
     },
   },
 ]

@@ -554,7 +554,7 @@ impl TerminalView {
                 .when(self.shows_workspace_actions(), |menu| {
                     menu.action("New Terminal", Box::new(NewTerminal::default()))
                         .action(
-                            "New Center Terminal",
+                            "New Terminal in Editor",
                             Box::new(NewCenterTerminal::default()),
                         )
                         .separator()

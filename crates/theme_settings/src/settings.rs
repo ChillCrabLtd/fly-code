@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub use settings::{FontFamilyName, IconThemeName, ThemeAppearanceMode, ThemeName};
 use settings::{IntoGpui, RegisterSetting, Settings, SettingsContent};
 use std::sync::Arc;
-use theme::{Appearance, DEFAULT_ICON_THEME_NAME, SyntaxTheme, Theme, UiDensity};
+use theme::{Appearance, SyntaxTheme, Theme, UiDensity};
 
 const MIN_FONT_SIZE: Pixels = px(6.0);
 const MAX_FONT_SIZE: Pixels = px(100.0);
@@ -297,48 +297,18 @@ pub fn set_icon_theme(
 
 /// Sets the mode for the theme.
 pub fn set_mode(content: &mut SettingsContent, mode: ThemeAppearanceMode) {
-    let theme = content.theme.as_mut();
-
-    if let Some(selection) = theme.theme.as_mut() {
-        match selection {
-            settings::ThemeSelection::Static(_) => {
-                *selection = settings::ThemeSelection::Dynamic {
-                    mode: ThemeAppearanceMode::System,
-                    light: ThemeName(settings::DEFAULT_LIGHT_THEME.into()),
-                    dark: ThemeName(settings::DEFAULT_DARK_THEME.into()),
-                };
-            }
-            settings::ThemeSelection::Dynamic {
-                mode: mode_to_update,
-                ..
-            } => *mode_to_update = mode,
+    match content.theme.theme.as_mut() {
+        Some(settings::ThemeSelection::Dynamic {
+            mode: mode_to_update,
+            ..
+        }) => *mode_to_update = mode,
+        Some(settings::ThemeSelection::Static(_)) | None => {
+            content.theme.theme = Some(settings::ThemeSelection::Dynamic {
+                mode,
+                light: ThemeName(settings::DEFAULT_LIGHT_THEME.into()),
+                dark: ThemeName(settings::DEFAULT_DARK_THEME.into()),
+            });
         }
-    } else {
-        theme.theme = Some(settings::ThemeSelection::Dynamic {
-            mode,
-            light: ThemeName(settings::DEFAULT_LIGHT_THEME.into()),
-            dark: ThemeName(settings::DEFAULT_DARK_THEME.into()),
-        });
-    }
-
-    if let Some(selection) = theme.icon_theme.as_mut() {
-        match selection {
-            settings::IconThemeSelection::Static(icon_theme) => {
-                *selection = settings::IconThemeSelection::Dynamic {
-                    mode,
-                    light: icon_theme.clone(),
-                    dark: icon_theme.clone(),
-                };
-            }
-            settings::IconThemeSelection::Dynamic {
-                mode: mode_to_update,
-                ..
-            } => *mode_to_update = mode,
-        }
-    } else {
-        theme.icon_theme = Some(settings::IconThemeSelection::Static(IconThemeName(
-            DEFAULT_ICON_THEME_NAME.into(),
-        )));
     }
 }
 

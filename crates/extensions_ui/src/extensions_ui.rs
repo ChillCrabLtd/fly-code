@@ -8,32 +8,27 @@ use agent_registry_page::AgentRegistryPage;
 use std::time::Duration;
 use std::{any::TypeId, ops::Range, sync::Arc};
 
-use anyhow::Context as _;
-use collections::BTreeSet;
 use command_palette_hooks::CommandPaletteFilter;
 use editor::{Editor, EditorElement, EditorStyle};
-use extension::registry::{ExtensionMetadata, ExtensionProvides};
+use extension::registry::ExtensionMetadata;
 use extension_host::{ExtensionIndexEntry, ExtensionManifest, ExtensionStore};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::{GitHostingProviderRegistry, parse_git_remote_url};
 use gpui::{
-    Action, App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable,
-    InteractiveElement, KeyContext, ParentElement, Render, Styled, Task, TaskExt, TextStyle,
-    UniformListScrollHandle, WeakEntity, Window, actions, point, uniform_list,
+    App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable, InteractiveElement,
+    KeyContext, ParentElement, Render, Styled, Task, TaskExt, TextStyle, UniformListScrollHandle,
+    WeakEntity, Window, actions, point, uniform_list,
 };
 
 use picker::{Picker, PickerDelegate};
 use project::DirectoryLister;
 
-use flycode_actions::ExtensionCategoryFilter;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::Settings;
-use strum::IntoEnumIterator as _;
 use theme_settings::ThemeSettings;
 use ui::{
-    Banner, CommonAnimationExt, ContextMenu, ListItem, ListItemSpacing, ScrollableHandle,
-    ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple,
+    Banner, CommonAnimationExt, ContextMenu, ListItem, ListItemSpacing, ScrollableHandle, Tooltip,
     WithScrollbar, prelude::*,
 };
 use util::ResultExt;
@@ -43,7 +38,8 @@ use workspace::{
     workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError},
 };
 
-use crate::components::{ExtensionCard, extension_provides_label};
+use crate::agent_registry_components::RegistryFilter;
+use crate::components::ExtensionCard;
 use crate::extension_version_selector::{
     ExtensionVersionSelector, ExtensionVersionSelectorDelegate,
 };
@@ -151,21 +147,6 @@ pub fn init(cx: &mut App) {
         workspace
             .register_action(
                 move |workspace, action: &flycode_actions::Extensions, window, cx| {
-                    let provides_filter = action.category_filter.map(|category| match category {
-                        ExtensionCategoryFilter::Themes => ExtensionProvides::Themes,
-                        ExtensionCategoryFilter::IconThemes => ExtensionProvides::IconThemes,
-                        ExtensionCategoryFilter::Languages => ExtensionProvides::Languages,
-                        ExtensionCategoryFilter::Grammars => ExtensionProvides::Grammars,
-                        ExtensionCategoryFilter::LanguageServers => {
-                            ExtensionProvides::LanguageServers
-                        }
-                        ExtensionCategoryFilter::ContextServers => {
-                            ExtensionProvides::ContextServers
-                        }
-                        ExtensionCategoryFilter::Snippets => ExtensionProvides::Snippets,
-                        ExtensionCategoryFilter::DebugAdapters => ExtensionProvides::DebugAdapters,
-                    });
-
                     let existing = workspace
                         .active_pane()
                         .read(cx)
@@ -174,9 +155,6 @@ pub fn init(cx: &mut App) {
 
                     if let Some(existing) = existing {
                         existing.update(cx, |extensions_page, cx| {
-                            if provides_filter.is_some() {
-                                extensions_page.change_provides_filter(provides_filter, cx);
-                            }
                             if let Some(id) = action.id.as_ref() {
                                 extensions_page.focus_extension(id, window, cx);
                             }
@@ -184,13 +162,8 @@ pub fn init(cx: &mut App) {
 
                         workspace.activate_item(&existing, true, true, window, cx);
                     } else {
-                        let extensions_page = ExtensionsPage::new(
-                            workspace,
-                            provides_filter,
-                            action.id.as_deref(),
-                            window,
-                            cx,
-                        );
+                        let extensions_page =
+                            ExtensionsPage::new(workspace, action.id.as_deref(), window, cx);
                         workspace.add_item_to_active_pane(
                             Box::new(extensions_page),
                             None,
@@ -318,13 +291,6 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
-enum ExtensionFilter {
-    All,
-    Installed,
-    NotInstalled,
-}
-
 #[derive(Clone, Copy)]
 enum DisplayedExtension {
     /// Index into the installed search results. `remote_index` points to the
@@ -357,15 +323,14 @@ pub struct ExtensionsPage {
     provider_registry: Arc<GitHostingProviderRegistry>,
     list: UniformListScrollHandle,
     fetch_state: ExtensionFetchState,
-    filter: ExtensionFilter,
-    /// Installed extensions matching the current search.
+    filter: RegistryFilter,
+    /// Installed extensions matching the current search. The ones that Fly Code does not
+    /// support come last.
     installed_search_results: Vec<ExtensionIndexEntry>,
     /// Results of the latest fetch, empty if it failed.
     remote_extensions: Vec<ExtensionMetadata>,
     displayed_extensions: Vec<DisplayedExtension>,
     query_editor: Entity<Editor>,
-    query_contains_error: bool,
-    provides_filter: Option<ExtensionProvides>,
     _subscriptions: [gpui::Subscription; 2],
     extension_fetch_task: Option<Task<()>>,
     local_search_task: Option<Task<()>>,
@@ -374,30 +339,26 @@ pub struct ExtensionsPage {
 impl ExtensionsPage {
     pub fn new(
         workspace: &Workspace,
-        provides_filter: Option<ExtensionProvides>,
         focus_extension_id: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
         cx.new(|cx| {
             let extension_store = ExtensionStore::global(cx);
-            let workspace_handle = workspace.weak_handle();
             let subscriptions = [
                 cx.observe(&extension_store, |_: &mut Self, _, cx| cx.notify()),
-                cx.subscribe_in(
+                cx.subscribe(
                     &extension_store,
-                    window,
-                    move |this, _, event, window, cx| match event {
+                    |this: &mut Self, _, event, cx| match event {
                         extension_host::Event::ExtensionsUpdated => {
                             this.update_local_search_results(cx)
                         }
-                        extension_host::Event::ExtensionInstalled(extension_id) => this
-                            .on_extension_installed(
-                                workspace_handle.clone(),
-                                extension_id,
-                                window,
-                                cx,
-                            ),
+                        extension_host::Event::ExtensionInstallFailed(extension_id, error) => {
+                            let message = format!("Could not install {extension_id}: {error}");
+                            this.workspace
+                                .update(cx, |workspace, cx| workspace.show_error(message, cx))
+                                .ok();
+                        }
                         _ => {}
                     },
                 ),
@@ -405,7 +366,7 @@ impl ExtensionsPage {
 
             let query_editor = cx.new(|cx| {
                 let mut input = Editor::single_line(window, cx);
-                input.set_placeholder_text("Search extensions...", window, cx);
+                input.set_placeholder_text("Search language extensions…", window, cx);
                 if let Some(id) = focus_extension_id {
                     input.set_text(format!("id:{id}"), window, cx);
                 }
@@ -422,12 +383,10 @@ impl ExtensionsPage {
                 provider_registry,
                 list: scroll_handle,
                 fetch_state: ExtensionFetchState::Fetching,
-                filter: ExtensionFilter::All,
+                filter: RegistryFilter::All,
                 installed_search_results: Vec::new(),
                 remote_extensions: Vec::new(),
                 displayed_extensions: Vec::new(),
-                query_contains_error: false,
-                provides_filter,
                 extension_fetch_task: None,
                 local_search_task: None,
                 _subscriptions: subscriptions,
@@ -445,52 +404,6 @@ impl ExtensionsPage {
             .unwrap_or(IconName::Link)
     }
 
-    fn on_extension_installed(
-        &mut self,
-        workspace: WeakEntity<Workspace>,
-        extension_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let extension_store = self.extension_store.read(cx);
-        let themes = extension_store
-            .extension_themes(extension_id)
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>();
-        if !themes.is_empty() {
-            workspace
-                .update(cx, |_workspace, cx| {
-                    window.dispatch_action(
-                        flycode_actions::theme_selector::Toggle {
-                            themes_filter: Some(themes),
-                        }
-                        .boxed_clone(),
-                        cx,
-                    );
-                })
-                .ok();
-            return;
-        }
-
-        let icon_themes = extension_store
-            .extension_icon_themes(extension_id)
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>();
-        if !icon_themes.is_empty() {
-            workspace
-                .update(cx, |_workspace, cx| {
-                    window.dispatch_action(
-                        flycode_actions::icon_theme_selector::Toggle {
-                            themes_filter: Some(icon_themes),
-                        }
-                        .boxed_clone(),
-                        cx,
-                    );
-                })
-                .ok();
-        }
-    }
-
     /// Runs the search against the locally installed extensions, independently of
     /// the remote fetch, so local results show up without waiting for the server.
     fn update_local_search_results(&mut self, cx: &mut Context<Self>) {
@@ -504,7 +417,7 @@ impl ExtensionsPage {
             .collect::<Vec<_>>();
 
         self.local_search_task = Some(cx.spawn(async move |this, cx| {
-            let results = match search.as_deref() {
+            let mut results = match search.as_deref() {
                 None => {
                     installed_extensions
                         .sort_by_cached_key(|extension| extension.manifest.name.to_lowercase());
@@ -545,6 +458,8 @@ impl ExtensionsPage {
                 }
             };
 
+            results.sort_by_key(|extension| !extension.manifest.provides_language_support());
+
             this.update(cx, |this, cx| {
                 this.installed_search_results = results;
                 this.rebuild_displayed_extensions(cx);
@@ -555,24 +470,8 @@ impl ExtensionsPage {
 
     fn rebuild_displayed_extensions(&mut self, cx: &mut Context<Self>) {
         let installed_extensions = self.extension_store.read(cx).installed_extensions();
-        let provides_filter = self.provides_filter;
-
-        let installed_rows =
-            self.installed_search_results
-                .iter()
-                .enumerate()
-                .filter(|(_, extension)| {
-                    provides_filter
-                        .is_none_or(|provides| extension.manifest.provides().contains(&provides))
-                });
-        let remote_rows = self
-            .remote_extensions
-            .iter()
-            .enumerate()
-            .filter(|(_, extension)| {
-                provides_filter
-                    .is_none_or(|provides| extension.manifest.provides.contains(&provides))
-            });
+        let installed_rows = self.installed_search_results.iter().enumerate();
+        let remote_rows = self.remote_extensions.iter().enumerate();
         let installed_row = |(index, extension): (usize, &ExtensionIndexEntry)| {
             let remote_index = (!extension.dev).then(|| {
                 self.remote_extensions
@@ -587,16 +486,21 @@ impl ExtensionsPage {
         let remote_row = |(index, _)| DisplayedExtension::Remote(index);
 
         self.displayed_extensions = match self.filter {
-            ExtensionFilter::All if self.fetch_state == ExtensionFetchState::Failed => {
-                installed_rows.map(installed_row).collect()
+            RegistryFilter::All if self.fetch_state == ExtensionFetchState::Failed => {
+                installed_rows
+                    .filter(|(_, extension)| extension.manifest.provides_language_support())
+                    .map(installed_row)
+                    .collect()
             }
-            ExtensionFilter::All => installed_rows
-                .filter(|(_, extension)| extension.dev)
+            RegistryFilter::All => installed_rows
+                .filter(|(_, extension)| {
+                    extension.dev && extension.manifest.provides_language_support()
+                })
                 .map(installed_row)
                 .chain(remote_rows.map(remote_row))
                 .collect(),
-            ExtensionFilter::Installed => installed_rows.map(installed_row).collect(),
-            ExtensionFilter::NotInstalled => remote_rows
+            RegistryFilter::Installed => installed_rows.map(installed_row).collect(),
+            RegistryFilter::NotInstalled => remote_rows
                 .filter(|(_, extension)| !installed_extensions.contains_key(&extension.id))
                 .map(remote_row)
                 .collect(),
@@ -618,7 +522,6 @@ impl ExtensionsPage {
         cx: &mut Context<Self>,
     ) {
         let search = self.search_query(cx);
-        let provides_filter = BTreeSet::from_iter(self.provides_filter);
         self.fetch_state = ExtensionFetchState::Fetching;
         cx.notify();
 
@@ -642,12 +545,12 @@ impl ExtensionsPage {
                         let latest = versions
                             .into_iter()
                             .max_by_key(|version| version.published_at)
-                            .context("no extension found")?;
-                        Ok(vec![latest])
+                            .filter(|latest| latest.manifest.provides_language_support());
+                        Ok(latest.into_iter().collect::<Vec<_>>())
                     })
                 } else {
                     extension_store.update(cx, |store, cx| {
-                        store.fetch_extensions(search.as_deref(), Some(&provides_filter), cx)
+                        store.fetch_extensions(search.as_deref(), cx)
                     })
                 }
             }) else {
@@ -710,7 +613,9 @@ impl ExtensionsPage {
                     .repository
                     .as_deref()
                     .map(|url| self.get_repository_icon(url));
-                let card = if extension.dev {
+                let card = if !manifest.provides_language_support() {
+                    ExtensionCard::for_unsupported(manifest, extension_store)
+                } else if extension.dev {
                     ExtensionCard::for_dev(manifest, extension_store)
                 } else {
                     ExtensionCard::for_installed(manifest, extension_store)
@@ -732,12 +637,11 @@ impl ExtensionsPage {
         Some(
             ExtensionCard::for_remote(extension, extension_store, cx)
                 .repository_icon(self.get_repository_icon(&extension.manifest.repository))
-                .context_menu(move |extension_id, authors, window, cx| {
+                .context_menu(move |extension_id, window, cx| {
                     let this = weak_self.upgrade()?;
                     Some(Self::render_remote_extension_context_menu(
                         &this,
                         extension_id,
-                        authors,
                         window,
                         cx,
                     ))
@@ -748,14 +652,13 @@ impl ExtensionsPage {
     fn render_remote_extension_context_menu(
         this: &Entity<Self>,
         extension_id: Arc<str>,
-        authors: SharedString,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<ContextMenu> {
         ContextMenu::build(window, cx, |context_menu, window, _| {
             context_menu
                 .entry(
-                    "Install Another Version...",
+                    "Install Another Version…",
                     None,
                     window.handler_for(this, {
                         let extension_id = extension_id.clone();
@@ -764,14 +667,8 @@ impl ExtensionsPage {
                         }
                     }),
                 )
-                .entry("Copy Extension ID", None, {
-                    let extension_id = extension_id.clone();
-                    move |_, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(extension_id.to_string()));
-                    }
-                })
-                .entry("Copy Author Info", None, move |_, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(authors.to_string()));
+                .entry("Copy Extension ID", None, move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(extension_id.to_string()));
                 })
         })
     }
@@ -815,16 +712,20 @@ impl ExtensionsPage {
 
     fn render_search(&self, cx: &mut Context<Self>) -> Div {
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
-        key_context.add("BufferSearchBar");
-
-        let editor_border = if self.query_contains_error {
-            Color::Error.color(cx)
-        } else {
-            cx.theme().colors().border
-        };
+        key_context.add("ExtensionsPage");
 
         h_flex()
             .key_context(key_context)
+            .on_action(
+                cx.listener(|this, _: &editor::actions::Cancel, window, cx| {
+                    if this.search_query(cx).is_some() {
+                        this.query_editor
+                            .update(cx, |editor, cx| editor.clear(window, cx));
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .h_8()
             .min_w(rems_from_px(384_f32))
             .flex_1()
@@ -832,7 +733,7 @@ impl ExtensionsPage {
             .pr_2()
             .gap_2()
             .border_1()
-            .border_color(editor_border)
+            .border_color(cx.theme().colors().border)
             .rounded_md()
             .child(Icon::new(IconName::MagnifyingGlass).color(Color::Muted))
             .child(
@@ -897,7 +798,6 @@ impl ExtensionsPage {
         cx: &mut Context<Self>,
     ) {
         if let editor::EditorEvent::Edited { .. } = event {
-            self.query_contains_error = false;
             self.refresh_search(cx);
         }
     }
@@ -920,15 +820,6 @@ impl ExtensionsPage {
         self.refresh_search(cx);
     }
 
-    pub fn change_provides_filter(
-        &mut self,
-        provides_filter: Option<ExtensionProvides>,
-        cx: &mut Context<Self>,
-    ) {
-        self.provides_filter = provides_filter;
-        self.refresh_search(cx);
-    }
-
     pub fn search_query(&self, cx: &mut App) -> Option<String> {
         let search = self.query_editor.read(cx).text(cx);
         if search.trim().is_empty() {
@@ -941,37 +832,22 @@ impl ExtensionsPage {
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_search = self.search_query(cx).is_some();
 
-        let fetch_is_relevant = self.filter != ExtensionFilter::Installed;
+        let fetch_is_relevant = self.filter != RegistryFilter::Installed;
         let fetch_failure_is_relevant =
             self.fetch_state == ExtensionFetchState::Failed && fetch_is_relevant;
         let is_loading = self.fetch_state == ExtensionFetchState::Fetching && fetch_is_relevant;
         let message = if is_loading {
             "Loading extensions…"
         } else if fetch_failure_is_relevant {
-            "Failed to load extensions. Please check your connection and try again."
+            "Could not load extensions. Check your connection and try again."
         } else {
-            match self.filter {
-                ExtensionFilter::All => {
-                    if has_search {
-                        "No extensions that match your search."
-                    } else {
-                        "No extensions."
-                    }
-                }
-                ExtensionFilter::Installed => {
-                    if has_search {
-                        "No installed extensions that match your search."
-                    } else {
-                        "No installed extensions."
-                    }
-                }
-                ExtensionFilter::NotInstalled => {
-                    if has_search {
-                        "No not installed extensions that match your search."
-                    } else {
-                        "No not installed extensions."
-                    }
-                }
+            match (self.filter, has_search) {
+                (RegistryFilter::Installed, true) => "No installed extension matches your search.",
+                (RegistryFilter::Installed, false) => "No extensions installed yet.",
+                (RegistryFilter::NotInstalled, true) => "No other extension matches your search.",
+                (RegistryFilter::NotInstalled, false) => "All extensions are installed.",
+                (RegistryFilter::All, true) => "No extension matches your search.",
+                (RegistryFilter::All, false) => "No extensions available.",
             }
         };
 
@@ -998,7 +874,7 @@ impl ExtensionsPage {
                                 .color(Color::Warning),
                         )
                     })
-                    .child(Label::new(message)),
+                    .child(Label::new(message).color(Color::Muted)),
             )
             .when(fetch_failure_is_relevant, |this| {
                 this.child(self.retry_button(cx))
@@ -1166,10 +1042,10 @@ impl Render for ExtensionsPage {
             .bg(cx.theme().colors().editor_background)
             .child(
                 v_flex()
+                    .p_4()
                     .gap_4()
-                    .pt_4()
-                    .px_4()
-                    .bg(cx.theme().colors().editor_background)
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
                     .child(
                         h_flex()
                             .w_full()
@@ -1180,6 +1056,10 @@ impl Render for ExtensionsPage {
                                 Button::new("install-dev-extension", "Install Dev Extension")
                                     .style(ButtonStyle::Outlined)
                                     .size(ButtonSize::Medium)
+                                    .tab_index(0isize)
+                                    .tooltip(Tooltip::text(
+                                        "Build and install a language extension from a folder",
+                                    ))
                                     .on_click(|_event, window, cx| {
                                         window.dispatch_action(Box::new(InstallDevExtension), cx)
                                     }),
@@ -1191,102 +1071,11 @@ impl Render for ExtensionsPage {
                             .flex_wrap()
                             .gap_2()
                             .child(self.render_search(cx))
-                            .child(
-                                div().child(
-                                    ToggleButtonGroup::single_row(
-                                        "filter-buttons",
-                                        [
-                                            ToggleButtonSimple::new(
-                                                "All",
-                                                cx.listener(|this, _event, _, cx| {
-                                                    this.filter = ExtensionFilter::All;
-                                                    this.rebuild_displayed_extensions(cx);
-                                                    this.scroll_to_top(cx);
-                                                }),
-                                            ),
-                                            ToggleButtonSimple::new(
-                                                "Installed",
-                                                cx.listener(|this, _event, _, cx| {
-                                                    this.filter = ExtensionFilter::Installed;
-                                                    this.rebuild_displayed_extensions(cx);
-                                                    this.scroll_to_top(cx);
-                                                }),
-                                            ),
-                                            ToggleButtonSimple::new(
-                                                "Not Installed",
-                                                cx.listener(|this, _event, _, cx| {
-                                                    this.filter = ExtensionFilter::NotInstalled;
-                                                    this.rebuild_displayed_extensions(cx);
-                                                    this.scroll_to_top(cx);
-                                                }),
-                                            ),
-                                        ],
-                                    )
-                                    .style(ToggleButtonGroupStyle::Outlined)
-                                    .size(ToggleButtonGroupSize::Custom(rems_from_px(30_f32)))
-                                    .label_size(LabelSize::Default)
-                                    .auto_width()
-                                    .selected_index(match self.filter {
-                                        ExtensionFilter::All => 0,
-                                        ExtensionFilter::Installed => 1,
-                                        ExtensionFilter::NotInstalled => 2,
-                                    })
-                                    .into_any_element(),
-                                ),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .id("filter-row")
-                    .gap_2()
-                    .py_2p5()
-                    .px_4()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .overflow_x_scroll()
-                    .child(
-                        Button::new("filter-all-categories", "All")
-                            .when(self.provides_filter.is_none(), |button| {
-                                button.style(ButtonStyle::Filled)
-                            })
-                            .when(self.provides_filter.is_some(), |button| {
-                                button.style(ButtonStyle::Subtle)
-                            })
-                            .toggle_state(self.provides_filter.is_none())
-                            .on_click(cx.listener(|this, _event, _, cx| {
-                                this.change_provides_filter(None, cx);
+                            .child(self.filter.buttons(cx, |this, filter, cx| {
+                                this.filter = filter;
+                                this.rebuild_displayed_extensions(cx);
+                                this.scroll_to_top(cx);
                             })),
-                    )
-                    .children(
-                        ExtensionProvides::iter()
-                            .filter(|provides| match provides {
-                                ExtensionProvides::AgentServers
-                                | ExtensionProvides::Grammars
-                                | ExtensionProvides::IndexedDocsProviders
-                                | ExtensionProvides::SlashCommands
-                                | ExtensionProvides::Themes
-                                | ExtensionProvides::Panels => false,
-                                _ => true,
-                            })
-                            .map(|provides| {
-                                let label = extension_provides_label(provides);
-                                let button_id =
-                                    SharedString::from(format!("filter-category-{}", label));
-
-                                Button::new(button_id, label)
-                                    .style(if self.provides_filter == Some(provides) {
-                                        ButtonStyle::Filled
-                                    } else {
-                                        ButtonStyle::Subtle
-                                    })
-                                    .toggle_state(self.provides_filter == Some(provides))
-                                    .on_click({
-                                        cx.listener(move |this, _event, _, cx| {
-                                            this.change_provides_filter(Some(provides), cx);
-                                        })
-                                    })
-                            }),
                     ),
             )
             .child(v_flex().px_4().size_full().overflow_y_hidden().map(|this| {
@@ -1298,7 +1087,7 @@ impl Render for ExtensionsPage {
                     let scroll_handle = &self.list;
                     this.when(
                         self.fetch_state == ExtensionFetchState::Failed
-                            && self.filter == ExtensionFilter::All,
+                            && self.filter == RegistryFilter::All,
                         |this| {
                             this.child(
                                 div().pt_4().child(
@@ -1306,7 +1095,7 @@ impl Render for ExtensionsPage {
                                         .severity(Severity::Warning)
                                         .child(
                                             Label::new(
-                                                "Failed to load extensions. Showing installed extensions only.",
+                                                "Could not load extensions. Showing installed ones only.",
                                             )
                                             .mt_0p5(),
                                         )
@@ -1341,6 +1130,10 @@ impl Item for ExtensionsPage {
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         "Extensions".into()
+    }
+
+    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::Blocks))
     }
 
     fn show_toolbar(&self) -> bool {

@@ -10,6 +10,7 @@ pub mod remote_debug;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows_only_instance;
 
+use agent_panel::AgentPanel;
 use anyhow::Context as _;
 pub use app_menus::*;
 use assets::Assets;
@@ -18,8 +19,6 @@ use breadcrumbs::Breadcrumbs;
 use collections::VecDeque;
 use debugger_ui::debugger_panel::DebugPanel;
 use editor::{Editor, MultiBuffer};
-use extension_host::ExtensionStore;
-use fs::Fs;
 use futures::{StreamExt, channel::mpsc, select_biased};
 use git_ui::branch_diff::BranchDiffToolbar;
 use git_ui::commit_view::CommitViewToolbar;
@@ -73,8 +72,8 @@ use std::{
     sync::atomic::{self, AtomicBool},
 };
 use terminal_view::terminal_panel::{self, TerminalPanel};
-use theme::{ActiveTheme, SystemAppearance, ThemeRegistry};
-use theme_settings::{ThemeSettings, load_user_theme};
+use theme::ActiveTheme;
+use theme_settings::ThemeSettings;
 use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, prelude::*};
 use util::markdown::MarkdownString;
 use util::rel_path::RelPath;
@@ -614,6 +613,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
         let debug_panel = DebugPanel::load(workspace_handle.clone(), cx);
+        let agent_panel = AgentPanel::load(workspace_handle.clone(), cx.clone());
 
         async fn add_panel_when_ready(
             panel_task: impl Future<Output = anyhow::Result<Entity<impl workspace::Panel>>> + 'static,
@@ -636,6 +636,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
+            add_panel_when_ready(agent_panel, workspace_handle.clone(), cx.clone()),
         );
 
         workspace_handle.update_in(cx, |workspace, window, cx| {
@@ -2278,100 +2279,6 @@ fn open_settings_file(
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
-}
-
-/// Eagerly loads the active theme and icon theme based on the selections in the
-/// theme settings.
-///
-/// This fast path exists to load these themes as soon as possible so the user
-/// doesn't see the default themes while waiting on extensions to load.
-pub(crate) fn eager_load_active_theme_and_icon_theme(fs: Arc<dyn Fs>, cx: &mut App) {
-    let extension_store = ExtensionStore::global(cx);
-    let theme_registry = ThemeRegistry::global(cx);
-    let theme_settings = ThemeSettings::get_global(cx);
-    let appearance = SystemAppearance::global(cx).0;
-
-    enum LoadTarget {
-        Theme(PathBuf),
-        IconTheme((PathBuf, PathBuf)),
-    }
-
-    let theme_name = theme_settings.theme.name(appearance);
-    let icon_theme_name = theme_settings.icon_theme.name(appearance);
-    let themes_to_load = [
-        theme_registry
-            .get(&theme_name.0)
-            .is_err()
-            .then(|| {
-                extension_store
-                    .read(cx)
-                    .path_to_extension_theme(&theme_name.0)
-            })
-            .flatten()
-            .map(LoadTarget::Theme),
-        theme_registry
-            .get_icon_theme(&icon_theme_name.0)
-            .is_err()
-            .then(|| {
-                extension_store
-                    .read(cx)
-                    .path_to_extension_icon_theme(&icon_theme_name.0)
-            })
-            .flatten()
-            .map(LoadTarget::IconTheme),
-    ];
-
-    enum ReloadTarget {
-        Theme,
-        IconTheme,
-    }
-
-    let executor = cx.background_executor();
-    let mut themes_to_load = themes_to_load.into_iter().flatten().peekable();
-
-    if themes_to_load.peek().is_none() {
-        return;
-    }
-
-    let reload_tasks = themes_to_load.map(|load_target| {
-        let theme_registry = theme_registry.clone();
-        let fs = fs.clone();
-
-        executor.spawn(async move {
-            match load_target {
-                LoadTarget::Theme(theme_path) => {
-                    let bytes = fs
-                        .load_bytes(&theme_path)
-                        .await
-                        .with_context(|| format!("loading theme bytes from {theme_path:?}"))
-                        .log_err()?;
-                    load_user_theme(&theme_registry, &bytes).log_err()?;
-                    Some(ReloadTarget::Theme)
-                }
-                LoadTarget::IconTheme((icon_theme_path, icons_root_path)) => {
-                    let bytes = fs
-                        .load_bytes(&icon_theme_path)
-                        .await
-                        .with_context(|| format!("loading icon bytes from {icon_theme_path:?}"))
-                        .log_err()?;
-                    theme_registry
-                        .load_icon_theme(&icon_theme_path, &icons_root_path, bytes)
-                        .log_err()?;
-                    Some(ReloadTarget::IconTheme)
-                }
-            }
-        })
-    });
-    let reload_targets = cx
-        .foreground_executor()
-        .block_on(futures::future::join_all(reload_tasks));
-
-    for reload_target in reload_targets.into_iter().flatten() {
-        match reload_target {
-            ReloadTarget::Theme => theme_settings::reload_theme(cx),
-            ReloadTarget::IconTheme => theme_settings::reload_icon_theme(cx),
-        };
-    }
 }
 
 #[cfg(test)]
@@ -5351,6 +5258,7 @@ mod tests {
             let expected_namespaces = vec![
                 "action",
                 "activity_indicator",
+                "agent_panel",
                 "app_menu",
                 "branch_picker",
                 "branches",
@@ -5372,7 +5280,6 @@ mod tests {
                 "git_picker",
                 "go_to_line",
                 "highlights_tree_view",
-                "icon_theme_selector",
                 "image_viewer",
                 "journal",
                 "keymap_editor",
@@ -5383,7 +5290,6 @@ mod tests {
                 "lsp_tool",
                 "markdown",
                 "menu",
-                "multi_workspace",
                 "new_process_modal",
                 "outline",
                 "outline_panel",
@@ -5411,7 +5317,6 @@ mod tests {
                 "terminal_panel",
                 "text_finder",
                 "theme",
-                "theme_selector",
                 "toast",
                 "toolchain",
                 "variable_list",
@@ -5422,7 +5327,6 @@ mod tests {
                 "worktree_picker",
                 "zed",
                 "flycode_actions",
-                "extension_panel",
                 "flycode",
             ];
             assert_eq!(

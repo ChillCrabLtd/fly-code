@@ -29,11 +29,9 @@ mod workspace_settings;
 
 pub use dock::Panel;
 pub use multi_workspace::{
-    CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
-    MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
-    NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup, ProjectGroupKey,
+    DraggedSidebar, MultiWorkspace, MultiWorkspaceEvent, ProjectGroup, ProjectGroupKey,
     RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent, SidebarHandle,
-    SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar,
+    SidebarRenderState, SidebarSide,
 };
 pub use path_list::{PathList, SerializedPathList};
 pub use remote::RemoteConnectionIdentity;
@@ -171,7 +169,6 @@ use crate::{
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
 
 /// The width of an open dock that has no panel to show.
-const EMPTY_DOCK_WIDTH: Pixels = px(300.);
 pub const MAX_RECENT_SELECTIONS: usize = 20;
 
 /// Which optional window-title variables are actually referenced by the active
@@ -412,8 +409,6 @@ actions!(
         CloseWindow,
         /// Closes the current project.
         CloseProject,
-        /// Opens the feedback dialog.
-        Feedback,
         /// Moves the focused panel to the next position.
         MoveFocusedPanelToNextPosition,
         /// Creates a new file.
@@ -4570,37 +4565,6 @@ impl Workspace {
         did_focus_panel
     }
 
-    /// Like [`Workspace::toggle_panel_focus`], for one of several panels of the same type.
-    pub fn toggle_panel_focus_by_id(
-        &mut self,
-        panel_id: EntityId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let mut did_focus_panel = false;
-        self.focus_or_unfocus_matching_panel(
-            &|dock| dock.panel_index_for_id(panel_id),
-            window,
-            cx,
-            &mut |panel, window, cx| {
-                did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
-                did_focus_panel
-            },
-        );
-
-        if !did_focus_panel && WorkspaceSettings::get_global(cx).close_panel_on_toggle {
-            for dock in self.all_docks() {
-                dock.update(cx, |dock, cx| {
-                    if dock.panel_index_for_id(panel_id).is_some() {
-                        dock.set_open(false, window, cx);
-                    }
-                });
-            }
-        }
-
-        did_focus_panel
-    }
-
     pub fn focus_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = self.active_item(cx) {
             item.item_focus_handle(cx).focus(window, cx);
@@ -4616,25 +4580,10 @@ impl Workspace {
         cx: &mut Context<Self>,
         should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
     ) -> Option<Arc<dyn PanelHandle>> {
-        self.focus_or_unfocus_matching_panel(
-            &|dock| dock.panel_index_for_type::<T>(),
-            window,
-            cx,
-            should_focus,
-        )
-    }
-
-    fn focus_or_unfocus_matching_panel(
-        &mut self,
-        panel_index: &dyn Fn(&Dock) -> Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
-    ) -> Option<Arc<dyn PanelHandle>> {
         let mut result_panel = None;
         let mut serialize = false;
         for dock in self.all_docks() {
-            if let Some(panel_index) = panel_index(dock.read(cx)) {
+            if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
                 let mut focus_center = false;
                 let panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
@@ -7870,9 +7819,6 @@ impl Workspace {
                     .unwrap_or_else(|| panel.default_size(window, cx));
                 container = container.h(size);
             }
-        } else if dock.shows_placeholder() {
-            container = container.w(EMPTY_DOCK_WIDTH);
-            container.style().flex_shrink = Some(1.0);
         }
 
         Some(container)
@@ -11183,14 +11129,24 @@ pub fn with_active_or_new_workspace(
     cx: &mut App,
     f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send + 'static,
 ) {
-    match cx
+    let active_workspace = cx
         .active_window()
-        .and_then(|w| w.downcast::<MultiWorkspace>())
-    {
+        .and_then(|window| window.downcast::<MultiWorkspace>());
+    let frontmost_workspace = || {
+        cx.window_stack()
+            .unwrap_or_else(|| cx.windows())
+            .into_iter()
+            .find_map(|window| window.downcast::<MultiWorkspace>())
+    };
+    let brings_window_forward = active_workspace.is_none();
+    match active_workspace.or_else(frontmost_workspace) {
         Some(multi_workspace) => {
             cx.defer(move |cx| {
                 multi_workspace
                     .update(cx, |multi_workspace, window, cx| {
+                        if brings_window_forward {
+                            window.activate_window();
+                        }
                         let workspace = multi_workspace.workspace().clone();
                         workspace.update(cx, |workspace, cx| f(workspace, window, cx));
                     })
@@ -18495,7 +18451,7 @@ mod tests {
         assert_eq!(
             parsed["theme"],
             serde_json::json!({
-                "mode": "system",
+                "mode": "light",
                 "light": "Fly Code Light",
                 "dark": "Fly Code Dark"
             })
@@ -18508,7 +18464,7 @@ mod tests {
         cx.run_until_parked();
 
         let settings_text = SettingsStore::load_settings(&settings_fs).await.unwrap();
-        assert!(settings_text.contains(r#""mode": "light""#));
+        assert!(settings_text.contains(r#""mode": "dark""#));
     }
 
     fn dirty_project_item(id: u64, path: &str, cx: &mut App) -> Entity<TestProjectItem> {

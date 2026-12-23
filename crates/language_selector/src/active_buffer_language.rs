@@ -49,7 +49,7 @@ impl Render for ActiveBufferLanguage {
             let active_language_text = if let Some(active_language_text) = active_language {
                 active_language_text.to_string()
             } else {
-                "Unknown".to_string()
+                "Plain Text".to_string()
             };
 
             el.child(

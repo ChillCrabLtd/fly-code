@@ -1,6 +1,6 @@
 use crate::{
-    NewFile, Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation, Workspace,
-    WorkspaceSettings,
+    DeploySearch, NewFile, NewTerminal, Open, OpenMode, PathList, RecentWorkspace,
+    SerializedWorkspaceLocation, ToggleFileFinder, Workspace, WorkspaceSettings,
     item::{Item, ItemEvent},
     persistence::WorkspaceDb,
 };
@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
 use ui::{ButtonLike, Divider, DividerColor, KeyBinding, prelude::*};
-use util::ResultExt;
+use util::{ResultExt, paths::PathExt as _};
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
 #[action(namespace = welcome)]
@@ -40,16 +40,15 @@ impl SectionHeader {
 }
 
 impl RenderOnce for SectionHeader {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         h_flex()
             .px_1()
             .mb_2()
             .gap_2()
             .child(
-                Label::new(self.title.to_ascii_uppercase())
-                    .buffer_font(cx)
+                Label::new(self.title)
                     .color(Color::Muted)
-                    .size(LabelSize::XSmall),
+                    .size(LabelSize::Small),
             )
             .child(Divider::horizontal().color(DividerColor::BorderVariant))
     }
@@ -58,6 +57,7 @@ impl RenderOnce for SectionHeader {
 #[derive(IntoElement)]
 struct SectionButton {
     label: SharedString,
+    detail: Option<SharedString>,
     icon: IconName,
     action: Box<dyn Action>,
     tab_index: usize,
@@ -74,11 +74,18 @@ impl SectionButton {
     ) -> Self {
         Self {
             label: label.into(),
+            detail: None,
             icon,
             action: action.boxed_clone(),
             tab_index,
             focus_handle,
         }
+    }
+
+    /// Shows muted text after the label, such as where a project is.
+    fn detail(mut self, detail: Option<SharedString>) -> Self {
+        self.detail = detail;
+        self
     }
 }
 
@@ -106,7 +113,15 @@ impl RenderOnce for SectionButton {
                                     .color(Color::Muted)
                                     .size(IconSize::Small),
                             )
-                            .child(Label::new(self.label).truncate()),
+                            .child(Label::new(self.label).flex_none())
+                            .when_some(self.detail, |this, detail| {
+                                this.child(
+                                    Label::new(detail)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate_start(),
+                                )
+                            }),
                     )
                     .child(
                         KeyBinding::for_action_in(action_ref, &self.focus_handle, cx)
@@ -119,36 +134,21 @@ impl RenderOnce for SectionButton {
     }
 }
 
-enum SectionVisibility {
-    Always,
-}
-
-impl SectionVisibility {
-    fn is_visible(&self) -> bool {
-        match self {
-            SectionVisibility::Always => true,
-        }
-    }
-}
-
 struct SectionEntry {
     icon: IconName,
     title: &'static str,
     action: &'static dyn Action,
-    visibility_guard: SectionVisibility,
 }
 
 impl SectionEntry {
-    fn render(&self, button_index: usize, focus: &FocusHandle) -> Option<impl IntoElement> {
-        self.visibility_guard.is_visible().then(|| {
-            SectionButton::new(
-                self.title,
-                self.icon,
-                self.action,
-                button_index,
-                focus.clone(),
-            )
-        })
+    fn render(&self, button_index: usize, focus: &FocusHandle) -> impl IntoElement {
+        SectionButton::new(
+            self.title,
+            self.icon,
+            self.action,
+            button_index,
+            focus.clone(),
+        )
     }
 }
 
@@ -160,25 +160,21 @@ const CONTENT: (Section<4>, Section<3>) = (
                 icon: IconName::Plus,
                 title: "New File",
                 action: &NewFile,
-                visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
                 icon: IconName::FolderOpen,
                 title: "Open Project",
                 action: &Open::DEFAULT,
-                visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
                 icon: IconName::CloudDownload,
                 title: "Clone Repository",
                 action: &GitClone,
-                visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
                 icon: IconName::ListCollapse,
                 title: "Open Command Palette",
                 action: &command_palette::Toggle,
-                visibility_guard: SectionVisibility::Always,
             },
         ],
     },
@@ -189,22 +185,16 @@ const CONTENT: (Section<4>, Section<3>) = (
                 icon: IconName::Settings,
                 title: "Open Settings",
                 action: &OpenSettings,
-                visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
                 icon: IconName::Keyboard,
                 title: "Customize Keymaps",
                 action: &OpenKeymap,
-                visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
                 icon: IconName::Blocks,
                 title: "Explore Extensions",
-                action: &Extensions {
-                    category_filter: None,
-                    id: None,
-                },
-                visibility_guard: SectionVisibility::Always,
+                action: &Extensions { id: None },
             },
         ],
     },
@@ -224,9 +214,29 @@ impl<const COLS: usize> Section<COLS> {
                 self.entries
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, entry)| entry.render(index_offset + index, focus)),
+                    .map(|(index, entry)| entry.render(index_offset + index, focus)),
             )
     }
+}
+
+/// The shortcuts shown in an empty pane of an open project.
+pub(crate) fn shortcut_hints(cx: &mut App) -> impl IntoElement {
+    let hints: [(&'static str, Box<dyn Action>); 4] = [
+        ("Go to File", ToggleFileFinder::default().boxed_clone()),
+        ("Find in Project", DeploySearch::default().boxed_clone()),
+        ("Command Palette", command_palette::Toggle.boxed_clone()),
+        ("New Terminal", NewTerminal::default().boxed_clone()),
+    ];
+    v_flex()
+        .w_64()
+        .gap_2()
+        .justify_center()
+        .children(hints.map(|(label, action)| {
+            h_flex()
+                .justify_between()
+                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                .child(KeyBinding::for_action(&*action, cx).size(rems_from_px(12_f32)))
+        }))
 }
 
 pub struct WelcomePage {
@@ -351,6 +361,7 @@ impl WelcomePage {
             tab_index,
             self.focus_handle.clone(),
         )
+        .detail(parent_directory(paths))
     }
 }
 
@@ -546,6 +557,11 @@ mod persistence {
             }
         }
     }
+}
+
+fn parent_directory(paths: &PathList) -> Option<SharedString> {
+    let parent = paths.paths().first()?.parent()?;
+    Some(parent.compact().to_string_lossy().into_owned().into())
 }
 
 fn project_name(paths: &PathList) -> String {

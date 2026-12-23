@@ -48,8 +48,7 @@ use theme::{GlobalTheme, SyntaxTheme};
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, FluentBuilder, HighlightedLabel, IconButton, IconButtonShape, IndentGuideColors,
-    IndentGuideLayout, KeyBinding, ListItem, ScrollAxes, Scrollbars, Tab, Tooltip, WithScrollbar,
-    prelude::*,
+    IndentGuideLayout, ListItem, ScrollAxes, Scrollbars, Tab, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{RangeExt, ResultExt, TryFutureExt, debug_panic, rel_path::RelPath};
 use workspace::{
@@ -1066,7 +1065,7 @@ impl OutlinePanel {
         cx.new(|cx| {
             let filter_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Search buffer symbols…", window, cx);
+                editor.set_placeholder_text("Search symbols…", window, cx);
                 editor
             });
             let filter_update_subscription = cx.subscribe_in(
@@ -5265,9 +5264,9 @@ impl OutlinePanel {
     ) -> impl IntoElement {
         let contents = if self.cached_entries.is_empty() {
             let header = if query.is_some() {
-                "No matches for query"
+                "No matches"
             } else {
-                "No outlines available"
+                "No outline"
             };
 
             v_flex()
@@ -5276,23 +5275,24 @@ impl OutlinePanel {
                 .flex_1()
                 .justify_center()
                 .size_full()
-                .child(h_flex().justify_center().child(Label::new(header)))
-                .when_some(query, |panel, query| {
-                    panel.child(
-                        h_flex()
-                            .px_0p5()
-                            .justify_center()
-                            .bg(cx.theme().colors().element_selected.opacity(0.2))
-                            .child(Label::new(query)),
-                    )
-                })
+                .px_4()
                 .child(
                     h_flex()
-                        .gap_1()
                         .justify_center()
-                        .child(Label::new("Toggle Panel With").color(Color::Muted))
-                        .child(KeyBinding::for_action(&workspace::ToggleLeftDock, cx)),
+                        .child(Label::new(header).size(LabelSize::Small)),
                 )
+                .when(query.is_none(), |panel| {
+                    let hint = if self.active_editor().is_some() {
+                        "This file has no symbols."
+                    } else {
+                        "Open a file to see its symbols."
+                    };
+                    panel.child(
+                        div()
+                            .text_center()
+                            .child(Label::new(hint).size(LabelSize::Small).color(Color::Muted)),
+                    )
+                })
         } else {
             let list_contents = {
                 let items_len = self.cached_entries.len();
@@ -5692,6 +5692,7 @@ impl Render for OutlinePanel {
         };
 
         let search_query_text = search_query.map(|sq| sq.query.to_string());
+        let has_filterable_entries = query.is_some() || pinned || !self.cached_entries.is_empty();
 
         v_flex()
             .id("outline-panel")
@@ -5745,7 +5746,9 @@ impl Render for OutlinePanel {
                 }),
             )
             .track_focus(&self.focus_handle)
-            .child(self.render_filter_footer(pinned, cx))
+            .when(has_filterable_entries, |outline_panel| {
+                outline_panel.child(self.render_filter_footer(pinned, cx))
+            })
             .when_some(search_query_text, |outline_panel, query_text| {
                 outline_panel.child(
                     h_flex()

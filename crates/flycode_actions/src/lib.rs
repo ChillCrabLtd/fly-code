@@ -60,27 +60,11 @@ actions!(
     ]
 );
 
-#[derive(PartialEq, Clone, Copy, Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ExtensionCategoryFilter {
-    Themes,
-    IconThemes,
-    Languages,
-    Grammars,
-    LanguageServers,
-    ContextServers,
-    Snippets,
-    DebugAdapters,
-}
-
 /// Opens the extensions management interface.
 #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
 #[action(namespace = flycode)]
 #[serde(deny_unknown_fields)]
 pub struct Extensions {
-    /// Filters the extensions page down to extensions that are in the specified category.
-    #[serde(default)]
-    pub category_filter: Option<ExtensionCategoryFilter>,
     /// Focuses just the extension with the specified ID.
     #[serde(default)]
     pub id: Option<String>,
@@ -389,36 +373,6 @@ pub mod theme {
     use gpui::actions;
 
     actions!(theme, [ToggleMode]);
-}
-
-pub mod theme_selector {
-    use gpui::Action;
-    use schemars::JsonSchema;
-    use serde::Deserialize;
-
-    /// Toggles the theme selector interface.
-    #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
-    #[action(namespace = theme_selector)]
-    #[serde(deny_unknown_fields)]
-    pub struct Toggle {
-        /// A list of theme names to filter the theme selector down to.
-        pub themes_filter: Option<Vec<String>>,
-    }
-}
-
-pub mod icon_theme_selector {
-    use gpui::Action;
-    use schemars::JsonSchema;
-    use serde::Deserialize;
-
-    /// Toggles the icon theme selector interface.
-    #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
-    #[action(namespace = icon_theme_selector)]
-    #[serde(deny_unknown_fields)]
-    pub struct Toggle {
-        /// A list of icon theme names to filter the theme selector down to.
-        pub themes_filter: Option<Vec<String>>,
-    }
 }
 
 pub mod search {

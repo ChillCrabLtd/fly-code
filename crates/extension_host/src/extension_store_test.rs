@@ -13,10 +13,8 @@ use async_trait::async_trait;
 use client::{AnyProtoClient, TypedEnvelope, proto};
 use collections::{BTreeMap, HashMap, HashSet};
 use extension::{
-    BuildTaskTemplate, CodeLabel, Command, Completion, ContextServerConfiguration,
-    DebugAdapterBinary, DebugRequest, DebugScenario, DebugTaskDefinition, Extension,
-    ExtensionHostProxy, KeyValueStoreDelegate, LibManifestEntry, ProjectDelegate,
-    StartDebuggingRequestArgumentsRequest, Symbol, WorktreeDelegate,
+    CodeLabel, Command, Completion, Extension, ExtensionHostProxy, LibManifestEntry, Symbol,
+    WorktreeDelegate,
 };
 use fs::{FakeFs, Fs, RealFs, RemoveOptions};
 use futures::{AsyncReadExt, FutureExt, StreamExt, io::BufReader};
@@ -46,7 +44,6 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
-use task::{SpawnInTerminal, ZedDebugConfig};
 use theme::ThemeRegistry;
 use util::{rel_path::rel_path_buf, test::TempTree};
 
@@ -173,8 +170,6 @@ fn remote_sync_includes_language_dependencies() {
         ]
         .into_iter()
         .collect(),
-        themes: BTreeMap::default(),
-        icon_themes: BTreeMap::default(),
     };
 
     assert_eq!(
@@ -220,8 +215,6 @@ fn remote_sync_keeps_shared_language_dependency_once() {
         )]
         .into_iter()
         .collect(),
-        themes: BTreeMap::default(),
-        icon_themes: BTreeMap::default(),
     };
 
     assert_eq!(
@@ -246,30 +239,6 @@ fn remote_sync_keeps_remote_loadable_extensions_without_language_dependency() {
         .into_iter()
         .collect(),
         languages: BTreeMap::default(),
-        themes: BTreeMap::default(),
-        icon_themes: BTreeMap::default(),
-    };
-
-    assert_eq!(remote_sync_extension_ids(&index), ["foo"]);
-}
-
-#[test]
-fn remote_sync_keeps_debug_adapters() {
-    let index = ExtensionIndex {
-        extensions: [(
-            "foo".into(),
-            remote_sync_entry(
-                "foo",
-                r#"
-                [debug_adapters.foo]
-                "#,
-            ),
-        )]
-        .into_iter()
-        .collect(),
-        languages: BTreeMap::default(),
-        themes: BTreeMap::default(),
-        icon_themes: BTreeMap::default(),
     };
 
     assert_eq!(remote_sync_extension_ids(&index), ["foo"]);
@@ -389,8 +358,6 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         description: None,
                         authors: Vec::new(),
                         repository: None,
-                        themes: Default::default(),
-                        icon_themes: Vec::new(),
                         lib: Default::default(),
                         languages: vec![
                             rel_path_buf("languages/erb"),
@@ -403,14 +370,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         .into_iter()
                         .collect(),
                         language_servers: BTreeMap::default(),
-                        context_servers: BTreeMap::default(),
-                        slash_commands: BTreeMap::default(),
-                        snippets: None,
                         capabilities: Vec::new(),
-                        debug_adapters: Default::default(),
-                        debug_locators: Default::default(),
-                        language_model_providers: BTreeMap::default(),
-                        panels: BTreeMap::default(),
                     }),
                     dev: false,
                 },
@@ -426,23 +386,11 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         description: None,
                         authors: vec![],
                         repository: None,
-                        themes: vec![
-                            rel_path_buf("themes/monokai-pro.json"),
-                            rel_path_buf("themes/monokai.json"),
-                        ],
-                        icon_themes: Vec::new(),
                         lib: Default::default(),
                         languages: Default::default(),
                         grammars: BTreeMap::default(),
                         language_servers: BTreeMap::default(),
-                        context_servers: BTreeMap::default(),
-                        slash_commands: BTreeMap::default(),
-                        snippets: None,
                         capabilities: Vec::new(),
-                        debug_adapters: Default::default(),
-                        debug_locators: Default::default(),
-                        language_model_providers: BTreeMap::default(),
-                        panels: BTreeMap::default(),
                     }),
                     dev: false,
                 },
@@ -488,13 +436,9 @@ async fn test_extension_store(cx: &mut TestAppContext) {
         ]
         .into_iter()
         .collect(),
-        themes: BTreeMap::default(),
-        icon_themes: BTreeMap::default(),
     };
 
     let proxy = Arc::new(ExtensionHostProxy::new());
-    let theme_registry = Arc::new(ThemeRegistry::new(Box::new(())));
-    theme_extension::init(proxy.clone(), theme_registry.clone(), cx.executor());
     let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
     language_extension::init(LspAccess::Noop, proxy.clone(), language_registry.clone());
 
@@ -524,7 +468,6 @@ async fn test_extension_store(cx: &mut TestAppContext) {
             assert_eq!(actual_language.matcher, expected_language.matcher);
             assert_eq!(actual_language.hidden, expected_language.hidden);
         }
-        assert_eq!(index.themes, expected_index.themes);
 
         assert_eq!(
             language_registry.language_names(),
@@ -534,7 +477,6 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 LanguageName::new_static("Ruby"),
             ]
         );
-        assert_eq!(theme_registry.list_names(), ["Fly Code Dark"]);
     });
 
     fs.insert_tree(
@@ -576,20 +518,11 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 description: None,
                 authors: vec![],
                 repository: None,
-                themes: vec![rel_path_buf("themes/gruvbox.json")],
-                icon_themes: Vec::new(),
                 lib: Default::default(),
                 languages: Default::default(),
                 grammars: BTreeMap::default(),
                 language_servers: BTreeMap::default(),
-                context_servers: BTreeMap::default(),
-                slash_commands: BTreeMap::default(),
-                snippets: None,
                 capabilities: Vec::new(),
-                debug_adapters: Default::default(),
-                debug_locators: Default::default(),
-                language_model_providers: BTreeMap::default(),
-                panels: BTreeMap::default(),
             }),
             dev: false,
         },
@@ -611,9 +544,6 @@ async fn test_extension_store(cx: &mut TestAppContext) {
         }
 
         assert_eq!(index.extensions, expected_index.extensions);
-        assert_eq!(index.themes, expected_index.themes);
-
-        assert_eq!(theme_registry.list_names(), ["Fly Code Dark"]);
     });
 
     let prev_fs_metadata_call_count = fs.metadata_call_count();
@@ -636,11 +566,6 @@ async fn test_extension_store(cx: &mut TestAppContext) {
     cx.executor().run_until_parked();
     store.read_with(cx, |store, _| {
         assert_eq!(store.extension_index.extensions, expected_index.extensions);
-        assert_eq!(store.extension_index.themes, expected_index.themes);
-        assert_eq!(
-            store.extension_index.icon_themes,
-            expected_index.icon_themes
-        );
 
         for ((actual_key, actual_language), (expected_key, expected_language)) in store
             .extension_index
@@ -666,7 +591,6 @@ async fn test_extension_store(cx: &mut TestAppContext) {
             language_registry.grammar_names(),
             ["embedded_template".into(), "ruby".into()]
         );
-        assert_eq!(theme_registry.list_names(), ["Fly Code Dark"]);
 
         assert_eq!(fs.read_dir_call_count(), prev_fs_read_dir_call_count);
         assert_eq!(fs.metadata_call_count(), prev_fs_metadata_call_count + 2);
@@ -685,11 +609,6 @@ async fn test_extension_store(cx: &mut TestAppContext) {
 
     store.read_with(cx, |store, _| {
         assert_eq!(store.extension_index.extensions, expected_index.extensions);
-        assert_eq!(store.extension_index.themes, expected_index.themes);
-        assert_eq!(
-            store.extension_index.icon_themes,
-            expected_index.icon_themes
-        );
 
         for ((actual_key, actual_language), (expected_key, expected_language)) in store
             .extension_index
@@ -773,7 +692,7 @@ async fn test_language_icons(cx: &mut TestAppContext) {
 
     let proxy = Arc::new(ExtensionHostProxy::new());
     let theme_registry = Arc::new(ThemeRegistry::new(Box::new(())));
-    theme_extension::init(proxy.clone(), theme_registry.clone(), cx.executor());
+    language_extension::init_language_icons(&proxy, theme_registry.clone());
     let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
     language_extension::init(LspAccess::Noop, proxy.clone(), language_registry.clone());
     let store = cx.new(|cx| {
@@ -833,6 +752,31 @@ async fn test_language_icons(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_only_language_extensions_can_be_installed(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (store, fs) = create_extension_store(cx);
+    fs.insert_tree(
+        "/theme",
+        json!({
+            "extension.toml": "id = \"theme\"\nname = \"Theme\"\nversion = \"1.0.0\"\nschema_version = 1\n",
+            "themes": { "theme.json": "{}" },
+        }),
+    )
+    .await;
+
+    let error = store
+        .update(cx, |store, cx| {
+            store.install_dev_extension("/theme".into(), cx)
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not a language extension"));
+    store.read_with(cx, |store, _| {
+        assert!(store.installed_extensions().is_empty())
+    });
+}
+
+#[gpui::test]
 async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     init_test(cx);
     cx.executor().allow_parking();
@@ -880,8 +824,6 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     .await;
 
     let proxy = Arc::new(ExtensionHostProxy::new());
-    let theme_registry = Arc::new(ThemeRegistry::new(Box::new(())));
-    theme_extension::init(proxy.clone(), theme_registry.clone(), cx.executor());
     let language_registry = project.read_with(cx, |project, _cx| project.languages().clone());
     let lsp_store_id = project.read_with(cx, |project, _| project.lsp_store().entity_id());
     language_extension::init(
@@ -3018,8 +2960,6 @@ async fn test_headless_dev_reload_replaces_registrations(cx: &mut TestAppContext
             LanguageServerName("foo-lsp".into()),
             LanguageName::new("Foo"),
         )],
-        debug_adapters: Vec::new(),
-        debug_locators: Vec::new(),
         wasm_extension: Some(Arc::new(FakeExtension)),
         content_fingerprint: None,
     };
@@ -4226,19 +4166,10 @@ impl Extension for FakeExtension {
             repository: None,
             authors: Vec::new(),
             lib: LibManifestEntry::default(),
-            themes: Vec::new(),
-            icon_themes: Vec::new(),
             languages: Vec::new(),
             grammars: BTreeMap::default(),
             language_servers: BTreeMap::default(),
-            context_servers: BTreeMap::default(),
-            slash_commands: BTreeMap::default(),
-            snippets: None,
             capabilities: Vec::new(),
-            debug_adapters: BTreeMap::default(),
-            debug_locators: BTreeMap::default(),
-            language_model_providers: BTreeMap::default(),
-            panels: BTreeMap::default(),
         })
     }
 
@@ -4326,78 +4257,6 @@ impl Extension for FakeExtension {
         _language_server_id: LanguageServerName,
         _symbols: Vec<Symbol>,
     ) -> anyhow::Result<Vec<Option<CodeLabel>>> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn context_server_command(
-        &self,
-        _context_server_id: Arc<str>,
-        _project: Arc<dyn ProjectDelegate>,
-    ) -> anyhow::Result<Command> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn context_server_configuration(
-        &self,
-        _context_server_id: Arc<str>,
-        _project: Arc<dyn ProjectDelegate>,
-    ) -> anyhow::Result<Option<ContextServerConfiguration>> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn suggest_docs_packages(&self, _provider: Arc<str>) -> anyhow::Result<Vec<String>> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn index_docs(
-        &self,
-        _provider: Arc<str>,
-        _package_name: Arc<str>,
-        _kv_store: Arc<dyn KeyValueStoreDelegate>,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn get_dap_binary(
-        &self,
-        _dap_name: Arc<str>,
-        _config: DebugTaskDefinition,
-        _user_installed_path: Option<PathBuf>,
-        _worktree: Arc<dyn WorktreeDelegate>,
-    ) -> anyhow::Result<DebugAdapterBinary> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn dap_request_kind(
-        &self,
-        _dap_name: Arc<str>,
-        _config: serde_json::Value,
-    ) -> anyhow::Result<StartDebuggingRequestArgumentsRequest> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn dap_config_to_scenario(
-        &self,
-        _config: ZedDebugConfig,
-    ) -> anyhow::Result<DebugScenario> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn dap_locator_create_scenario(
-        &self,
-        _locator_name: String,
-        _build_config_template: BuildTaskTemplate,
-        _resolved_label: String,
-        _debug_adapter_name: String,
-    ) -> anyhow::Result<Option<DebugScenario>> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn run_dap_locator(
-        &self,
-        _locator_name: String,
-        _config: SpawnInTerminal,
-    ) -> anyhow::Result<DebugRequest> {
         anyhow::bail!("not supported by FakeExtension")
     }
 }

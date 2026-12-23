@@ -6,7 +6,6 @@ use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use schemars::schema_for;
 use settings::ProjectSettingsContent;
-use theme::IconThemeFamilyContent;
 use theme_settings::ThemeFamilyContent;
 
 #[derive(Parser, Debug)]
@@ -23,7 +22,6 @@ pub struct Args {
 #[clap(rename_all = "snake_case")]
 pub enum SchemaType {
     Theme,
-    IconTheme,
     Project,
 }
 
@@ -35,10 +33,6 @@ fn main() -> Result<()> {
     let schema_json = match args.schema_type {
         SchemaType::Theme => {
             let schema = schema_for!(ThemeFamilyContent);
-            serde_json::to_string_pretty(&schema)?
-        }
-        SchemaType::IconTheme => {
-            let schema = schema_for!(IconThemeFamilyContent);
             serde_json::to_string_pretty(&schema)?
         }
         SchemaType::Project => {

@@ -253,7 +253,7 @@ pub struct FontSize(#[serde(serialize_with = "serialize_f32_with_two_decimal_pla
 
 impl Display for FontSize {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:.2}", self.0)
+        write!(f, "{}", (self.0 * 100.).round() / 100.)
     }
 }
 

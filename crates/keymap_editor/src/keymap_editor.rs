@@ -649,8 +649,8 @@ impl KeymapEditor {
                         DefiniteLength::Fraction(0.25),
                         DefiniteLength::Fraction(0.20),
                         DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.45),
-                        DefiniteLength::Fraction(0.08),
+                        DefiniteLength::Fraction(0.39),
+                        DefiniteLength::Fraction(0.10),
                     ],
                     vec![
                         TableResizeBehavior::None,
@@ -2068,7 +2068,8 @@ impl Render for KeymapEditor {
                     .uniform_list(
                         "keymap-editor-table",
                         row_count,
-                        cx.processor(move |this, range: Range<usize>, _window, cx| {
+                        cx.processor(move |this, range: Range<usize>, window, cx| {
+                            let line_height = window.line_height();
                             let context_menu_deployed = this.context_menu_deployed();
                             range
                                 .filter_map(|index| {
@@ -2134,7 +2135,15 @@ impl Render for KeymapEditor {
                                             .cloned()
                                             .unwrap_or_default()
                                             .into_any_element(),
-                                        |binding| ui::KeyBinding::from_keystrokes(binding.keystrokes.clone(), binding.source == KeybindSource::Vim).into_any_element()
+                                        |binding| {
+                                            h_flex()
+                                                .h(line_height)
+                                                .child(ui::KeyBinding::from_keystrokes(
+                                                    binding.keystrokes.clone(),
+                                                    binding.source == KeybindSource::Vim,
+                                                ))
+                                                .into_any_element()
+                                        }
                                     );
 
                                     let action_arguments = match binding.action().arguments.clone()
@@ -2436,8 +2445,8 @@ impl KeybindingEditorModal {
             .new(|cx| KeystrokeInput::new(editing_keybind.keystrokes().map(Vec::from), window, cx));
 
         let context_editor: Entity<InputField> = cx.new(|cx| {
-            let input = InputField::new(window, cx, "Keybinding Context")
-                .label("Edit Context")
+            let input = InputField::new(window, cx, "Where the keybinding applies, such as Editor")
+                .label("Context")
                 .label_size(LabelSize::Default);
 
             if let Some(context) = editing_keybind
@@ -2986,7 +2995,6 @@ impl Render for KeybindingEditorModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.add_action_arguments_input(window, cx);
 
-        let theme = cx.theme().colors();
         let matching_bindings_count = self.get_matching_bindings_count(cx);
         let key_context = self.key_context_internal(window, cx);
         let showing_completions = key_context.contains("showing_completions");
@@ -3007,11 +3015,7 @@ impl Render for KeybindingEditorModal {
                         ModalHeader::new().child(
                             v_flex()
                                 .w_full()
-                                .pb_1p5()
-                                .mb_1()
                                 .gap_0p5()
-                                .border_b_1()
-                                .border_color(theme.border_variant)
                                 .when(!self.creating, |this| {
                                     this.child(Label::new(
                                         self.editing_keybind.action().humanized_name.clone(),
@@ -3045,7 +3049,7 @@ impl Render for KeybindingEditorModal {
                                 .child(
                                     v_flex()
                                         .gap_1()
-                                        .child(Label::new("Edit Keystroke"))
+                                        .child(Label::new("Keystroke"))
                                         .child(self.keybind_editor.clone())
                                         .child(h_flex().gap_px().when(
                                             matching_bindings_count > 0,

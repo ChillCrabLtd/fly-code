@@ -80,7 +80,7 @@ impl ExtensionVersionSelectorDelegate {
         let matches = candidates
             .iter()
             .map(|candidate| StringMatch {
-                candidate_id: 0,
+                candidate_id: candidate.id,
                 score: 0.0,
                 positions: Default::default(),
                 string: candidate.string.clone(),
@@ -106,7 +106,7 @@ impl PickerDelegate for ExtensionVersionSelectorDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Select extension version...".into()
+        "Select a version…".into()
     }
 
     fn match_count(&self) -> usize {
@@ -188,6 +188,7 @@ impl PickerDelegate for ExtensionVersionSelectorDelegate {
 
             store.install_extension(extension_id, version, cx);
         });
+        self.dismissed(window, cx);
     }
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {

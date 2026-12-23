@@ -670,13 +670,13 @@ impl PickerDelegate for CallHierarchyDelegate {
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
         match (&self.root_item, self.mode) {
             (Some(root), CallHierarchyMode::Incoming) => {
-                Arc::from(format!("Search calls to `{}`...", root.name))
+                Arc::from(format!("Search calls to `{}`…", root.name))
             }
             (Some(root), CallHierarchyMode::Outgoing) => {
-                Arc::from(format!("Search calls from `{}`...", root.name))
+                Arc::from(format!("Search calls from `{}`…", root.name))
             }
-            (None, CallHierarchyMode::Incoming) => Arc::from("Search incoming calls..."),
-            (None, CallHierarchyMode::Outgoing) => Arc::from("Search outgoing calls..."),
+            (None, CallHierarchyMode::Incoming) => Arc::from("Search incoming calls…"),
+            (None, CallHierarchyMode::Outgoing) => Arc::from("Search outgoing calls…"),
         }
     }
 

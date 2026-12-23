@@ -3247,16 +3247,19 @@ impl Pane {
                             let parent_abs_path = entry_abs_path
                                 .as_deref()
                                 .and_then(|abs_path| Some(abs_path.parent()?.to_path_buf()));
-                            let has_git_repo = project_path.as_ref().is_some_and(|project_path| {
-                                pane.read(cx).project.upgrade().is_some_and(|project| {
-                                    project
-                                        .read(cx)
-                                        .git_store()
-                                        .read(cx)
-                                        .repository_and_path_for_project_path(project_path, cx)
-                                        .is_some()
-                                })
-                            });
+                            let has_git_remote =
+                                project_path.as_ref().is_some_and(|project_path| {
+                                    pane.read(cx).project.upgrade().is_some_and(|project| {
+                                        project
+                                            .read(cx)
+                                            .git_store()
+                                            .read(cx)
+                                            .repository_and_path_for_project_path(project_path, cx)
+                                            .is_some_and(|(repository, _)| {
+                                                repository.read(cx).default_remote_url().is_some()
+                                            })
+                                    })
+                                });
                             let relative_path = project_path
                                 .as_ref()
                                 .map(|project_path| project_path.path.clone())
@@ -3307,7 +3310,7 @@ impl Pane {
                                         }),
                                     )
                                 })
-                                .when(has_git_repo, |menu| {
+                                .when(has_git_remote, |menu| {
                                     menu.separator().when_some(
                                         project_path.clone(),
                                         |menu, project_path| {
@@ -3376,7 +3379,7 @@ impl Pane {
                                 .map(pin_tab_entries)
                                 .when(visible_in_project_panel, |menu| {
                                     menu.entry(
-                                        "Reveal In Project Panel",
+                                        "Reveal in Project Panel",
                                         Some(Box::new(RevealInProjectPanel::default())),
                                         window.handler_for(&pane, move |pane, _, cx| {
                                             pane.project
@@ -4272,14 +4275,17 @@ fn default_render_tab_bar_buttons(
                 .menu(move |window, cx| {
                     Some(ContextMenu::build(window, cx, |menu, _, _| {
                         menu.action("New File", NewFile.boxed_clone())
-                            .action("Open File", ToggleFileFinder::default().boxed_clone())
+                            .action("Go to File…", ToggleFileFinder::default().boxed_clone())
                             .separator()
-                            .action("Search Project", DeploySearch::default().boxed_clone())
-                            .action("Search Symbols", ToggleProjectSymbols.boxed_clone())
+                            .action("Find in Project…", DeploySearch::default().boxed_clone())
+                            .action(
+                                "Go to Symbol in Project…",
+                                ToggleProjectSymbols.boxed_clone(),
+                            )
                             .separator()
                             .action("New Terminal", NewTerminal::default().boxed_clone())
                             .action(
-                                "New Center Terminal",
+                                "New Terminal in Editor",
                                 NewCenterTerminal::default().boxed_clone(),
                             )
                     }))
@@ -4324,7 +4330,11 @@ fn default_render_tab_bar_buttons(
                 }))
                 .tooltip(move |_window, cx| {
                     Tooltip::for_action(
-                        if zoomed { "Zoom Out" } else { "Zoom In" },
+                        if zoomed {
+                            "Restore Pane"
+                        } else {
+                            "Maximize Pane"
+                        },
                         &ToggleZoom,
                         cx,
                     )
@@ -4558,8 +4568,10 @@ impl Render for Pane {
                                         }
                                     },
                                 ));
-                            if has_worktrees || !self.should_display_welcome_page {
+                            if !self.should_display_welcome_page {
                                 placeholder
+                            } else if has_worktrees {
+                                placeholder.child(crate::welcome::shortcut_hints(cx))
                             } else {
                                 if self.welcome_page.is_none() {
                                     let workspace = self.workspace.clone();

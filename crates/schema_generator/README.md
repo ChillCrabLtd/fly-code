@@ -8,5 +8,4 @@ Prints various Fly Code schemas to stdout.
 cargo run -p schema_generator -- --help
 
 cargo run -p schema_generator -- theme
-cargo run -p schema_generator -- icon_theme
 ```

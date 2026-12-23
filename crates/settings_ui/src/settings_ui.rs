@@ -32,9 +32,8 @@ use std::{
 };
 use theme_settings::ThemeSettings;
 use ui::{
-    Banner, ContextMenu, Divider, DropdownMenu, DropdownStyle, IconButtonShape, KeyBinding,
-    KeybindingHint, PopoverMenu, Scrollbars, Switch, Tooltip, TreeViewItem, WithScrollbar,
-    prelude::*,
+    Banner, ContextMenu, Divider, DropdownMenu, DropdownStyle, IconButtonShape, PopoverMenu,
+    Scrollbars, Switch, Tooltip, TreeViewItem, WithScrollbar, prelude::*,
 };
 
 use flycode_actions::{
@@ -48,7 +47,7 @@ use workspace::{
 
 use crate::components::{
     EnumVariantDropdown, NumberField, NumberFieldMode, NumberFieldType, SettingsInputField,
-    SettingsSectionHeader, font_picker, icon_theme_picker, text_field_a11y_state, theme_picker,
+    SettingsSectionHeader, font_picker, text_field_a11y_state,
 };
 use crate::pages::{CustomAgentForm, McpServerForm};
 
@@ -504,11 +503,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::DelayMs>(render_editable_number_field)
         .add_basic_renderer::<settings::ShowScrollbar>(render_dropdown)
         .add_basic_renderer::<settings::ShowMinimap>(render_dropdown)
-        .add_basic_renderer::<settings::ThemeSelectionDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::ThemeAppearanceMode>(render_dropdown)
-        .add_basic_renderer::<settings::ThemeName>(render_theme_picker)
-        .add_basic_renderer::<settings::IconThemeSelectionDiscriminants>(render_dropdown)
-        .add_basic_renderer::<settings::IconThemeName>(render_icon_theme_picker)
         .add_basic_renderer::<settings::BufferLineHeightDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::AutosaveSettingDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::WorkingDirectoryDiscriminants>(render_dropdown)
@@ -2739,20 +2734,6 @@ impl SettingsWindow {
     ) -> impl IntoElement {
         let visible_count = self.visible_navbar_entries().count();
 
-        let focus_keybind_label = if self
-            .navbar_focus_handle
-            .read(cx)
-            .handle
-            .contains_focused(window, cx)
-            || self
-                .visible_navbar_entries()
-                .any(|(_, entry)| entry.focus_handle.is_focused(window))
-        {
-            "Focus Content"
-        } else {
-            "Focus Navbar"
-        };
-
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("NavigationMenu");
         key_context.add("menu");
@@ -2953,27 +2934,6 @@ impl SettingsWindow {
                         .track_scroll(&self.navbar_scroll_handle),
                     )
                     .vertical_scrollbar_for(&self.navbar_scroll_handle, window, cx),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .h_8()
-                    .p_2()
-                    .pb_0p5()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .child(
-                        KeybindingHint::new(
-                            KeyBinding::for_action_in(
-                                &ToggleFocusNav,
-                                &self.navbar_focus_handle.focus_handle(cx),
-                                cx,
-                            ),
-                            cx.theme().colors().surface_background.opacity(0.5),
-                        )
-                        .suffix(focus_keybind_label),
-                    ),
             )
     }
 
@@ -4595,116 +4555,6 @@ fn render_font_picker(
                     move |font_name, window, cx| {
                         update_settings_file(file.clone(), window, cx, move |settings, app| {
                             (field.write)(settings, Some(font_name.to_string().into()), app);
-                        })
-                        .log_err();
-                    },
-                    window,
-                    cx,
-                )
-            }))
-        })
-        .anchor(gpui::Anchor::TopLeft)
-        .offset(gpui::Point {
-            x: px(0.0),
-            y: px(2.0),
-        })
-        .with_handle(handle)
-        .into_any_element()
-}
-
-fn render_theme_picker(
-    field: SettingField<settings::ThemeName>,
-    file: SettingsUiFile,
-    _metadata: Option<&SettingsFieldMetadata>,
-    title: &'static str,
-    description: &'static str,
-    _window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let (_, value) = SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
-    let current_value = value
-        .cloned()
-        .map(|theme_name| theme_name.0.into())
-        .unwrap_or_else(|| cx.theme().name.clone());
-
-    let handle = ui::PopoverMenuHandle::default();
-    PopoverMenu::new("theme-picker")
-        .trigger(wire_picker_trigger_a11y(
-            render_picker_trigger_button("theme_picker_trigger".into(), current_value.clone())
-                .aria_label(title)
-                .when(!description.is_empty(), |this| {
-                    this.aria_description(description)
-                }),
-            handle.clone(),
-        ))
-        .menu(move |window, cx| {
-            Some(cx.new(|cx| {
-                let file = file.clone();
-                let current_value = current_value.clone();
-                theme_picker(
-                    current_value,
-                    move |theme_name, window, cx| {
-                        update_settings_file(file.clone(), window, cx, move |settings, app| {
-                            (field.write)(
-                                settings,
-                                Some(settings::ThemeName(theme_name.into())),
-                                app,
-                            );
-                        })
-                        .log_err();
-                    },
-                    window,
-                    cx,
-                )
-            }))
-        })
-        .anchor(gpui::Anchor::TopLeft)
-        .offset(gpui::Point {
-            x: px(0.0),
-            y: px(2.0),
-        })
-        .with_handle(handle)
-        .into_any_element()
-}
-
-fn render_icon_theme_picker(
-    field: SettingField<settings::IconThemeName>,
-    file: SettingsUiFile,
-    _metadata: Option<&SettingsFieldMetadata>,
-    title: &'static str,
-    description: &'static str,
-    _window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let (_, value) = SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
-    let current_value = value
-        .cloned()
-        .map(|theme_name| theme_name.0.into())
-        .unwrap_or_else(|| cx.theme().name.clone());
-
-    let handle = ui::PopoverMenuHandle::default();
-    PopoverMenu::new("icon-theme-picker")
-        .trigger(wire_picker_trigger_a11y(
-            render_picker_trigger_button("icon_theme_picker_trigger".into(), current_value.clone())
-                .aria_label(title)
-                .when(!description.is_empty(), |this| {
-                    this.aria_description(description)
-                }),
-            handle.clone(),
-        ))
-        .menu(move |window, cx| {
-            Some(cx.new(|cx| {
-                let file = file.clone();
-                let current_value = current_value.clone();
-                icon_theme_picker(
-                    current_value,
-                    move |theme_name, window, cx| {
-                        update_settings_file(file.clone(), window, cx, move |settings, app| {
-                            (field.write)(
-                                settings,
-                                Some(settings::IconThemeName(theme_name.into())),
-                                app,
-                            );
                         })
                         .log_err();
                     },

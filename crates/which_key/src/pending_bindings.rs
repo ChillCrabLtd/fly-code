@@ -653,7 +653,7 @@ mod tests {
                 binding_after_first_keystroke("cmd-k cmd-o", "workspace::Open"),
                 binding_after_first_keystroke("cmd-k cmd-o cmd-p", "workspace::ReopenLastPicker"),
                 binding_after_first_keystroke("cmd-k z a", "theme::ToggleMode"),
-                binding_after_first_keystroke("cmd-k z b", "theme_selector::Toggle"),
+                binding_after_first_keystroke("cmd-k z b", "file_finder::Toggle"),
             ],
             cx,
         );
@@ -685,7 +685,7 @@ mod tests {
         let rows = group_bindings(vec![
             binding("a", "flycode: open keymap"),
             binding("a b", "flycode: open settings"),
-            binding("a", "theme selector: toggle"),
+            binding("a", "file finder: toggle"),
         ]);
 
         assert_eq!(

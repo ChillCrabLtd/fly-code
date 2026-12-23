@@ -1,13 +1,9 @@
-mod context_server;
-mod dap;
 mod lsp;
 
 use std::{ops::Range, path::PathBuf};
 
 use util::redact::should_redact;
 
-pub use context_server::*;
-pub use dap::*;
 pub use lsp::*;
 
 /// A list of environment variables.

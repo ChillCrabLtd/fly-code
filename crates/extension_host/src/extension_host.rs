@@ -10,15 +10,13 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_compression::futures::bufread::GzipDecoder;
 use async_tar::Archive;
 use client::{Client, proto};
-use collections::{BTreeMap, BTreeSet, FxHashSet, HashMap, HashSet, btree_map};
+use collections::{BTreeMap, HashMap, HashSet, btree_map};
 pub use extension::ExtensionManifest;
 use extension::extension_builder::{CompileExtensionOptions, ExtensionBuilder};
 use extension::registry::{ExtensionMetadata, ExtensionProvides, GetExtensionsResponse};
 use extension::{
-    ExtensionContextServerProxy, ExtensionDebugAdapterProviderProxy, ExtensionEvents,
-    ExtensionGrammarProxy, ExtensionHostProxy, ExtensionLanguageIcon, ExtensionLanguageProxy,
-    ExtensionLanguageServerProxy, ExtensionPanel, ExtensionPanelProxy, ExtensionSnippetProxy,
-    ExtensionThemeProxy,
+    ExtensionEvents, ExtensionGrammarProxy, ExtensionHostProxy, ExtensionLanguageIcon,
+    ExtensionLanguageIconProxy, ExtensionLanguageProxy, ExtensionLanguageServerProxy,
 };
 use fs::{Fs, RemoveOptions, RenameOptions};
 use futures::future::{Shared, join_all};
@@ -32,8 +30,8 @@ use futures::{
     select_biased,
 };
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter, Global, Subscription,
-    Task, TaskExt, UpdateGlobal as _, WeakEntity, actions,
+    App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter, Global, SharedString,
+    Subscription, Task, TaskExt, UpdateGlobal as _, WeakEntity, actions,
 };
 use http_client::{AsyncBody, HttpClient};
 use language::{
@@ -48,11 +46,10 @@ use serde::{Deserialize, Serialize};
 use settings::{SemanticTokenRules, Settings, SettingsStore};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::{
     borrow::Cow,
-    cmp::Ordering,
+    cmp::{self, Ordering},
     path::{self, Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -102,26 +99,11 @@ async fn with_remote_sync_timeout<T>(
     }
 }
 
-/// Extensions that are never loaded or downloaded, because the core editor
-/// provides their functionality.
-static SUPPRESSED_EXTENSIONS: LazyLock<FxHashSet<&str>> = LazyLock::new(|| {
-    FxHashSet::from_iter([
-        "snippets",
-        "ruff",
-        "ty",
-        "basedpyright",
-        "basher",
-        "opencode",
-        "mistral-vibe",
-        "auggie",
-        "stakpak",
-        "codebuddy",
-        "autohand-acp",
-        "corust-agent",
-        "factory-droid",
-        "qqcode",
-    ])
-});
+/// Returns whether an extension is never loaded or downloaded, because the core editor
+/// provides its functionality.
+fn is_suppressed(extension_id: &str) -> bool {
+    extension_id == "snippets"
+}
 
 /// Returns the [`SchemaVersion`] range that is compatible with this version of Fly Code.
 pub fn schema_version_range() -> RangeInclusive<SchemaVersion> {
@@ -206,6 +188,8 @@ pub enum Event {
     ExtensionInstalled(Arc<str>),
     ExtensionUninstalled(Arc<str>),
     ExtensionFailedToLoad(Arc<str>),
+    /// Installing or upgrading the extension failed, with the reason to show to the user.
+    ExtensionInstallFailed(Arc<str>, SharedString),
 }
 
 impl EventEmitter<Event> for ExtensionStore {}
@@ -217,9 +201,6 @@ impl Global for GlobalExtensionStore {}
 #[derive(Debug, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct ExtensionIndex {
     pub extensions: BTreeMap<Arc<str>, ExtensionIndexEntry>,
-    pub themes: BTreeMap<Arc<str>, ExtensionIndexThemeEntry>,
-    #[serde(default)]
-    pub icon_themes: BTreeMap<Arc<str>, ExtensionIndexIconThemeEntry>,
     pub languages: BTreeMap<LanguageName, ExtensionIndexLanguageEntry>,
 }
 
@@ -280,18 +261,6 @@ impl RemoteSyncExtensions {
 pub struct ExtensionIndexEntry {
     pub manifest: Arc<ExtensionManifest>,
     pub dev: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
-pub struct ExtensionIndexThemeEntry {
-    pub extension: Arc<str>,
-    pub path: PathBuf,
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
-pub struct ExtensionIndexIconThemeEntry {
-    pub extension: Arc<str>,
-    pub path: PathBuf,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
@@ -594,87 +563,47 @@ impl ExtensionStore {
             .map(|extension| &extension.manifest)
     }
 
-    /// Returns the names of themes provided by extensions.
-    pub fn extension_themes<'a>(
-        &'a self,
-        extension_id: &'a str,
-    ) -> impl Iterator<Item = &'a Arc<str>> {
-        self.extension_index
-            .themes
-            .iter()
-            .filter_map(|(name, theme)| theme.extension.as_ref().eq(extension_id).then_some(name))
-    }
-
-    /// Returns the path to the theme file within an extension, if there is an
-    /// extension that provides the theme.
-    pub fn path_to_extension_theme(&self, theme_name: &str) -> Option<PathBuf> {
-        let entry = self.extension_index.themes.get(theme_name)?;
-
-        Some(
-            self.extensions_dir()
-                .join(entry.extension.as_ref())
-                .join(&entry.path),
-        )
-    }
-
-    /// Returns the names of icon themes provided by extensions.
-    pub fn extension_icon_themes<'a>(
-        &'a self,
-        extension_id: &'a str,
-    ) -> impl Iterator<Item = &'a Arc<str>> {
-        self.extension_index
-            .icon_themes
-            .iter()
-            .filter_map(|(name, icon_theme)| {
-                icon_theme
-                    .extension
-                    .as_ref()
-                    .eq(extension_id)
-                    .then_some(name)
-            })
-    }
-
-    /// Returns the path to the icon theme file within an extension, if there is
-    /// an extension that provides the icon theme.
-    pub fn path_to_extension_icon_theme(
-        &self,
-        icon_theme_name: &str,
-    ) -> Option<(PathBuf, PathBuf)> {
-        let entry = self.extension_index.icon_themes.get(icon_theme_name)?;
-
-        let icon_theme_path = self
-            .extensions_dir()
-            .join(entry.extension.as_ref())
-            .join(&entry.path);
-        let icons_root_path = self.extensions_dir().join(entry.extension.as_ref());
-
-        Some((icon_theme_path, icons_root_path))
-    }
-
+    /// Fetches the language extensions of the registry, the most downloaded ones first.
+    ///
+    /// The registry combines the kinds of a request with "and", so every kind is a request of
+    /// its own. Every grammar comes with a language.
     pub fn fetch_extensions(
         &self,
         search: Option<&str>,
-        provides_filter: Option<&BTreeSet<ExtensionProvides>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<ExtensionMetadata>>> {
-        let version = SchemaVersion::CURRENT.to_string();
-        let mut query = vec![("max_schema_version", version.as_str())];
-        if let Some(search) = search {
-            query.push(("filter", search));
-        }
-
-        let provides_filter = provides_filter.map(|provides_filter| {
-            provides_filter
-                .iter()
-                .map(|provides| provides.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
+        let max_schema_version = SchemaVersion::CURRENT.to_string();
+        let requests = [
+            ExtensionProvides::Languages,
+            ExtensionProvides::LanguageServers,
+        ]
+        .map(|provides| {
+            let provides = provides.to_string();
+            let mut query = vec![
+                ("max_schema_version", max_schema_version.as_str()),
+                ("provides", provides.as_str()),
+            ];
+            if let Some(search) = search {
+                query.push(("filter", search));
+            }
+            self.fetch_extensions_from_api("/extensions", &query, cx)
         });
-        if let Some(provides_filter) = provides_filter.as_deref() {
-            query.push(("provides", provides_filter));
-        }
 
-        self.fetch_extensions_from_api("/extensions", &query, cx)
+        cx.background_spawn(async move {
+            let [languages, language_servers] = requests;
+            let (languages, language_servers) = futures::try_join!(languages, language_servers)?;
+            let mut seen = HashSet::default();
+            let mut extensions = languages
+                .into_iter()
+                .chain(language_servers)
+                .filter(|extension| {
+                    extension.manifest.provides_language_support()
+                        && seen.insert(extension.id.clone())
+                })
+                .collect::<Vec<_>>();
+            extensions.sort_by_key(|extension| cmp::Reverse(extension.download_count));
+            Ok(extensions)
+        })
     }
 
     pub fn fetch_extensions_with_update_available(
@@ -688,7 +617,11 @@ impl ExtensionStore {
             .extension_index
             .extensions
             .iter()
-            .filter(|(id, entry)| !entry.dev && extension_settings.should_auto_update(id))
+            .filter(|(id, entry)| {
+                !entry.dev
+                    && entry.manifest.provides_language_support()
+                    && extension_settings.should_auto_update(id)
+            })
             .map(|(id, _)| id.as_ref())
             .collect::<Vec<_>>()
             .join(",");
@@ -752,7 +685,7 @@ impl ExtensionStore {
                     .extension_index
                     .extensions
                     .contains_key(extension_id.as_ref());
-                !is_already_installed && !SUPPRESSED_EXTENSIONS.contains(extension_id.as_ref())
+                !is_already_installed && !is_suppressed(extension_id)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -835,7 +768,7 @@ impl ExtensionStore {
 
             response
                 .data
-                .retain(|extension| !SUPPRESSED_EXTENSIONS.contains(extension.id.as_ref()));
+                .retain(|extension| !is_suppressed(&extension.id));
 
             Ok(response.data)
         })
@@ -878,7 +811,7 @@ impl ExtensionStore {
                 }
             });
 
-            cx.background_spawn(async move {
+            let download = cx.background_spawn(async move {
                 let mut response = http_client
                     .get(url.as_ref(), Default::default(), true)
                     .await
@@ -924,6 +857,10 @@ impl ExtensionStore {
                 match temp_dir {
                     Ok(temp_dir) => {
                         archive.unpack(temp_dir.path()).await?;
+                        ExtensionManifest::load(fs.clone(), temp_dir.path())
+                            .await?
+                            .ensure_language_support(temp_dir.path(), fs.clone())
+                            .await?;
                         remove_dir().await?;
                         fs.rename(
                             temp_dir.path(),
@@ -938,11 +875,31 @@ impl ExtensionStore {
                     }
                     Err(_) => {
                         remove_dir().await?;
-                        archive.unpack(extension_dir).await.map_err(Into::into)
+                        archive.unpack(&extension_dir).await?;
+                        let result = async {
+                            ExtensionManifest::load(fs.clone(), &extension_dir)
+                                .await?
+                                .ensure_language_support(&extension_dir, fs.clone())
+                                .await
+                        }
+                        .await;
+                        if result.is_err() {
+                            remove_dir().await?;
+                        }
+                        result
                     }
                 }
-            })
-            .await?;
+            });
+            if let Err(error) = download.await {
+                this.update(cx, |_, cx| {
+                    cx.emit(Event::ExtensionInstallFailed(
+                        extension_id.clone(),
+                        error.to_string().into(),
+                    ));
+                })
+                .ok();
+                return Err(error);
+            }
 
             this.update(cx, |this, cx| this.reload(Some(extension_id.clone()), cx))?
                 .await;
@@ -1113,6 +1070,9 @@ impl ExtensionStore {
         cx.spawn(async move |this, cx| {
             let mut extension_manifest =
                 ExtensionManifest::load(fs.clone(), &extension_source_path).await?;
+            extension_manifest
+                .ensure_language_support(&extension_source_path, fs.clone())
+                .await?;
             let extension_id = extension_manifest.id.clone();
 
             if let Some(uninstall_task) = this
@@ -1240,10 +1200,10 @@ impl ExtensionStore {
 
     /// Updates the set of installed extensions.
     ///
-    /// First, this unloads any themes, languages, or grammars that are
-    /// no longer in the manifest, or whose files have changed on disk.
-    /// Then it loads any themes, languages, or grammars that are newly
-    /// added to the manifest, or whose files have changed on disk.
+    /// First, this unloads any languages or grammars that are missing from
+    /// the manifest, or whose files have changed on disk. Then it loads any
+    /// languages or grammars that are newly added to the manifest, or whose
+    /// files have changed on disk.
     #[ztracing::instrument(skip_all)]
     fn extensions_updated(
         &mut self,
@@ -1254,9 +1214,7 @@ impl ExtensionStore {
 
         let suppressed_extensions_to_remove = new_index
             .extensions
-            .extract_if(.., |extension_id, _| {
-                SUPPRESSED_EXTENSIONS.contains(extension_id.as_ref())
-            })
+            .extract_if(.., |extension_id, _| is_suppressed(extension_id))
             .collect::<Vec<_>>();
 
         let mut extensions_to_unload = Vec::default();
@@ -1329,28 +1287,6 @@ impl ExtensionStore {
                 .iter()
                 .any(|id| new_remote_sync_extensions.contains(id.as_ref()));
 
-        let themes_to_remove = old_index
-            .themes
-            .iter()
-            .filter_map(|(name, entry)| {
-                if extensions_to_unload.contains(&entry.extension) {
-                    Some(name.clone().into())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        let icon_themes_to_remove = old_index
-            .icon_themes
-            .iter()
-            .filter_map(|(name, entry)| {
-                if extensions_to_unload.contains(&entry.extension) {
-                    Some(name.clone().into())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
         let mut languages_to_remove = Vec::new();
         let mut languages_to_readd = Vec::new();
         for (name, entry) in &old_index.languages {
@@ -1380,34 +1316,16 @@ impl ExtensionStore {
                     ));
                 }
             }
-
-            for server_id in extension.manifest.context_servers.keys() {
-                self.proxy.unregister_context_server(server_id.clone(), cx);
-            }
-            for adapter in extension.manifest.debug_adapters.keys() {
-                self.proxy.unregister_debug_adapter(adapter.clone());
-            }
-            for locator in extension.manifest.debug_locators.keys() {
-                self.proxy.unregister_debug_locator(locator.clone());
-            }
-            for panel_id in extension.manifest.panels.keys() {
-                self.proxy.unregister_panel(extension_id, panel_id, cx);
-            }
         }
 
         self.wasm_extensions
             .retain(|(extension, _)| !extensions_to_unload.contains(&extension.id));
-        self.proxy.remove_user_themes(themes_to_remove);
-        self.proxy.remove_icon_themes(icon_themes_to_remove);
         self.proxy
-            .set_language_icons(self.language_icons(&new_index));
+            .set_language_icons(self.language_icons(&new_index), cx);
         self.proxy
             .update_languages(&[], &grammars_to_remove, Vec::new());
 
         let mut grammars_to_add = Vec::new();
-        let mut themes_to_add = Vec::new();
-        let mut icon_themes_to_add = Vec::new();
-        let mut snippets_to_add = Vec::new();
         for extension_id in &extensions_to_load {
             let Some(extension) = new_index.extensions.get(extension_id) else {
                 continue;
@@ -1419,32 +1337,6 @@ impl ExtensionStore {
                 grammar_path.push(grammar_name.as_ref());
                 grammar_path.set_extension("wasm");
                 (grammar_name.clone(), grammar_path)
-            }));
-            themes_to_add.extend(extension.manifest.themes.iter().map(|theme_path| {
-                let mut path = self.installed_dir.clone();
-                path.extend([Path::new(extension_id.as_ref()), theme_path.as_std_path()]);
-                path
-            }));
-            icon_themes_to_add.extend(extension.manifest.icon_themes.iter().map(
-                |icon_theme_path| {
-                    let mut path = self.installed_dir.clone();
-                    path.extend([
-                        Path::new(extension_id.as_ref()),
-                        icon_theme_path.as_std_path(),
-                    ]);
-
-                    let mut icons_root_path = self.installed_dir.clone();
-                    icons_root_path.extend([Path::new(extension_id.as_ref())]);
-
-                    (path, icons_root_path)
-                },
-            ));
-            snippets_to_add.extend(extension.manifest.snippets.iter().flat_map(|snippets| {
-                snippets.paths().map(|snippets_path| {
-                    let mut path = self.installed_dir.clone();
-                    path.extend([Path::new(extension_id.as_ref()), snippets_path.as_path()]);
-                    path
-                })
             }));
         }
 
@@ -1553,25 +1445,11 @@ impl ExtensionStore {
         let fs = self.fs.clone();
         let wasm_host = self.wasm_host.clone();
         let root_dir = self.installed_dir.clone();
-        let proxy = self.proxy.clone();
         let extension_entries = extensions_to_load
             .iter()
             .filter_map(|name| new_index.extensions.get(name).cloned())
             .collect::<Vec<_>>();
         self.extension_index = new_index;
-        for extension in &extension_entries {
-            for (panel_id, panel) in &extension.manifest.panels {
-                self.proxy.register_panel(
-                    ExtensionPanel {
-                        extension_id: extension.manifest.id.clone(),
-                        panel_id: panel_id.clone(),
-                        manifest: panel.clone(),
-                        extension_dir: root_dir.join(extension.manifest.id.as_ref()),
-                    },
-                    cx,
-                );
-            }
-        }
         cx.notify();
         cx.emit(Event::ExtensionsUpdated);
         if remote_sync_changed {
@@ -1584,35 +1462,6 @@ impl ExtensionStore {
                     let fs = fs.clone();
                     async move {
                         let _ = join_all(server_removal_tasks).await;
-                        for theme_path in themes_to_add {
-                            proxy
-                                .load_user_theme(theme_path, fs.clone())
-                                .await
-                                .log_err();
-                        }
-
-                        for (icon_theme_path, icons_root_path) in icon_themes_to_add {
-                            proxy
-                                .load_icon_theme(icon_theme_path, icons_root_path, fs.clone())
-                                .await
-                                .log_err();
-                        }
-
-                        for snippets_path in &snippets_to_add {
-                            match fs
-                                .load(snippets_path)
-                                .await
-                                .with_context(|| format!("Loading snippets from {snippets_path:?}"))
-                            {
-                                Ok(snippets_contents) => {
-                                    proxy
-                                        .register_snippet(snippets_path, &snippets_contents)
-                                        .log_err();
-                                }
-                                Err(e) => log::error!("Cannot load snippets: {e:#}"),
-                            }
-                        }
-
                         let mut semantic_token_rules_to_add = Vec::new();
                         for (language_name, rules_path) in semantic_token_rules_paths {
                             if !fs.is_file(&rules_path).await {
@@ -1644,7 +1493,9 @@ impl ExtensionStore {
 
             let mut wasm_extensions = Vec::new();
             for extension in extension_entries {
-                if extension.manifest.lib.kind.is_none() {
+                if extension.manifest.lib.kind.is_none()
+                    || !extension.manifest.provides_language_support()
+                {
                     continue;
                 };
 
@@ -1691,39 +1542,9 @@ impl ExtensionStore {
                             );
                         }
                     }
-
-                    for id in manifest.context_servers.keys() {
-                        this.proxy
-                            .register_context_server(extension.clone(), id.clone(), cx);
-                    }
-
-                    for (debug_adapter, meta) in &manifest.debug_adapters {
-                        let mut path = root_dir.clone();
-                        path.push(Path::new(manifest.id.as_ref()));
-                        if let Some(schema_path) = &meta.schema_path {
-                            path.push(schema_path);
-                        } else {
-                            path.push("debug_adapter_schemas");
-                            path.push(Path::new(debug_adapter.as_ref()).with_extension("json"));
-                        }
-
-                        this.proxy.register_debug_adapter(
-                            extension.clone(),
-                            debug_adapter.clone(),
-                            &path,
-                        );
-                    }
-
-                    for debug_adapter in manifest.debug_locators.keys() {
-                        this.proxy
-                            .register_debug_locator(extension.clone(), debug_adapter.clone());
-                    }
                 }
 
                 this.wasm_extensions.extend(wasm_extensions);
-                this.proxy.set_extensions_loaded();
-                this.proxy.reload_current_theme(cx);
-                this.proxy.reload_current_icon_theme(cx);
                 trigger_suppressed_extension_removal(this, cx);
 
                 if let Some(events) = ExtensionEvents::try_global(cx) {
@@ -1759,7 +1580,6 @@ impl ExtensionStore {
         let work_dir = self.wasm_host.work_dir.clone();
         let extensions_dir = self.installed_dir.clone();
         let index_path = self.index_path.clone();
-        let proxy = self.proxy.clone();
         cx.background_spawn(async move {
             let start_time = Instant::now();
             let mut index = ExtensionIndex::default();
@@ -1781,14 +1601,9 @@ impl ExtensionStore {
                         continue;
                     }
 
-                    Self::add_extension_to_index(
-                        fs.clone(),
-                        extension_dir,
-                        &mut index,
-                        proxy.clone(),
-                    )
-                    .await
-                    .log_err();
+                    Self::add_extension_to_index(fs.clone(), extension_dir, &mut index)
+                        .await
+                        .log_err();
                 }
             }
 
@@ -1808,7 +1623,6 @@ impl ExtensionStore {
         fs: Arc<dyn Fs>,
         extension_dir: PathBuf,
         index: &mut ExtensionIndex,
-        proxy: Arc<ExtensionHostProxy>,
     ) -> Result<()> {
         let mut extension_manifest = ExtensionManifest::load(fs.clone(), &extension_dir).await?;
         let extension_id = extension_manifest.id.clone();
@@ -1874,70 +1688,6 @@ impl ExtensionStore {
                         icon,
                     },
                 );
-            }
-        }
-
-        if let Ok(mut theme_paths) = fs.read_dir(&extension_dir.join("themes")).await {
-            while let Some(theme_path) = theme_paths.next().await {
-                let theme_path = theme_path?;
-                let Ok(relative_path) = theme_path.strip_prefix(&extension_dir) else {
-                    continue;
-                };
-
-                let Some(theme_families) = proxy
-                    .list_theme_names(theme_path.clone(), fs.clone())
-                    .await
-                    .log_err()
-                else {
-                    continue;
-                };
-
-                let relative_path = relative_path.to_rel_path_buf()?;
-                if !extension_manifest.themes.contains(&relative_path) {
-                    extension_manifest.themes.push(relative_path.clone());
-                }
-
-                for theme_name in theme_families {
-                    index.themes.insert(
-                        theme_name.into(),
-                        ExtensionIndexThemeEntry {
-                            extension: extension_id.clone(),
-                            path: relative_path.as_std_path().to_path_buf(),
-                        },
-                    );
-                }
-            }
-        }
-
-        if let Ok(mut icon_theme_paths) = fs.read_dir(&extension_dir.join("icon_themes")).await {
-            while let Some(icon_theme_path) = icon_theme_paths.next().await {
-                let icon_theme_path = icon_theme_path?;
-                let Ok(relative_path) = icon_theme_path.strip_prefix(&extension_dir) else {
-                    continue;
-                };
-
-                let Some(icon_theme_families) = proxy
-                    .list_icon_theme_names(icon_theme_path.clone(), fs.clone())
-                    .await
-                    .log_err()
-                else {
-                    continue;
-                };
-
-                let relative_path = relative_path.to_rel_path_buf()?;
-                if !extension_manifest.icon_themes.contains(&relative_path) {
-                    extension_manifest.icon_themes.push(relative_path.clone());
-                }
-
-                for icon_theme_name in icon_theme_families {
-                    index.icon_themes.insert(
-                        icon_theme_name.into(),
-                        ExtensionIndexIconThemeEntry {
-                            extension: extension_id.clone(),
-                            path: relative_path.as_std_path().to_path_buf(),
-                        },
-                    );
-                }
             }
         }
 
@@ -2013,22 +1763,6 @@ impl ExtensionStore {
                     fs.copy_file(
                         &src_dir.join(language_path).join(CONFIG_TOML),
                         &tmp_dir.join(language_path).join(CONFIG_TOML),
-                        fs::CopyOptions::default(),
-                    )
-                    .await?
-                }
-            }
-
-            for (adapter_name, meta) in loaded_extension.manifest.debug_adapters.iter() {
-                let schema_path = extension::build_debug_adapter_schema_path(adapter_name, meta)?;
-
-                if fs.is_file(&src_dir.join(&schema_path)).await {
-                    if let Some(parent) = schema_path.parent() {
-                        fs.create_dir(&tmp_dir.join(parent)).await?
-                    }
-                    fs.copy_file(
-                        &src_dir.join(&schema_path),
-                        &tmp_dir.join(&schema_path),
                         fs::CopyOptions::default(),
                     )
                     .await?

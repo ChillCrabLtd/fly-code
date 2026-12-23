@@ -263,6 +263,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_panel"
+version = "0.1.0"
+dependencies = [
+ "acp_thread",
+ "agent-client-protocol",
+ "agent_servers",
+ "anyhow",
+ "chrono",
+ "collections",
+ "db",
+ "editor",
+ "flycode_actions",
+ "futures",
+ "gpui",
+ "language",
+ "markdown",
+ "multi_buffer",
+ "project",
+ "settings",
+ "theme",
+ "ui",
+ "url",
+ "util",
+ "watch",
+ "workspace",
+]
+
+[[package]]
 name = "agent_servers"
 version = "0.1.0"
 dependencies = [
@@ -2784,21 +2812,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "debug_adapter_extension"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "collections",
- "dap",
- "extension",
- "gpui",
- "serde_json",
- "task",
- "util",
-]
-
-[[package]]
 name = "debugger_tools"
 version = "0.1.0"
 dependencies = [
@@ -3625,7 +3638,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "collections",
- "dap",
  "fs",
  "futures",
  "gpui",
@@ -3642,7 +3654,6 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
- "task",
  "tempfile",
  "toml",
  "tracing",
@@ -3673,9 +3684,7 @@ dependencies = [
  "serde_json",
  "serde_json_lenient",
  "settings_content",
- "snippet_provider",
  "task",
- "theme_settings",
  "thiserror 2.0.21",
  "tokio",
  "toml",
@@ -3724,8 +3733,6 @@ dependencies = [
  "task",
  "tempfile",
  "theme",
- "theme_extension",
- "theme_settings",
  "toml",
  "tracing",
  "url",
@@ -3743,7 +3750,6 @@ version = "0.1.0"
 dependencies = [
  "agent_servers",
  "anyhow",
- "collections",
  "command_palette_hooks",
  "component",
  "db",
@@ -3768,7 +3774,6 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "strum",
  "theme",
  "theme_settings",
  "ui",
@@ -4029,6 +4034,7 @@ name = "flycode"
 version = "1.35.0"
 dependencies = [
  "activity_indicator",
+ "agent_panel",
  "anyhow",
  "ashpd 0.13.5",
  "askpass",
@@ -4042,11 +4048,11 @@ dependencies = [
  "clock",
  "collections",
  "command_palette",
+ "command_palette_hooks",
  "component_preview",
  "crashes",
  "dap_adapters",
  "db",
- "debug_adapter_extension",
  "debugger_tools",
  "debugger_ui",
  "dev_container",
@@ -4101,7 +4107,6 @@ dependencies = [
  "notifications",
  "outline",
  "outline_panel",
- "panel_extension",
  "parking_lot",
  "paths",
  "picker",
@@ -4132,7 +4137,6 @@ dependencies = [
  "settings_profile_selector",
  "settings_ui",
  "smol",
- "snippet_provider",
  "snippets_ui",
  "svg_preview",
  "sysinfo",
@@ -4142,8 +4146,6 @@ dependencies = [
  "tasks_ui",
  "terminal_view",
  "theme",
- "theme_extension",
- "theme_selector",
  "theme_settings",
  "time",
  "title_bar",
@@ -6946,6 +6948,7 @@ dependencies = [
  "project",
  "serde",
  "serde_json",
+ "theme",
  "tracing",
  "util",
  "ztracing",
@@ -9254,42 +9257,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "panel_extension"
-version = "0.1.0"
-dependencies = [
- "acp_thread",
- "agent-client-protocol",
- "agent_servers",
- "anyhow",
- "block2 0.6.2",
- "collections",
- "editor",
- "extension",
- "flycode_actions",
- "fs",
- "futures",
- "gpui",
- "language",
- "log",
- "objc2 0.6.3",
- "objc2-foundation 0.3.2",
- "project",
- "schemars 1.0.4",
- "serde",
- "serde_json",
- "settings",
- "tempfile",
- "theme",
- "theme_settings",
- "ui",
- "url",
- "urlencoding",
- "util",
- "watch",
- "workspace",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10057,7 +10024,6 @@ dependencies = [
  "ctor",
  "dap",
  "encoding_rs",
- "extension",
  "fancy-regex",
  "file_content",
  "flycode_credentials_provider",
@@ -11042,7 +11008,6 @@ dependencies = [
  "crashes",
  "ctor",
  "dap_adapters",
- "debug_adapter_extension",
  "editor",
  "env_logger",
  "extension",
@@ -11606,7 +11571,6 @@ dependencies = [
  "schemars 1.0.4",
  "serde_json",
  "settings",
- "theme",
  "theme_settings",
 ]
 
@@ -12073,8 +12037,6 @@ dependencies = [
  "context_server",
  "credentials_provider",
  "editor",
- "extension",
- "extension_host",
  "flycode_actions",
  "flycode_credentials_provider",
  "fs",
@@ -12360,12 +12322,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "collections",
- "extension",
  "fs",
  "futures",
  "gpui",
  "indoc",
- "parking_lot",
  "paths",
  "schemars 1.0.4",
  "serde",
@@ -13136,44 +13096,9 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "strum",
  "syntax_theme",
  "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "theme_extension"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "extension",
- "fs",
- "gpui",
- "theme",
- "theme_settings",
-]
-
-[[package]]
-name = "theme_selector"
-version = "0.1.0"
-dependencies = [
- "editor",
- "flycode_actions",
- "fs",
- "fuzzy",
- "gpui",
- "log",
- "picker",
- "project",
- "serde_json",
- "settings",
- "theme",
- "theme_settings",
- "ui",
- "util",
- "workspace",
 ]
 
 [[package]]
@@ -13190,7 +13115,6 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "settings",
  "theme",
  "uuid",

@@ -11,10 +11,11 @@ fn toolbar_button(
     icon: IconName,
     label: &'static str,
     count: Option<u32>,
+    is_compact: bool,
 ) -> ButtonLike {
     ButtonLike::new(id).height(BUTTON_HEIGHT.into()).child(
         v_flex()
-            .min_w(px(40.))
+            .min_w(if is_compact { px(24.) } else { px(40.) })
             .items_center()
             .gap_0p5()
             .child(
@@ -27,11 +28,13 @@ fn toolbar_button(
                             .color(Color::Accent)
                     })),
             )
-            .child(
-                Label::new(label)
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
-            ),
+            .when(!is_compact, |this| {
+                this.child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            }),
     )
 }
 
@@ -49,13 +52,14 @@ impl GitGraph {
             .branch
             .as_ref()
             .and_then(|branch| branch.upstream.as_ref()?.tracking.status());
+        let is_compact = self.is_compact;
         let action_button = |id: &'static str,
                              label: &'static str,
                              icon: IconName,
                              count: Option<u32>,
                              tooltip: &'static str,
                              action: Box<dyn Action>| {
-            toolbar_button(id, icon, label, count)
+            toolbar_button(id, icon, label, count, is_compact)
                 .tooltip(Tooltip::for_action_title(tooltip, action.as_ref()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.dispatch_to_repository(action.as_ref(), window, cx);
@@ -74,24 +78,6 @@ impl GitGraph {
                 .bg(cx.theme().colors().title_bar_background)
                 .border_b_1()
                 .border_color(cx.theme().colors().border_variant)
-                .child(
-                    IconButton::new(
-                        "toggle-refs-sidebar",
-                        if self.is_sidebar_open(cx) {
-                            IconName::ThreadsSidebarLeftOpen
-                        } else {
-                            IconName::ThreadsSidebarLeftClosed
-                        },
-                    )
-                    .icon_size(IconSize::Medium)
-                    .tooltip(Tooltip::for_action_title(
-                        "Toggle Sidebar",
-                        &ToggleRefsSidebar,
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_refs_sidebar(&ToggleRefsSidebar, window, cx);
-                    })),
-                )
                 .child(action_button(
                     "toolbar-fetch",
                     "Fetch",
@@ -166,11 +152,13 @@ impl GitGraph {
         deploy: fn(&mut Self, Point<Pixels>, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        toolbar_button(id, icon, label, None).on_click(cx.listener(
-            move |this, event: &ClickEvent, window, cx| {
+        toolbar_button(id, icon, label, None, self.is_compact)
+            .when(self.is_compact, |button| {
+                button.tooltip(Tooltip::text(label))
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 deploy(this, event.position(), window, cx);
-            },
-        ))
+            }))
     }
 
     /// Renders the name of the repository and its branch. A click offers other branches.
@@ -195,7 +183,7 @@ impl GitGraph {
         let colors = cx.theme().colors();
         h_flex()
             .flex_1()
-            .min_w(px(140.))
+            .min_w(px(120.))
             .px_2()
             .justify_center()
             .child(
@@ -304,7 +292,6 @@ impl GitGraph {
                 }
             })
             .item(this.menu_entry("New Tag…", git::CreateTagAtHead))
-            .item(this.menu_entry("Switch Branch…", flycode_actions::git::Branch))
             .separator()
             .item(this.menu_entry("Merge…", crate::git_operations::MergeBranch))
             .item(this.menu_entry("Rebase…", crate::git_operations::RebaseOntoBranch))
@@ -351,7 +338,6 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_sidebar_open = self.is_sidebar_open(cx);
         let visible_count = (0..COLUMN_COUNT)
             .filter(|column| self.is_column_visible(*column))
             .count();
@@ -397,12 +383,6 @@ impl GitGraph {
             if this.is_path_history() {
                 return menu;
             }
-            menu = toggle(
-                menu,
-                "Sidebar",
-                is_sidebar_open,
-                ToggleRefsSidebar.boxed_clone(),
-            );
             toggle(
                 menu,
                 "Lost Commits",

@@ -7393,8 +7393,7 @@ fn mcp_server(
     capabilities: &acp::McpCapabilities,
 ) -> Option<acp::McpServer> {
     match configuration {
-        ContextServerConfiguration::Custom { command, .. }
-        | ContextServerConfiguration::Extension { command, .. } => Some(acp::McpServer::Stdio(
+        ContextServerConfiguration::Custom { command, .. } => Some(acp::McpServer::Stdio(
             acp::McpServerStdio::new(name, &command.path)
                 .args(command.args.clone())
                 .env(

@@ -3,50 +3,23 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::FromStr as _;
 use std::sync::Arc;
 
 use ::fs::{Fs, RealFs, RemoveOptions};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Parser;
-use extension::build_debug_adapter_schema_path;
 use extension::extension_builder::CompilationConcurrency;
 use extension::extension_builder::{CompileExtensionOptions, ExtensionBuilder};
-use extension::registry::ExtensionProvides;
-use extension::{ExtensionManifest, ExtensionSnippets, copy_extension_resources};
+use extension::{ExtensionManifest, copy_extension_resources};
 use futures::TryStreamExt as _;
 use http_client::Url;
 use language::LanguageConfig;
 use language::QueryFile;
 use reqwest_client::ReqwestClient;
 use settings_content::SemanticTokenRules;
-use snippet_provider::file_to_snippets;
-use snippet_provider::format::VsSnippetsFile;
 use task::TaskTemplates;
 use tokio::process::Command;
 use tree_sitter::{Language, Query, WasmStore};
-
-struct TestingContext {
-    known_resources: BTreeSet<PathBuf>,
-}
-
-impl TestingContext {
-    fn new(manifest: &ExtensionManifest, extension_path: &Path) -> Self {
-        let known_resources = manifest
-            .snippets
-            .as_ref()
-            .map(ExtensionSnippets::paths)
-            .into_iter()
-            .flatten()
-            .map(|relative_path| extension_path.join(relative_path))
-            .collect();
-        Self { known_resources }
-    }
-
-    fn is_known_resource(&self, path: &Path) -> bool {
-        self.known_resources.contains(path)
-    }
-}
 
 #[derive(Parser, Debug)]
 #[command(name = "zed-extension")]
@@ -118,20 +91,14 @@ async fn main() -> Result<()> {
         .context("failed to compile extension")?;
 
     validate_extension_manifest(&manifest)?;
+    anyhow::ensure!(
+        manifest.provides_language_support(),
+        "extension does not provide a language, a grammar or a language server"
+    );
     let extension_provides = manifest.provides();
-    validate_extension_features(&extension_provides)?;
 
-    let cx = TestingContext::new(&manifest, &extension_path);
     let grammars = test_grammars(&manifest, &extension_path, &mut wasm_store)?;
-    test_languages(&manifest, &extension_path, &grammars, &cx)?;
-    log::info!("validating themes");
-    test_themes(&manifest, &extension_path, fs.clone()).await?;
-    log::info!("validating snippets");
-    test_snippets(&manifest, &extension_path, fs.clone()).await?;
-    log::info!("validating debug adapter schemas");
-    test_debug_adapter_schemas(&manifest, &extension_path, fs.clone()).await?;
-
-    test_panels(&manifest, &extension_path, fs.clone()).await?;
+    test_languages(&manifest, &extension_path, &grammars)?;
 
     log::info!("preparing archive directory");
     let archive_dir = output_dir.join("archive");
@@ -214,36 +181,6 @@ async fn validate_archive_paths(fs: &dyn Fs, archive_dir: &Path) -> Result<()> {
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-enum ExtensionFeatureError {
-    #[error("extension does not provide any features")]
-    NoFeatures,
-    #[error("extension must not provide other features along with themes")]
-    ThemesMixedWithOtherFeatures,
-    #[error("extension must not provide other features along with icon themes")]
-    IconThemesMixedWithOtherFeatures,
-}
-
-fn validate_extension_features(
-    provides: &BTreeSet<ExtensionProvides>,
-) -> Result<(), ExtensionFeatureError> {
-    if provides.is_empty() {
-        return Err(ExtensionFeatureError::NoFeatures);
-    }
-
-    let provides_single_feature = provides.len() == 1;
-
-    if provides.contains(&ExtensionProvides::Themes) && !provides_single_feature {
-        return Err(ExtensionFeatureError::ThemesMixedWithOtherFeatures);
-    }
-
-    if provides.contains(&ExtensionProvides::IconThemes) && !provides_single_feature {
-        return Err(ExtensionFeatureError::IconThemesMixedWithOtherFeatures);
-    }
-
-    Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 enum ExtensionManifestValidationError {
     #[error("extension ID must not contain newlines, carriage returns, or NUL")]
     InvalidId,
@@ -259,20 +196,6 @@ enum ExtensionManifestValidationError {
     MissingRepository,
     #[error("extension manifest repository is not a valid URL: {0}")]
     InvalidRepository(String),
-    #[error(
-        "extension manifest must not provide language model providers, \
-        as these are currently unsupported"
-    )]
-    LanguageModelProvidersUnsupported,
-    #[error(
-        "Extension-provided slash commands have been removed from Fly Code. {}",
-        if *.sole_feature {
-            "Slash command extensions will no longer be accepted at this time."
-        } else {
-            "Please remove any slash-command related code from your extension."
-        }
-    )]
-    SlashCommandsDeprecated { sole_feature: bool },
     #[error(
         "language server `{language_server}` lists `{language}` in `opt_in_languages`, \
         but `{language}` is not listed in its `languages`"
@@ -335,16 +258,6 @@ fn validate_extension_manifest(
         ));
     };
 
-    if !manifest.slash_commands.is_empty() {
-        return Err(ExtensionManifestValidationError::SlashCommandsDeprecated {
-            sole_feature: manifest.provides().is_empty(),
-        });
-    }
-
-    if !manifest.language_model_providers.is_empty() {
-        return Err(ExtensionManifestValidationError::LanguageModelProvidersUnsupported);
-    }
-
     for (language_server, entry) in &manifest.language_servers {
         let languages = entry.languages().into_iter().collect::<BTreeSet<_>>();
         if let Some(language) = entry.opt_in_languages().difference(&languages).next() {
@@ -385,7 +298,6 @@ fn test_languages(
     manifest: &ExtensionManifest,
     extension_path: &Path,
     grammars: &HashMap<String, Language>,
-    context: &TestingContext,
 ) -> Result<()> {
     for relative_language_dir in &manifest.languages {
         let language_dir = extension_path.join(relative_language_dir);
@@ -459,9 +371,7 @@ fn test_languages(
                         bail!(
                             "query {file_name} is not supported by Fly Code and should be removed"
                         )
-                    } else if !context.is_known_resource(&file_path)
-                        && icon_path.as_ref() != Some(&file_path)
-                    {
+                    } else if icon_path.as_ref() != Some(&file_path) {
                         bail!(
                             "'{file_name}' is not a supported file in a language directory and should be removed"
                         )
@@ -476,127 +386,11 @@ fn test_languages(
     Ok(())
 }
 
-async fn test_themes(
-    manifest: &ExtensionManifest,
-    extension_path: &Path,
-    fs: Arc<dyn Fs>,
-) -> Result<()> {
-    for relative_theme_path in &manifest.themes {
-        let theme_path = extension_path.join(relative_theme_path);
-        let theme_family =
-            theme_settings::deserialize_user_theme(&fs.load_bytes(&theme_path).await?)?;
-        log::info!("loaded theme family {}", theme_family.name);
-
-        for theme in &theme_family.themes {
-            if theme
-                .style
-                .colors
-                .deprecated_scrollbar_thumb_background
-                .is_some()
-            {
-                bail!(
-                    r#"Theme "{theme_name}" is using a deprecated style property: scrollbar_thumb.background. Use `scrollbar.thumb.background` instead."#,
-                    theme_name = theme.name
-                )
-            }
-        }
-    }
-
-    Ok(())
-}
-
-async fn test_snippets(
-    manifest: &ExtensionManifest,
-    extension_path: &Path,
-    fs: Arc<dyn Fs>,
-) -> Result<()> {
-    for relative_snippet_path in manifest
-        .snippets
-        .as_ref()
-        .map(ExtensionSnippets::paths)
-        .into_iter()
-        .flatten()
-    {
-        let snippet_path = extension_path.join(relative_snippet_path);
-        let snippets_content = fs.load_bytes(&snippet_path).await?;
-        let snippets_file = serde_json_lenient::from_slice::<VsSnippetsFile>(&snippets_content)
-            .with_context(|| anyhow!("Failed to parse snippet file at {snippet_path:?}"))?;
-        let snippet_errors = file_to_snippets(snippets_file, &snippet_path)
-            .flat_map(Result::err)
-            .collect::<Vec<_>>();
-        let error_count = snippet_errors.len();
-
-        anyhow::ensure!(
-            error_count == 0,
-            "Could not parse {error_count} snippet{suffix} in file {snippet_path:?}:\n\n{snippet_errors}",
-            suffix = if error_count == 1 { "" } else { "s" },
-            snippet_errors = snippet_errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-    }
-
-    Ok(())
-}
-
-async fn test_debug_adapter_schemas(
-    manifest: &ExtensionManifest,
-    extension_path: &Path,
-    fs: Arc<dyn Fs>,
-) -> Result<()> {
-    futures::future::try_join_all(manifest.debug_adapters.iter().map(
-        |(debug_adapter_name, meta)| {
-            let fs = fs.clone();
-            async move {
-                let debug_adapter_schema_path =
-                    extension_path.join(build_debug_adapter_schema_path(debug_adapter_name, meta)?);
-
-                let debug_adapter_schema =
-                    fs.load(&debug_adapter_schema_path).await.with_context(|| {
-                        anyhow::anyhow!(
-                            "failed to read debug adapter schema for \
-                        `{debug_adapter_name}` from `{debug_adapter_schema_path:?}`"
-                        )
-                    })?;
-                _ = serde_json::Value::from_str(&debug_adapter_schema).with_context(|| {
-                    anyhow::anyhow!(
-                        "Debug adapter schema for `{debug_adapter_name}`\
-                        (path: `{debug_adapter_schema_path:?}`) is not a valid JSON"
-                    )
-                })?;
-
-                Ok(())
-            }
-        },
-    ))
-    .await
-    .map(|_| ())
-}
-
-async fn test_panels(
-    manifest: &ExtensionManifest,
-    extension_path: &Path,
-    fs: Arc<dyn Fs>,
-) -> Result<()> {
-    for (panel_id, panel) in &manifest.panels {
-        panel.root()?;
-        let entry_path = extension_path.join(panel.entry.as_std_path());
-        anyhow::ensure!(
-            fs.is_file(&entry_path).await,
-            "the page of panel `{panel_id}` does not exist: {entry_path:?}"
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use extension::registry::ExtensionProvides;
-    use extension::{LanguageModelProviderManifestEntry, SchemaVersion};
+    use extension::SchemaVersion;
 
     use super::*;
 
@@ -637,22 +431,13 @@ mod tests {
             version: "1.0.0".into(),
             schema_version: SchemaVersion::ZERO,
             description: Some("A test extension".to_string()),
-            repository: Some("https://github.com/zed-industries/zed".to_string()),
+            repository: Some("https://github.com/octocat/hello-world".to_string()),
             authors: vec!["Fly Code".to_string()],
             lib: Default::default(),
-            themes: Vec::new(),
-            icon_themes: Vec::new(),
             languages: Vec::new(),
             grammars: BTreeMap::default(),
             language_servers: BTreeMap::default(),
-            context_servers: BTreeMap::default(),
-            slash_commands: BTreeMap::default(),
-            snippets: None,
             capabilities: Vec::new(),
-            debug_adapters: BTreeMap::default(),
-            debug_locators: BTreeMap::default(),
-            language_model_providers: BTreeMap::default(),
-            panels: BTreeMap::default(),
         }
     }
 
@@ -798,52 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_manifest_language_model_providers_unsupported() {
-        let mut language_model_providers = BTreeMap::new();
-        language_model_providers.insert(
-            "provider".into(),
-            LanguageModelProviderManifestEntry {
-                name: "Provider".to_string(),
-                icon: None,
-            },
-        );
-        let manifest = ExtensionManifest {
-            language_model_providers,
-            ..valid_manifest()
-        };
-        assert_eq!(
-            validate_extension_manifest(&manifest),
-            Err(ExtensionManifestValidationError::LanguageModelProvidersUnsupported),
-        );
-    }
-
-    #[test]
-    fn test_validate_manifest_rejects_slash_commands() {
-        let mut manifest = valid_manifest();
-        manifest.slash_commands.insert(
-            "example".into(),
-            extension::SlashCommandManifestEntry {
-                description: "Example".into(),
-                requires_argument: false,
-            },
-        );
-        assert_eq!(
-            validate_extension_manifest(&manifest),
-            Err(ExtensionManifestValidationError::SlashCommandsDeprecated { sole_feature: true }),
-        );
-
-        manifest
-            .context_servers
-            .insert("example".into(), extension::ContextServerManifestEntry {});
-        assert_eq!(
-            validate_extension_manifest(&manifest),
-            Err(ExtensionManifestValidationError::SlashCommandsDeprecated {
-                sole_feature: false
-            }),
-        );
-    }
-
-    #[test]
     fn test_validate_manifest_opt_in_languages() {
         let manifest_with_language_server = |language_server: &str| -> ExtensionManifest {
             let language_server = toml::from_str(language_server).unwrap();
@@ -876,60 +615,5 @@ mod tests {
                 }
             ),
         );
-    }
-
-    #[test]
-    fn test_validate_empty_features() {
-        let provides = BTreeSet::new();
-        assert_eq!(
-            validate_extension_features(&provides),
-            Err(ExtensionFeatureError::NoFeatures),
-        );
-    }
-
-    #[test]
-    fn test_validate_single_language_feature() {
-        let provides = BTreeSet::from([ExtensionProvides::Languages]);
-        assert_eq!(validate_extension_features(&provides), Ok(()));
-    }
-
-    #[test]
-    fn test_validate_single_themes_feature() {
-        let provides = BTreeSet::from([ExtensionProvides::Themes]);
-        assert_eq!(validate_extension_features(&provides), Ok(()));
-    }
-
-    #[test]
-    fn test_validate_themes_with_other_features() {
-        let provides = BTreeSet::from([ExtensionProvides::Themes, ExtensionProvides::Languages]);
-        assert_eq!(
-            validate_extension_features(&provides),
-            Err(ExtensionFeatureError::ThemesMixedWithOtherFeatures),
-        );
-    }
-
-    #[test]
-    fn test_validate_single_icon_themes_feature() {
-        let provides = BTreeSet::from([ExtensionProvides::IconThemes]);
-        assert_eq!(validate_extension_features(&provides), Ok(()));
-    }
-
-    #[test]
-    fn test_validate_icon_themes_with_other_features() {
-        let provides = BTreeSet::from([ExtensionProvides::IconThemes, ExtensionProvides::Grammars]);
-        assert_eq!(
-            validate_extension_features(&provides),
-            Err(ExtensionFeatureError::IconThemesMixedWithOtherFeatures),
-        );
-    }
-
-    #[test]
-    fn test_validate_multiple_non_theme_features() {
-        let provides = BTreeSet::from([
-            ExtensionProvides::Languages,
-            ExtensionProvides::Grammars,
-            ExtensionProvides::LanguageServers,
-        ]);
-        assert_eq!(validate_extension_features(&provides), Ok(()));
     }
 }

@@ -133,7 +133,10 @@ async fn test_move_active_project_group_actions(cx: &mut TestAppContext) {
         vec![key_b.clone(), key_a.clone()]
     );
 
-    cx.dispatch_action(MoveProjectDown);
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        let key = multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx);
+        multi_workspace.move_project_group_down(&key, cx);
+    });
     assert_eq!(
         multi_workspace.read_with(cx, |multi_workspace, _| {
             multi_workspace.project_group_keys()
@@ -141,7 +144,10 @@ async fn test_move_active_project_group_actions(cx: &mut TestAppContext) {
         vec![key_a.clone(), key_b.clone()]
     );
 
-    cx.dispatch_action(MoveProjectDown);
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        let key = multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx);
+        multi_workspace.move_project_group_down(&key, cx);
+    });
     assert_eq!(
         multi_workspace.read_with(cx, |multi_workspace, _| {
             multi_workspace.project_group_keys()
@@ -149,7 +155,10 @@ async fn test_move_active_project_group_actions(cx: &mut TestAppContext) {
         vec![key_a.clone(), key_b.clone()]
     );
 
-    cx.dispatch_action(MoveProjectUp);
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        let key = multi_workspace.project_group_key_for_workspace(multi_workspace.workspace(), cx);
+        multi_workspace.move_project_group_up(&key, cx);
+    });
     assert_eq!(
         multi_workspace.read_with(cx, |multi_workspace, _| {
             multi_workspace.project_group_keys()

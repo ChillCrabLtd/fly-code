@@ -1,7 +1,6 @@
-use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::registry::ExtensionProvides;
@@ -14,8 +13,7 @@ use lsp::LanguageServerName;
 use path::PathExt as _;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use util::paths::PathStyle;
-use util::rel_path::{RelPath, RelPathBuf};
+use util::rel_path::RelPathBuf;
 
 use crate::ExtensionCapability;
 
@@ -32,8 +30,6 @@ pub struct OldExtensionManifest {
     #[serde(default)]
     pub authors: Vec<String>,
 
-    #[serde(default)]
-    pub themes: BTreeMap<Arc<str>, RelPathBuf>,
     #[serde(default)]
     pub languages: BTreeMap<Arc<str>, RelPathBuf>,
     #[serde(default)]
@@ -60,28 +56,9 @@ impl SchemaVersion {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ExtensionSnippets {
-    Single(PathBuf),
-    Multiple(Vec<PathBuf>),
-}
-
-impl ExtensionSnippets {
-    pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
-        match self {
-            ExtensionSnippets::Single(path) => std::slice::from_ref(path).iter(),
-            ExtensionSnippets::Multiple(paths) => paths.iter(),
-        }
-    }
-}
-
-impl From<&str> for ExtensionSnippets {
-    fn from(value: &str) -> Self {
-        ExtensionSnippets::Single(value.into())
-    }
-}
-
+/// Describes an extension, which adds support for one or more languages.
+///
+/// Keys that Fly Code does not know are ignored.
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct ExtensionManifest {
     pub id: Arc<str>,
@@ -99,45 +76,19 @@ pub struct ExtensionManifest {
     pub lib: LibManifestEntry,
 
     #[serde(default)]
-    pub themes: Vec<RelPathBuf>,
-    #[serde(default)]
-    pub icon_themes: Vec<RelPathBuf>,
-    #[serde(default)]
     pub languages: Vec<RelPathBuf>,
     #[serde(default)]
     pub grammars: BTreeMap<Arc<str>, GrammarManifestEntry>,
     #[serde(default)]
     pub language_servers: BTreeMap<LanguageServerName, LanguageServerManifestEntry>,
     #[serde(default)]
-    pub context_servers: BTreeMap<Arc<str>, ContextServerManifestEntry>,
-    #[serde(default)]
-    pub slash_commands: BTreeMap<Arc<str>, SlashCommandManifestEntry>,
-    #[serde(default)]
-    pub snippets: Option<ExtensionSnippets>,
-    #[serde(default)]
     pub capabilities: Vec<ExtensionCapability>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub debug_adapters: BTreeMap<Arc<str>, DebugAdapterManifestEntry>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub debug_locators: BTreeMap<Arc<str>, DebugLocatorManifestEntry>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub language_model_providers: BTreeMap<Arc<str>, LanguageModelProviderManifestEntry>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub panels: BTreeMap<Arc<str>, PanelManifestEntry>,
 }
 
 impl ExtensionManifest {
     /// Returns the set of features provided by the extension.
     pub fn provides(&self) -> BTreeSet<ExtensionProvides> {
         let mut provides = BTreeSet::default();
-        if !self.themes.is_empty() {
-            provides.insert(ExtensionProvides::Themes);
-        }
-
-        if !self.icon_themes.is_empty() {
-            provides.insert(ExtensionProvides::IconThemes);
-        }
-
         if !self.languages.is_empty() {
             provides.insert(ExtensionProvides::Languages);
         }
@@ -150,23 +101,33 @@ impl ExtensionManifest {
             provides.insert(ExtensionProvides::LanguageServers);
         }
 
-        if !self.context_servers.is_empty() {
-            provides.insert(ExtensionProvides::ContextServers);
-        }
-
-        if self.snippets.is_some() {
-            provides.insert(ExtensionProvides::Snippets);
-        }
-
-        if !self.debug_adapters.is_empty() {
-            provides.insert(ExtensionProvides::DebugAdapters);
-        }
-
-        if !self.panels.is_empty() {
-            provides.insert(ExtensionProvides::Panels);
-        }
-
         provides
+    }
+
+    /// Returns whether the extension adds support for a language, which is the only kind of
+    /// extension that Fly Code loads.
+    pub fn provides_language_support(&self) -> bool {
+        !self.provides().is_empty()
+    }
+
+    /// Fails if the extension in the given directory does not add support for a language.
+    pub async fn ensure_language_support(
+        &self,
+        extension_dir: &Path,
+        fs: Arc<dyn Fs>,
+    ) -> Result<()> {
+        if self.provides_language_support() {
+            return Ok(());
+        }
+        let mut manifest = self.clone();
+        manifest.populate_defaults(extension_dir, fs).await?;
+        if !manifest.provides_language_support() {
+            bail!(
+                "\u{201c}{}\u{201d} is not a language extension. Fly Code only supports extensions that provide a language, a grammar or a language server.",
+                self.name
+            );
+        }
+        Ok(())
     }
 
     pub fn allow_exec(
@@ -195,10 +156,7 @@ impl ExtensionManifest {
     }
 
     pub fn remote_load(&self) -> Option<RemoteLoad<'_>> {
-        (!self.language_servers.is_empty()
-            || !self.debug_adapters.is_empty()
-            || !self.debug_locators.is_empty())
-        .then_some(RemoteLoad { manifest: self })
+        (!self.language_servers.is_empty()).then_some(RemoteLoad { manifest: self })
     }
 }
 
@@ -212,21 +170,6 @@ impl RemoteLoad<'_> {
             .language_servers
             .values()
             .flat_map(|language_server_config| language_server_config.languages())
-    }
-}
-
-pub fn build_debug_adapter_schema_path(
-    adapter_name: &Arc<str>,
-    meta: &DebugAdapterManifestEntry,
-) -> anyhow::Result<RelPathBuf> {
-    match &meta.schema_path {
-        Some(path) => Ok(path.clone()),
-        None => RelPath::new(
-            &Path::new("debug_adapter_schemas")
-                .join(Path::new(adapter_name.as_ref()).with_extension("json")),
-            PathStyle::local(),
-        )
-        .map(Cow::into_owned),
     }
 }
 
@@ -297,64 +240,6 @@ impl LanguageServerManifestEntry {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
-pub struct ContextServerManifestEntry {}
-
-#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
-pub struct SlashCommandManifestEntry {
-    pub description: String,
-    pub requires_argument: bool,
-}
-
-#[derive(Clone, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
-pub struct DebugAdapterManifestEntry {
-    pub schema_path: Option<RelPathBuf>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
-pub struct DebugLocatorManifestEntry {}
-
-/// Manifest entry for a language model provider.
-#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
-pub struct LanguageModelProviderManifestEntry {
-    /// Display name for the provider.
-    pub name: String,
-    /// Path to an SVG icon file relative to the extension root (e.g., "icons/provider.svg").
-    #[serde(default)]
-    pub icon: Option<String>,
-}
-
-/// A panel in the right dock whose contents are a web page that ships with the extension.
-#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
-pub struct PanelManifestEntry {
-    /// The name shown in the panel's tooltip and in menus.
-    pub title: String,
-    /// The name of a built-in icon for the panel's button, such as `sparkle`.
-    #[serde(default)]
-    pub icon: Option<String>,
-    /// The page to show, relative to the extension root. The page can only load files from
-    /// the directory that contains it, so that directory has to be one of its own.
-    pub entry: RelPathBuf,
-    /// The IDs of the ACP agents in the user's `agent_servers` setting that the page may run.
-    #[serde(default)]
-    pub agents: Vec<Arc<str>>,
-}
-
-impl PanelManifestEntry {
-    /// The directory, relative to the extension root, that holds every file of the page.
-    pub fn root(&self) -> Result<&RelPath> {
-        self.entry
-            .parent()
-            .filter(|parent| !parent.is_empty())
-            .with_context(|| {
-                format!(
-                    "panel entry {:?} must be in a directory of its own",
-                    self.entry
-                )
-            })
-    }
-}
-
 impl ExtensionManifest {
     pub async fn load(fs: Arc<dyn Fs>, extension_dir: &Path) -> Result<Self> {
         let extension_name = extension_dir
@@ -386,7 +271,7 @@ impl ExtensionManifest {
     }
 
     /// Fills in the parts of the manifest that are derived from the extension's
-    /// directory layout (languages, themes, icon themes, snippets, library kind).
+    /// directory layout (languages, grammars, library kind).
     pub async fn populate_defaults(
         &mut self,
         extension_path: &Path,
@@ -395,7 +280,6 @@ impl ExtensionManifest {
         if self.schema_version.is_v0() {
             self.languages.clear();
             self.grammars.clear();
-            self.themes.clear();
         }
 
         let cargo_toml_path = extension_path.join("Cargo.toml");
@@ -422,51 +306,6 @@ impl ExtensionManifest {
                     }
                 }
             }
-        }
-
-        let themes_dir = extension_path.join("themes");
-        if fs.is_dir(&themes_dir).await {
-            let mut theme_dir_entries = fs
-                .read_dir(&themes_dir)
-                .await
-                .context("listing themes directory")?;
-
-            while let Some(theme_path) = theme_dir_entries.next().await {
-                let theme_path = theme_path?;
-                if theme_path.extension() == Some("json".as_ref()) {
-                    let relative_theme_path =
-                        theme_path.strip_prefix(extension_path)?.to_rel_path_buf()?;
-                    if !self.themes.contains(&relative_theme_path) {
-                        self.themes.push(relative_theme_path);
-                    }
-                }
-            }
-        }
-
-        let icon_themes_dir = extension_path.join("icon_themes");
-        if fs.is_dir(&icon_themes_dir).await {
-            let mut icon_theme_dir_entries = fs
-                .read_dir(&icon_themes_dir)
-                .await
-                .context("listing icon themes directory")?;
-
-            while let Some(icon_theme_path) = icon_theme_dir_entries.next().await {
-                let icon_theme_path = icon_theme_path?;
-                if icon_theme_path.extension() == Some("json".as_ref()) {
-                    let relative_icon_theme_path = icon_theme_path
-                        .strip_prefix(extension_path)?
-                        .to_rel_path_buf()?;
-                    if !self.icon_themes.contains(&relative_icon_theme_path) {
-                        self.icon_themes.push(relative_icon_theme_path);
-                    }
-                }
-            }
-        };
-        if self.snippets.is_none()
-            && let snippets_json_path = extension_path.join("snippets.json")
-            && fs.is_file(&snippets_json_path).await
-        {
-            self.snippets = Some("snippets.json".into());
         }
 
         if self.schema_version.is_v0() {
@@ -527,13 +366,6 @@ fn manifest_from_old_manifest(
         authors: manifest_json.authors,
         schema_version: SchemaVersion::ZERO,
         lib: Default::default(),
-        themes: {
-            let mut themes = manifest_json.themes.into_values().collect::<Vec<_>>();
-            themes.sort_unstable();
-            themes.dedup();
-            themes
-        },
-        icon_themes: Vec::new(),
         languages: {
             let mut languages = manifest_json.languages.into_values().collect::<Vec<_>>();
             languages.sort_unstable();
@@ -546,14 +378,7 @@ fn manifest_from_old_manifest(
             .map(|grammar_name| (grammar_name, Default::default()))
             .collect(),
         language_servers: Default::default(),
-        context_servers: BTreeMap::default(),
-        slash_commands: BTreeMap::default(),
-        snippets: None,
         capabilities: Vec::new(),
-        debug_adapters: Default::default(),
-        debug_locators: Default::default(),
-        language_model_providers: Default::default(),
-        panels: Default::default(),
     }
 }
 
@@ -576,65 +401,71 @@ mod tests {
             repository: None,
             authors: vec![],
             lib: Default::default(),
-            themes: vec![],
-            icon_themes: vec![],
             languages: vec![],
             grammars: BTreeMap::default(),
             language_servers: BTreeMap::default(),
-            context_servers: BTreeMap::default(),
-            slash_commands: BTreeMap::default(),
-            snippets: None,
             capabilities: vec![],
-            debug_adapters: Default::default(),
-            debug_locators: Default::default(),
-            language_model_providers: BTreeMap::default(),
-            panels: BTreeMap::default(),
         }
     }
 
     #[test]
-    fn test_build_adapter_schema_path_with_schema_path() {
-        let adapter_name = Arc::from("my_adapter");
-        let entry = DebugAdapterManifestEntry {
-            schema_path: Some(rel_path_buf("foo/bar")),
+    fn test_unsupported_keys_are_ignored() {
+        let manifest: ExtensionManifest = toml::from_str(indoc::indoc! {r#"
+            id = "test"
+            name = "Test"
+            version = "1.0.0"
+            schema_version = 1
+            snippets = "./snippets/test.json"
+            themes = ["themes/test.json"]
+            languages = ["languages/test"]
+
+            [slash_commands.test]
+            description = "Test"
+            requires_argument = false
+
+            [context_servers.test]
+
+            [debug_adapters.test]
+            schema_path = "schema.json"
+        "#})
+        .expect("manifest should parse");
+
+        assert_eq!(
+            manifest.provides(),
+            BTreeSet::from_iter([ExtensionProvides::Languages])
+        );
+    }
+
+    #[gpui::test]
+    async fn test_ensure_language_support(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/language",
+            serde_json::json!({ "languages": { "test": { "config.toml": "name = \"Test\"" } } }),
+        )
+        .await;
+        fs.insert_tree(
+            "/theme",
+            serde_json::json!({ "themes": { "test.json": "{}" } }),
+        )
+        .await;
+
+        let manifest = ExtensionManifest {
+            schema_version: SchemaVersion::CURRENT,
+            ..extension_manifest()
         };
-
-        let path = build_debug_adapter_schema_path(&adapter_name, &entry).unwrap();
-        assert_eq!(path, rel_path_buf("foo/bar"));
-    }
-
-    #[test]
-    fn test_build_adapter_schema_path_without_schema_path() {
-        let adapter_name = Arc::from("my_adapter");
-        let entry = DebugAdapterManifestEntry::default();
-
-        let path = build_debug_adapter_schema_path(&adapter_name, &entry).unwrap();
-        assert_eq!(path, rel_path_buf("debug_adapter_schemas/my_adapter.json"));
-    }
-
-    #[test]
-    fn test_panels() -> Result<()> {
-        let manifest: ExtensionManifest = toml::from_str(
-            r#"
-                id = "test"
-                name = "Test"
-                version = "1.0.0"
-                schema_version = 1
-
-                [panels.chat]
-                title = "Chat"
-                entry = "panel/index.html"
-                agents = ["agent"]
-            "#,
-        )?;
-        let mut panel = manifest.panels["chat"].clone();
-        assert_eq!(panel.agents, [Arc::<str>::from("agent")]);
-        assert_eq!(panel.root()?, &*rel_path_buf("panel"));
-        assert!(manifest.provides().contains(&ExtensionProvides::Panels));
-
-        panel.entry = rel_path_buf("index.html");
-        assert!(panel.root().is_err());
-        Ok(())
+        assert!(
+            manifest
+                .ensure_language_support(Path::new("/language"), fs.clone())
+                .await
+                .is_ok()
+        );
+        assert!(
+            manifest
+                .ensure_language_support(Path::new("/theme"), fs)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

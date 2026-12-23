@@ -1,10 +1,7 @@
-use std::sync::Arc;
-
 use collections::HashMap;
 use context_server::ContextServerId;
 use editor::Editor;
-use extension_host::ExtensionStore;
-use gpui::{Action as _, Entity, Focusable as _, ScrollHandle, WeakEntity, prelude::*};
+use gpui::{Entity, Focusable as _, ScrollHandle, WeakEntity, prelude::*};
 use project::context_server_store::{
     ContextServerConfiguration, ContextServerStatus, ContextServerStore,
 };
@@ -15,8 +12,6 @@ use ui::{
     Switch, ToggleState, Tooltip, prelude::*,
 };
 use util::ResultExt as _;
-
-use flycode_actions::ExtensionCategoryFilter;
 
 use crate::{PROJECT, SettingField, SettingItem, SettingsPageItem, SettingsWindow, USER};
 
@@ -56,7 +51,7 @@ pub(crate) fn render_mcp_servers_page(
                 .gap_2()
                 .child(
                     v_flex().child(Label::new("Configured Servers")).child(
-                        Label::new("Manage servers connected directly or via extensions.")
+                        Label::new("Servers that your agents can use.")
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     ),
@@ -161,25 +156,12 @@ fn render_context_server(
     let server_configuration = store.read(cx).configuration_for_server(context_server_id);
 
     let is_running = matches!(server_status, ContextServerStatus::Running);
-    let is_enabled = store.read(cx).is_server_enabled(context_server_id, cx);
+    let is_enabled = store.read(cx).is_server_enabled(context_server_id);
     let is_transitioning = matches!(
         server_status,
         ContextServerStatus::Starting | ContextServerStatus::Authenticating
     );
     let item_id = SharedString::from(context_server_id.0.to_string());
-
-    let provided_by_extension = store.read(cx).is_extension_provided(context_server_id, cx);
-    let display_name = if provided_by_extension {
-        resolve_extension_display_name(context_server_id, cx).unwrap_or_else(|| item_id.clone())
-    } else {
-        item_id.clone()
-    };
-
-    let source = if provided_by_extension {
-        AiSettingItemSource::Extension
-    } else {
-        AiSettingItemSource::Custom
-    };
 
     let status = map_server_status(&server_status);
 
@@ -204,14 +186,12 @@ fn render_context_server(
         .read(cx)
         .settings_for_server(context_server_id)
         .cloned();
-    let configure_button = (!provided_by_extension).then(|| {
-        render_configure_button(
-            context_server_id,
-            cx.entity().downgrade(),
-            server_settings.clone(),
-        )
-    });
-    let uninstall_button = render_uninstall_button(context_server_id, provided_by_extension);
+    let configure_button = render_configure_button(
+        context_server_id,
+        cx.entity().downgrade(),
+        server_settings.clone(),
+    );
+    let uninstall_button = render_uninstall_button(context_server_id);
 
     let toggle_switch =
         render_toggle_switch(context_server_id, store, is_enabled, is_transitioning);
@@ -221,12 +201,17 @@ fn render_context_server(
         None => render_status_details(&server_status, context_server_id, store, should_show_logout),
     };
 
-    AiSettingItem::new(item_id, display_name, status, source)
-        .when_some(configure_button, |this, button| this.action(button))
-        .action(uninstall_button)
-        .action(toggle_switch)
-        .when_some(tool_label, |this, label| this.detail_label(label))
-        .when_some(details, |this, details| this.details(details))
+    AiSettingItem::new(
+        item_id.clone(),
+        item_id,
+        status,
+        AiSettingItemSource::Custom,
+    )
+    .action(configure_button)
+    .action(uninstall_button)
+    .action(toggle_switch)
+    .when_some(tool_label, |this, label| this.detail_label(label))
+    .when_some(details, |this, details| this.details(details))
 }
 
 fn map_server_status(status: &ContextServerStatus) -> AiSettingItemStatus {
@@ -241,23 +226,6 @@ fn map_server_status(status: &ContextServerStatus) -> AiSettingItemStatus {
         }
         ContextServerStatus::Authenticating => AiSettingItemStatus::Authenticating,
     }
-}
-
-fn resolve_extension_display_name(id: &ContextServerId, cx: &App) -> Option<SharedString> {
-    ExtensionStore::global(cx)
-        .read(cx)
-        .installed_extensions()
-        .iter()
-        .find(|(_, entry)| entry.manifest.context_servers.contains_key(&id.0))
-        .map(|(_, entry)| {
-            let name = entry.manifest.name.as_str();
-            let stripped = name
-                .strip_suffix(" MCP Server")
-                .or_else(|| name.strip_suffix(" MCP"))
-                .or_else(|| name.strip_suffix(" Context Server"))
-                .unwrap_or(name);
-            SharedString::from(stripped.to_string())
-        })
 }
 
 fn render_configure_button(
@@ -290,10 +258,7 @@ fn render_configure_button(
     })
 }
 
-fn render_uninstall_button(
-    context_server_id: &ContextServerId,
-    provided_by_extension: bool,
-) -> impl IntoElement {
+fn render_uninstall_button(context_server_id: &ContextServerId) -> impl IntoElement {
     let context_server_id = context_server_id.clone();
 
     IconButton::new(
@@ -302,9 +267,9 @@ fn render_uninstall_button(
     )
     .icon_size(IconSize::Small)
     .tab_index(0isize)
-    .tooltip(Tooltip::text("Uninstall MCP Server"))
+    .tooltip(Tooltip::text("Remove MCP Server"))
     .on_click(move |_event, _window, cx| {
-        uninstall_server(&context_server_id, provided_by_extension, cx);
+        remove_server(&context_server_id, cx);
     })
 }
 
@@ -346,6 +311,13 @@ fn render_toggle_switch(
                 }
             };
 
+            let Some(server_settings) = store
+                .read(cx)
+                .settings_for_server(&context_server_id)
+                .cloned()
+            else {
+                return;
+            };
             let fs = <dyn fs::Fs>::global(cx);
             settings::update_settings_file(fs, cx, {
                 let context_server_id = context_server_id.clone();
@@ -354,11 +326,7 @@ fn render_toggle_switch(
                         .project
                         .context_servers
                         .entry(context_server_id.0.clone())
-                        .or_insert_with(|| ContextServerSettingsContent::Extension {
-                            enabled: is_enabled,
-                            remote: false,
-                            settings: serde_json::json!({}),
-                        })
+                        .or_insert_with(|| server_settings.into())
                         .set_enabled(is_enabled);
                 }
             });
@@ -517,7 +485,6 @@ pub(crate) fn render_add_server_popover(
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
-    let original_window = settings_window.original_window;
     let focus_handle = settings_window
         .mcp_add_server_focus_handle
         .clone()
@@ -580,29 +547,6 @@ pub(crate) fn render_add_server_popover(
                                 .log_err();
                         }
                     })
-                    .separator()
-                    .entry("Install from Extensions", None, {
-                        move |_window, cx| {
-                            if let Some(original_window) = original_window.as_ref() {
-                                cx.activate(true);
-                                original_window
-                                    .update(cx, |_, window, cx| {
-                                        window.activate_window();
-                                        window.dispatch_action(
-                                            flycode_actions::Extensions {
-                                                category_filter: Some(
-                                                    ExtensionCategoryFilter::ContextServers,
-                                                ),
-                                                id: None,
-                                            }
-                                            .boxed_clone(),
-                                            cx,
-                                        );
-                                    })
-                                    .log_err();
-                            }
-                        }
-                    })
                 }))
             }
         });
@@ -614,23 +558,7 @@ pub(crate) fn render_add_server_popover(
         .child(popover)
 }
 
-fn uninstall_server(
-    context_server_id: &ContextServerId,
-    provided_by_extension: bool,
-    cx: &mut App,
-) {
-    if provided_by_extension {
-        if let Some((ext_id, manifest)) =
-            resolve_extension_for_context_server(context_server_id, cx)
-        {
-            if extension_only_provides_context_server(&manifest) {
-                ExtensionStore::global(cx)
-                    .update(cx, |store, cx| store.uninstall_extension(ext_id, cx))
-                    .detach_and_log_err(cx);
-            }
-        }
-    }
-
+fn remove_server(context_server_id: &ContextServerId, cx: &mut App) {
     let fs = <dyn fs::Fs>::global(cx);
     let context_server_id = context_server_id.clone();
     settings::update_settings_file(fs, cx, move |settings, _| {
@@ -639,31 +567,6 @@ fn uninstall_server(
             .context_servers
             .remove(&context_server_id.0);
     });
-}
-
-fn resolve_extension_for_context_server(
-    id: &ContextServerId,
-    cx: &App,
-) -> Option<(Arc<str>, Arc<extension::ExtensionManifest>)> {
-    ExtensionStore::global(cx)
-        .read(cx)
-        .installed_extensions()
-        .iter()
-        .find(|(_, entry)| entry.manifest.context_servers.contains_key(&id.0))
-        .map(|(id, entry)| (id.clone(), entry.manifest.clone()))
-}
-
-fn extension_only_provides_context_server(manifest: &extension::ExtensionManifest) -> bool {
-    manifest.context_servers.len() == 1
-        && manifest.themes.is_empty()
-        && manifest.icon_themes.is_empty()
-        && manifest.languages.is_empty()
-        && manifest.grammars.is_empty()
-        && manifest.language_servers.is_empty()
-        && manifest.slash_commands.is_empty()
-        && manifest.snippets.is_none()
-        && manifest.debug_locators.is_empty()
-        && manifest.panels.is_empty()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -771,7 +674,6 @@ impl McpServerForm {
                     }
                     oauth_initial = oauth.as_ref().map(|oauth| oauth.client_id.clone());
                 }
-                ContextServerSettings::Extension { .. } => {}
             }
         }
 

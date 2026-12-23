@@ -34,7 +34,7 @@ use workspace::{
 
 use crate::{
     commit_view::CommitView,
-    git_operations::{GitContext, modal_field},
+    git_operations::{GitContext, modal_field, modal_footer},
     git_panel::{GitPanel, GitStatusEntry, RemoteOperationKind},
     solo_diff_view::SoloDiffView,
     text_diff_view::TextDiffView,
@@ -569,6 +569,7 @@ impl Render for RenameBranchModal {
                             .truncate(),
                     ),
             )
+            .child(modal_footer("Rename", self.editor.focus_handle(cx), cx))
     }
 }
 
@@ -709,7 +710,6 @@ impl Render for CreateTagModal {
             )
             .elevation_2(cx)
             .w(rems(34.))
-            .pb_3()
             .gap_1p5()
             .child(
                 h_flex()
@@ -722,6 +722,7 @@ impl Render for CreateTagModal {
             )
             .child(modal_field("Name", &self.editor))
             .child(modal_field("Message", &self.message))
+            .child(modal_footer("Create Tag", self.editor.focus_handle(cx), cx))
     }
 }
 
@@ -1005,6 +1006,11 @@ impl Render for RefPickerModal {
                 el.child(div().px_3().pb_3().w_full().child(preview))
             })
             .when(!has_commit_details, |el| el.child(div().pb_3()))
+            .child(modal_footer(
+                "View Commit",
+                self.editor.focus_handle(cx),
+                cx,
+            ))
     }
 }
 

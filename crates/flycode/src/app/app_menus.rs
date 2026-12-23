@@ -17,10 +17,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             "Reset Zoom",
             flycode_actions::ResetBufferFontSize { persist: false },
         ),
-        MenuItem::action(
-            "Reset All Zoom",
-            flycode_actions::ResetAllZoom { persist: false },
-        ),
         MenuItem::separator(),
         MenuItem::action("Toggle Left Dock", workspace::ToggleLeftDock),
         MenuItem::action("Toggle Right Dock", workspace::ToggleRightDock),
@@ -38,24 +34,25 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         }),
         MenuItem::separator(),
         MenuItem::action("Project Panel", project_panel::ToggleFocus),
+        MenuItem::action("Git Panel", git_panel::ToggleFocus),
+        MenuItem::action("Agent Panel", agent_panel::ToggleFocus),
         MenuItem::action("Outline Panel", outline_panel::ToggleFocus),
         MenuItem::action("Terminal Panel", terminal_panel::Toggle),
         MenuItem::action("Debugger Panel", debug_panel::ToggleFocus),
-    ];
-
-    view_items.extend([
-        MenuItem::action("Git Panel", git_panel::ToggleFocus),
         MenuItem::separator(),
         MenuItem::action("Diagnostics", diagnostics::Deploy),
-        MenuItem::separator(),
-    ]);
+        MenuItem::action(
+            "Toggle Light/Dark Theme",
+            flycode_actions::theme::ToggleMode,
+        ),
+    ];
 
     if ReleaseChannel::try_global(cx) == Some(ReleaseChannel::Dev) {
+        view_items.push(MenuItem::separator());
         view_items.push(MenuItem::action(
             "Toggle GPUI Inspector",
             dev::ToggleInspector,
         ));
-        view_items.push(MenuItem::separator());
     }
 
     vec![
@@ -80,15 +77,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     MenuItem::action(
                         "Open Default Key Bindings",
                         flycode_actions::OpenDefaultKeymap,
-                    ),
-                    MenuItem::separator(),
-                    MenuItem::action(
-                        "Select Theme...",
-                        flycode_actions::theme_selector::Toggle::default(),
-                    ),
-                    MenuItem::action(
-                        "Select Icon Theme...",
-                        flycode_actions::icon_theme_selector::Toggle::default(),
                     ),
                 ])),
                 MenuItem::separator(),
@@ -117,10 +105,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("New Window", workspace::NewWindow),
                 MenuItem::separator(),
                 #[cfg(not(target_os = "macos"))]
-                MenuItem::action("Open File...", workspace::OpenFiles),
+                MenuItem::action("Open File…", workspace::OpenFiles),
                 MenuItem::action(
                     if cfg!(not(target_os = "macos")) {
-                        "Open Folder..."
+                        "Open Folder…"
                     } else {
                         "Open…"
                     },
@@ -225,17 +213,14 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Back", workspace::GoBack),
                 MenuItem::action("Forward", workspace::GoForward),
                 MenuItem::separator(),
-                MenuItem::action(
-                    "Command Palette...",
-                    flycode_actions::command_palette::Toggle,
-                ),
+                MenuItem::action("Command Palette…", flycode_actions::command_palette::Toggle),
                 MenuItem::separator(),
-                MenuItem::action("Go to File...", workspace::ToggleFileFinder::default()),
+                MenuItem::action("Go to File…", workspace::ToggleFileFinder::default()),
                 MenuItem::action(
-                    "Go to Symbol in Editor...",
+                    "Go to Symbol in Editor…",
                     flycode_actions::outline::ToggleOutline,
                 ),
-                MenuItem::action("Go to Line/Column...", editor::actions::ToggleGoToLine),
+                MenuItem::action("Go to Line/Column…", editor::actions::ToggleGoToLine),
                 MenuItem::separator(),
                 MenuItem::action(
                     "Go to Definition",
@@ -268,7 +253,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action(
-                    "Spawn Task",
+                    "Run Task…",
                     flycode_actions::Spawn::ViaModal {
                         reveal_target: None,
                     },
@@ -294,7 +279,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Minimize", super::Minimize),
                 MenuItem::action("Zoom", super::Zoom),
-                MenuItem::separator(),
             ],
         },
         Menu {

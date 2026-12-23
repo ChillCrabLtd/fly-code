@@ -656,19 +656,14 @@ fn installed_wasi_sdk_version(wasi_sdk_dir: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::{Path, PathBuf},
-        str::FromStr,
-        thread::sleep,
-        time::Duration,
-    };
+    use std::{path::Path, thread::sleep, time::Duration};
 
     use fs::Fs as _;
     use gpui::TestAppContext;
     use indoc::indoc;
 
     use crate::{
-        ExtensionManifest, ExtensionSnippets,
+        ExtensionManifest,
         extension_builder::{file_newer_than_deps, installed_wasi_sdk_version},
     };
 
@@ -782,82 +777,5 @@ mod tests {
                 .unwrap(),
             "<svg/>"
         );
-    }
-
-    #[gpui::test]
-    async fn test_snippet_location_is_kept(cx: &mut TestAppContext) {
-        let fs = fs::FakeFs::new(cx.executor());
-        let extension_path = Path::new("/extension");
-
-        fs.insert_tree(
-            extension_path,
-            serde_json::json!({
-                "extension.toml": indoc! {r#"
-                    id = "test-manifest"
-                    name = "Test Manifest"
-                    version = "0.0.1"
-                    schema_version = 1
-
-                    snippets = "./snippets/snippets.json"
-                    "#
-                },
-                "snippets.json": "",
-            }),
-        )
-        .await;
-
-        let mut manifest = ExtensionManifest::load(fs.clone(), extension_path)
-            .await
-            .unwrap();
-
-        manifest
-            .populate_defaults(extension_path, fs.clone())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            manifest.snippets,
-            Some(ExtensionSnippets::Single(
-                PathBuf::from_str("./snippets/snippets.json").unwrap()
-            ))
-        )
-    }
-
-    #[gpui::test]
-    async fn test_automatic_snippet_location_is_relative(cx: &mut TestAppContext) {
-        let fs = fs::FakeFs::new(cx.executor());
-        let extension_path = Path::new("/extension");
-
-        fs.insert_tree(
-            extension_path,
-            serde_json::json!({
-                "extension.toml": indoc! {r#"
-                    id = "test-manifest"
-                    name = "Test Manifest"
-                    version = "0.0.1"
-                    schema_version = 1
-
-                    "#
-                },
-                "snippets.json": "",
-            }),
-        )
-        .await;
-
-        let mut manifest = ExtensionManifest::load(fs.clone(), extension_path)
-            .await
-            .unwrap();
-
-        manifest
-            .populate_defaults(extension_path, fs.clone())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            manifest.snippets,
-            Some(ExtensionSnippets::Single(
-                PathBuf::from_str("snippets.json").unwrap()
-            ))
-        )
     }
 }

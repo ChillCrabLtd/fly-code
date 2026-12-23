@@ -1,8 +1,5 @@
+use std::fmt::Debug;
 use std::sync::Arc;
-use std::{
-    fmt::Debug,
-    path::{Path, PathBuf},
-};
 
 use anyhow::Result;
 use collections::HashMap;
@@ -10,10 +7,7 @@ use gpui::{App, AssetSource, Global, SharedString};
 use parking_lot::RwLock;
 use thiserror::Error;
 
-use crate::{
-    Appearance, AppearanceContent, ChevronIcons, DEFAULT_ICON_THEME_NAME, DirectoryIcons,
-    IconDefinition, IconTheme, Theme, ThemeFamily, default_icon_theme, deserialize_icon_theme,
-};
+use crate::{Appearance, DEFAULT_ICON_THEME_NAME, IconDefinition, IconTheme, Theme, ThemeFamily};
 
 /// The metadata for a theme.
 #[derive(Debug, Clone)]
@@ -62,23 +56,14 @@ impl Global for GlobalThemeRegistry {}
 struct ThemeRegistryState {
     themes: HashMap<SharedString, Arc<Theme>>,
     icon_themes: HashMap<SharedString, Arc<IconTheme>>,
-    loaded_icon_theme: Option<LoadedIconTheme>,
     /// The icons that extensions give to their languages, by path suffix.
     language_icons: HashMap<SharedString, IconDefinition>,
-    /// Whether the extensions have been loaded yet.
-    extensions_loaded: bool,
 }
 
 /// The registry for themes.
 pub struct ThemeRegistry {
     state: RwLock<ThemeRegistryState>,
     assets: Box<dyn AssetSource>,
-}
-
-struct LoadedIconTheme {
-    path: PathBuf,
-    icons_root_dir: PathBuf,
-    contents: Vec<u8>,
 }
 
 impl ThemeRegistry {
@@ -115,9 +100,7 @@ impl ThemeRegistry {
             state: RwLock::new(ThemeRegistryState {
                 themes: HashMap::default(),
                 icon_themes: HashMap::default(),
-                loaded_icon_theme: None,
                 language_icons: HashMap::default(),
-                extensions_loaded: false,
             }),
             assets,
         };
@@ -132,18 +115,6 @@ impl ThemeRegistry {
             .insert(default_icon_theme.name.clone(), default_icon_theme);
 
         registry
-    }
-
-    /// Returns whether the extensions have been loaded.
-    pub fn extensions_loaded(&self) -> bool {
-        self.state.read().extensions_loaded
-    }
-
-    /// Sets the flag indicating that the extensions have loaded.
-    pub fn set_extensions_loaded(&self) {
-        let mut state = self.state.write();
-        state.extensions_loaded = true;
-        state.loaded_icon_theme = None;
     }
 
     /// Inserts the given theme families into the registry.
@@ -250,17 +221,6 @@ impl ThemeRegistry {
             .cloned()
     }
 
-    /// Removes the icon themes with the given names from the registry.
-    pub fn remove_icon_themes(&self, icon_themes_to_remove: &[SharedString]) {
-        let mut state = self.state.write();
-        if !icon_themes_to_remove.is_empty() {
-            state.loaded_icon_theme = None;
-        }
-        state
-            .icon_themes
-            .retain(|name, _| !icon_themes_to_remove.contains(name))
-    }
-
     /// Replaces the icons that extensions give to their languages, by path suffix.
     pub fn set_language_icons(&self, language_icons: HashMap<SharedString, IconDefinition>) {
         self.state.write().language_icons = language_icons;
@@ -276,113 +236,6 @@ impl ThemeRegistry {
         })
         .find_map(|suffix| state.language_icons.get(suffix).cloned())
     }
-
-    /// Loads the icon theme from the icon theme family and adds it to the registry.
-    ///
-    /// The `icons_root_dir` parameter indicates the root directory from which
-    /// the relative paths to icons in the theme should be resolved against.
-    pub fn load_icon_theme(
-        &self,
-        path: &Path,
-        icons_root_dir: &Path,
-        contents: Vec<u8>,
-    ) -> Result<()> {
-        if self
-            .state
-            .read()
-            .loaded_icon_theme
-            .as_ref()
-            .is_some_and(|loaded| {
-                loaded.path == path
-                    && loaded.icons_root_dir == icons_root_dir
-                    && loaded.contents == contents
-            })
-        {
-            return Ok(());
-        }
-
-        let icon_theme_family = deserialize_icon_theme(&contents)?;
-        let resolve_icon_path = |path: SharedString| {
-            icons_root_dir
-                .join(path.as_ref())
-                .to_string_lossy()
-                .to_string()
-                .into()
-        };
-
-        let default_icon_theme = default_icon_theme();
-
-        let mut state = self.state.write();
-        for icon_theme in icon_theme_family.themes {
-            let mut file_stems = default_icon_theme.file_stems.clone();
-            file_stems.extend(icon_theme.file_stems);
-
-            let mut file_suffixes = default_icon_theme.file_suffixes.clone();
-            file_suffixes.extend(icon_theme.file_suffixes);
-
-            let mut named_directory_icons = default_icon_theme.named_directory_icons.clone();
-            named_directory_icons.extend(icon_theme.named_directory_icons.into_iter().map(
-                |(key, value)| {
-                    (
-                        key,
-                        DirectoryIcons {
-                            collapsed: value.collapsed.map(resolve_icon_path),
-                            expanded: value.expanded.map(resolve_icon_path),
-                            color: value.color.and_then(|color| color.parse()),
-                        },
-                    )
-                },
-            ));
-
-            let icon_theme = IconTheme {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: icon_theme.name.into(),
-                appearance: match icon_theme.appearance {
-                    AppearanceContent::Light => Appearance::Light,
-                    AppearanceContent::Dark => Appearance::Dark,
-                },
-                directory_icons: DirectoryIcons {
-                    collapsed: icon_theme.directory_icons.collapsed.map(resolve_icon_path),
-                    expanded: icon_theme.directory_icons.expanded.map(resolve_icon_path),
-                    color: icon_theme
-                        .directory_icons
-                        .color
-                        .and_then(|color| color.parse()),
-                },
-                named_directory_icons,
-                chevron_icons: ChevronIcons {
-                    collapsed: icon_theme.chevron_icons.collapsed.map(resolve_icon_path),
-                    expanded: icon_theme.chevron_icons.expanded.map(resolve_icon_path),
-                },
-                file_stems,
-                file_suffixes,
-                file_icons: icon_theme
-                    .file_icons
-                    .into_iter()
-                    .map(|(key, icon)| {
-                        (
-                            key,
-                            IconDefinition {
-                                path: resolve_icon_path(icon.path),
-                                color: icon.color.and_then(|color| color.parse()),
-                            },
-                        )
-                    })
-                    .collect(),
-            };
-
-            state
-                .icon_themes
-                .insert(icon_theme.name.clone(), Arc::new(icon_theme));
-        }
-        state.loaded_icon_theme = (!state.extensions_loaded).then(|| LoadedIconTheme {
-            path: path.to_path_buf(),
-            icons_root_dir: icons_root_dir.to_path_buf(),
-            contents,
-        });
-
-        Ok(())
-    }
 }
 
 impl Default for ThemeRegistry {
@@ -394,54 +247,6 @@ impl Default for ThemeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IconColor;
-    use gpui::rgb;
-
-    #[test]
-    fn test_icon_colors_of_icon_themes() {
-        let registry = ThemeRegistry::new(Box::new(()));
-        registry
-            .load_icon_theme(
-                Path::new("/icons/icon_theme.json"),
-                Path::new("/icons"),
-                br##"{
-                    "name": "Test",
-                    "author": "Test",
-                    "themes": [{
-                        "name": "Test",
-                        "appearance": "dark",
-                        "directory_icons": {
-                            "collapsed": "folder.svg",
-                            "expanded": "folder_open.svg",
-                            "color": { "dark": "#ffffff", "light": "#000000" }
-                        },
-                        "file_icons": {
-                            "plain": { "path": "plain.svg" },
-                            "colored": {
-                                "path": "colored.svg",
-                                "color": { "dark": "#ffffff", "light": "#000000" }
-                            },
-                            "invalid": {
-                                "path": "invalid.svg",
-                                "color": { "dark": "white", "light": "#000000" }
-                            }
-                        }
-                    }]
-                }"##
-                .to_vec(),
-            )
-            .unwrap();
-
-        let icon_theme = registry.get_icon_theme("Test").unwrap();
-        let color = Some(IconColor {
-            dark: rgb(0xffffff).into(),
-            light: rgb(0x000000).into(),
-        });
-        assert_eq!(icon_theme.directory_icons.color, color);
-        assert_eq!(icon_theme.file_icons["plain"].color, None);
-        assert_eq!(icon_theme.file_icons["colored"].color, color);
-        assert_eq!(icon_theme.file_icons["invalid"].color, None);
-    }
 
     #[test]
     fn test_longest_suffix_wins_for_language_icons() {

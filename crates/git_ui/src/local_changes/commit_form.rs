@@ -16,10 +16,11 @@ use git::repository::CommitOptions;
 use git_ui_core::askpass_modal::AskPassModal;
 use gpui::{
     ClickEvent, Context, DismissEvent, Entity, Focusable as _, Pixels, Point, SharedString,
-    Subscription, Task, Window,
+    Subscription, Task, TextStyleRefinement, Window,
 };
 use language::{Buffer, BufferEvent};
-use settings::Settings as _;
+use settings::{CurrentLineHighlight, Settings as _};
+use theme_settings::ThemeSettings;
 use ui::{
     ButtonLike, Checkbox, ContextMenu, ContextMenuEntry, ElevationIndex, PopoverMenu, SplitButton,
     Tooltip, prelude::*,
@@ -67,6 +68,12 @@ impl CommitForm {
             editor.set_minimap_visibility(MinimapVisibility::Disabled, window, cx);
             editor.set_use_autoclose(false);
             editor.set_soft_wrap();
+            editor.set_show_vertical_scrollbar(false, cx);
+            editor.set_current_line_highlight(Some(CurrentLineHighlight::None));
+            editor.set_text_style_refinement(TextStyleRefinement {
+                font_family: Some(ThemeSettings::get_global(cx).ui_font.family.clone()),
+                ..Default::default()
+            });
             editor
         });
         let subscriptions = [&subject, &description].map(|editor| {
@@ -690,7 +697,8 @@ impl Render for CommitForm {
                     .debug_selector(|| "commit-description".into())
                     .flex_1()
                     .min_h_0()
-                    .px_2()
+                    .pl_1()
+                    .pr_2()
                     .py_1()
                     .child(self.description.clone()),
             )

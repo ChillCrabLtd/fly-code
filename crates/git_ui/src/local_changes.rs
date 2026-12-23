@@ -818,7 +818,7 @@ impl LocalChangesView {
             .flex_none()
             .w(relative(self.splits.columns))
             .h_full()
-            .min_w_0()
+            .min_w(px(230.))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(|this, _: &menu::SecondaryConfirm, window, cx| {
                 this.commit_form

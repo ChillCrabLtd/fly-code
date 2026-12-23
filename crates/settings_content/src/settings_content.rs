@@ -396,6 +396,7 @@ pub struct SettingsContent {
     pub preview_tabs: Option<PreviewTabsSettingsContent>,
 
     pub agent: Option<AgentSettingsContent>,
+    pub agent_panel: Option<AgentPanelSettingsContent>,
     pub agent_servers: Option<AllAgentServersSettings>,
 
     pub debugger: Option<DebuggerSettingsContent>,
@@ -435,12 +436,6 @@ pub struct SettingsContent {
     pub line_indicator_format: Option<LineIndicatorFormat>,
 
     pub outline_panel: Option<OutlinePanelSettingsContent>,
-
-    /// Settings for the panels that extensions contribute. Each key is the ID of the extension
-    /// and the ID of the panel, joined by a slash.
-    ///
-    /// Example: {"extension_panels": {"my-extension/chat": {"dock": "left"}}}
-    pub extension_panels: Option<HashMap<String, ExtensionPanelSettingsContent>>,
 
     pub project_panel: Option<ProjectPanelSettingsContent>,
 
@@ -513,11 +508,11 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent, agent_panel,
         agent_servers, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, hide_mouse,
-        journal, log, line_indicator_format, outline_panel, extension_panels, project_panel,
+        journal, log, line_indicator_format, outline_panel, project_panel,
         node, proxy, reduce_motion, session, terminal,
         title_bar, which_key, modeline_lines,
         instrumentation,
@@ -1047,11 +1042,15 @@ pub enum HourFormat {
 
 #[with_fallible_options]
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
-pub struct ExtensionPanelSettingsContent {
-    /// Whether to show the panel's button in the status bar.
+pub struct AgentPanelSettingsContent {
+    /// Whether to show the agent panel button in the status bar.
     ///
     /// Default: true
     pub button: Option<bool>,
+    /// Customize default width (in pixels) taken by the agent panel.
+    ///
+    /// Default: 380
+    pub default_width: Option<PixelSetting>,
 }
 
 #[with_fallible_options]

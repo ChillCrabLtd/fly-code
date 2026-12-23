@@ -535,7 +535,7 @@ impl RefsSidebar {
         range
             .filter_map(|index| {
                 Some(match self.rows.get(index)? {
-                    Row::Section(section, _) => self.render_section(*section, cx),
+                    Row::Section(section, count) => self.render_section(*section, *count == 0, cx),
                     Row::Folder { key, name, depth } => {
                         self.render_folder(index, key.clone(), name.clone(), *depth, cx)
                     }
@@ -547,7 +547,12 @@ impl RefsSidebar {
             .collect()
     }
 
-    fn render_section(&self, section: Section, cx: &mut Context<Self>) -> AnyElement {
+    fn render_section(
+        &self,
+        section: Section,
+        is_empty: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let is_open = !self.collapsed.contains(&section);
         h_flex()
             .id(section.label())
@@ -557,7 +562,11 @@ impl RefsSidebar {
             .gap_1()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)))
-            .child(render_chevron(is_open))
+            .child(
+                div()
+                    .when(is_empty, |this| this.invisible())
+                    .child(render_chevron(is_open)),
+            )
             .child(
                 Label::new(section.label())
                     .size(LabelSize::Small)
@@ -588,8 +597,9 @@ impl RefsSidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_open = !self.collapsed_folders.contains(&key);
-        ListItem::new(("folder", index))
+        let row = ListItem::new(("folder", index))
             .height(ROW_HEIGHT)
+            .rounded()
             .indent_level(depth)
             .indent_step_size(INDENT)
             .start_slot(
@@ -599,8 +609,8 @@ impl RefsSidebar {
                     .child(FileIcons::folder(is_open, cx).size(IconSize::Small)),
             )
             .child(Label::new(name).size(LabelSize::Small).truncate())
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(key.clone(), cx)))
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(key.clone(), cx)));
+        div().h(ROW_HEIGHT).px_1().child(row).into_any_element()
     }
 
     fn render_page_button(
@@ -612,6 +622,7 @@ impl RefsSidebar {
     ) -> impl IntoElement {
         let button = ListItem::new(SharedString::from(format!("page-{page:?}")))
             .height(ROW_HEIGHT)
+            .rounded()
             .toggle_state(self.page == Some(page))
             .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
             .child(Label::new(label).size(LabelSize::Small))
@@ -752,6 +763,7 @@ impl RefsSidebar {
         div()
             .id(("ref-row", index))
             .h(ROW_HEIGHT)
+            .px_1()
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -762,6 +774,7 @@ impl RefsSidebar {
             .child(
                 ListItem::new(("ref", index))
                     .height(ROW_HEIGHT)
+                    .rounded()
                     .indent_level(depth)
                     .indent_step_size(INDENT)
                     .toggle_state(is_head)

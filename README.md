@@ -6,7 +6,7 @@ Fly Code is a light, simple native editor made for the way people write code tod
 
 - **Editor:** multi-buffers, project search, file tree, outline, terminal, tasks and a debugger (DAP).
 - **Visual git:** commit graph, line-by-line staging, editable diffs, interactive rebase, stashes, worktrees, submodules, Git Flow and LFS.
-- **Extensions (WASM):** languages, grammars, language servers, icon themes, snippets, debug adapters and custom panels.
+- **Language extensions (WASM):** a language's syntax, file icon, tasks and language server.
 - **ACP for agents:** Fly Code runs the agent and holds the session, and extensions provide the interface.
 - **Small and private:** no account and no telemetry. Two built-in themes: Fly Code Dark and Fly Code Light.
 
@@ -18,7 +18,7 @@ Three buttons at the top right of the title bar show or hide each area:
 | --- | --- |
 | Left | Project panel, Outline and Git |
 | Bottom | Terminal (including build and task output) and Debugger |
-| Right | Extension panels |
+| Right | Agent panel |
 
 The buttons for individual panels are in the status bar. Each window holds one project; open another with File → Open Recent or by clicking the project name in the title bar.
 
@@ -47,7 +47,7 @@ Anything that deletes or discards work (hard reset, deleting a branch, tag, stas
 
 ## Build and run (macOS)
 
-You need Apple's developer tools, Rust (rustup) and `cmake` (`brew install cmake`).
+You need Apple's developer tools, the latest stable Rust (rustup) and `cmake` (`brew install cmake`).
 
 ```sh
 cargo build -p flycode      # build
@@ -77,7 +77,7 @@ Declare an agent in `~/.config/flycode/settings.json`, or install one from the r
 
 If the agent's command is not in `PATH`, use its full path.
 
-An agent's interface is an HTML page inside an extension. [`extensions/PANELS.md`](./extensions/PANELS.md) explains how to write one. The repository includes a [sample chat panel](./extensions/antigravity): install it as a dev extension, then open it with its status bar button or `extension panel: toggle`.
+Open the agent panel with its status bar button or `cmd-shift-a`. Choose an agent at the top left, and work in one or more sessions with it. The panel shows the agent's messages, plan, file changes and command output, and asks you before the agent does something that needs permission. The `+` menu below the message attaches files and lists the agent's commands.
 
 ## Languages
 
@@ -113,7 +113,7 @@ Install other languages (Swift, Ruby, PHP, Elixir…) from the Extensions page.
 ## Current limitations
 
 - Linux and Windows builds have not been compiled or tested, and the packaging scripts (`script/bundle-*`) have not been run.
-- Extension panels only work on macOS and cannot reopen an earlier session after the app restarts. Forms sent by an agent are declined automatically.
+- Forms sent by an agent are declined automatically.
 - Language extensions do not yet offer task variables from `cargo metadata`, a virtualenv or toolchain picker for Python, or colored completion labels.
 - Git: merge commits cannot be saved as patches, interactive rebase does not accept a range that contains merge commits, and images stored in Git LFS have no diff view. Merge, rebase, cherry-pick, revert, submodules, Git Flow, LFS and patches do not work yet in projects opened over SSH.
 - Projects over SSH: debug builds compile the remote program themselves. Release builds need a `remote_server` file in the data directory; the app shows the exact path.

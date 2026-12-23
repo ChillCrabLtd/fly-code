@@ -1,8 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use fs::Fs;
 use gpui::{App, EntityId, Global, ReadGlobal, SharedString, Task};
 use language::{
     BinaryStatus, ExtensionLanguagesUpdateOutcome, LanguageIconColor, LanguageName,
@@ -11,7 +10,7 @@ use language::{
 use lsp::LanguageServerName;
 use parking_lot::RwLock;
 
-use crate::{Extension, PanelManifestEntry};
+use crate::Extension;
 
 #[derive(Default)]
 struct GlobalExtensionHostProxy(Arc<ExtensionHostProxy>);
@@ -24,14 +23,10 @@ impl Global for GlobalExtensionHostProxy {}
 /// methods can be called directly on it.
 #[derive(Default)]
 pub struct ExtensionHostProxy {
-    theme_proxy: RwLock<Option<Arc<dyn ExtensionThemeProxy>>>,
     grammar_proxy: RwLock<Option<Arc<dyn ExtensionGrammarProxy>>>,
     language_proxy: RwLock<Option<Arc<dyn ExtensionLanguageProxy>>>,
+    language_icon_proxy: RwLock<Option<Arc<dyn ExtensionLanguageIconProxy>>>,
     language_server_proxy: RwLock<Option<Arc<dyn ExtensionLanguageServerProxy>>>,
-    snippet_proxy: RwLock<Option<Arc<dyn ExtensionSnippetProxy>>>,
-    context_server_proxy: RwLock<Option<Arc<dyn ExtensionContextServerProxy>>>,
-    debug_adapter_provider_proxy: RwLock<Option<Arc<dyn ExtensionDebugAdapterProviderProxy>>>,
-    panel_proxy: RwLock<Option<Arc<dyn ExtensionPanelProxy>>>,
 }
 
 impl ExtensionHostProxy {
@@ -49,19 +44,11 @@ impl ExtensionHostProxy {
 
     pub fn new() -> Self {
         Self {
-            theme_proxy: RwLock::default(),
             grammar_proxy: RwLock::default(),
             language_proxy: RwLock::default(),
+            language_icon_proxy: RwLock::default(),
             language_server_proxy: RwLock::default(),
-            snippet_proxy: RwLock::default(),
-            context_server_proxy: RwLock::default(),
-            debug_adapter_provider_proxy: RwLock::default(),
-            panel_proxy: RwLock::default(),
         }
-    }
-
-    pub fn register_theme_proxy(&self, proxy: impl ExtensionThemeProxy) {
-        self.theme_proxy.write().replace(Arc::new(proxy));
     }
 
     pub fn register_grammar_proxy(&self, proxy: impl ExtensionGrammarProxy) {
@@ -72,26 +59,12 @@ impl ExtensionHostProxy {
         self.language_proxy.write().replace(Arc::new(proxy));
     }
 
+    pub fn register_language_icon_proxy(&self, proxy: impl ExtensionLanguageIconProxy) {
+        self.language_icon_proxy.write().replace(Arc::new(proxy));
+    }
+
     pub fn register_language_server_proxy(&self, proxy: impl ExtensionLanguageServerProxy) {
         self.language_server_proxy.write().replace(Arc::new(proxy));
-    }
-
-    pub fn register_snippet_proxy(&self, proxy: impl ExtensionSnippetProxy) {
-        self.snippet_proxy.write().replace(Arc::new(proxy));
-    }
-
-    pub fn register_context_server_proxy(&self, proxy: impl ExtensionContextServerProxy) {
-        self.context_server_proxy.write().replace(Arc::new(proxy));
-    }
-
-    pub fn register_debug_adapter_proxy(&self, proxy: impl ExtensionDebugAdapterProviderProxy) {
-        self.debug_adapter_provider_proxy
-            .write()
-            .replace(Arc::new(proxy));
-    }
-
-    pub fn register_panel_proxy(&self, proxy: impl ExtensionPanelProxy) {
-        self.panel_proxy.write().replace(Arc::new(proxy));
     }
 }
 
@@ -102,126 +75,18 @@ pub struct ExtensionLanguageIcon {
     pub path_suffixes: Vec<SharedString>,
 }
 
-pub trait ExtensionThemeProxy: Send + Sync + 'static {
-    fn set_extensions_loaded(&self);
-
-    fn list_theme_names(&self, theme_path: PathBuf, fs: Arc<dyn Fs>) -> Task<Result<Vec<String>>>;
-
-    fn remove_user_themes(&self, themes: Vec<SharedString>);
-
-    fn load_user_theme(&self, theme_path: PathBuf, fs: Arc<dyn Fs>) -> Task<Result<()>>;
-
-    fn reload_current_theme(&self, cx: &mut App);
-
-    fn list_icon_theme_names(
-        &self,
-        icon_theme_path: PathBuf,
-        fs: Arc<dyn Fs>,
-    ) -> Task<Result<Vec<String>>>;
-
-    fn remove_icon_themes(&self, icon_themes: Vec<SharedString>);
-
-    fn load_icon_theme(
-        &self,
-        icon_theme_path: PathBuf,
-        icons_root_dir: PathBuf,
-        fs: Arc<dyn Fs>,
-    ) -> Task<Result<()>>;
-
-    fn reload_current_icon_theme(&self, cx: &mut App);
-
+pub trait ExtensionLanguageIconProxy: Send + Sync + 'static {
     /// Replaces the language icons of all extensions.
-    fn set_language_icons(&self, language_icons: Vec<ExtensionLanguageIcon>);
+    fn set_language_icons(&self, language_icons: Vec<ExtensionLanguageIcon>, cx: &mut App);
 }
 
-impl ExtensionThemeProxy for ExtensionHostProxy {
-    fn set_extensions_loaded(&self) {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
+impl ExtensionLanguageIconProxy for ExtensionHostProxy {
+    fn set_language_icons(&self, language_icons: Vec<ExtensionLanguageIcon>, cx: &mut App) {
+        let Some(proxy) = self.language_icon_proxy.read().clone() else {
             return;
         };
 
-        proxy.set_extensions_loaded()
-    }
-
-    fn list_theme_names(&self, theme_path: PathBuf, fs: Arc<dyn Fs>) -> Task<Result<Vec<String>>> {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return Task::ready(Ok(Vec::new()));
-        };
-
-        proxy.list_theme_names(theme_path, fs)
-    }
-
-    fn remove_user_themes(&self, themes: Vec<SharedString>) {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.remove_user_themes(themes)
-    }
-
-    fn load_user_theme(&self, theme_path: PathBuf, fs: Arc<dyn Fs>) -> Task<Result<()>> {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return Task::ready(Ok(()));
-        };
-
-        proxy.load_user_theme(theme_path, fs)
-    }
-
-    fn reload_current_theme(&self, cx: &mut App) {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.reload_current_theme(cx)
-    }
-
-    fn list_icon_theme_names(
-        &self,
-        icon_theme_path: PathBuf,
-        fs: Arc<dyn Fs>,
-    ) -> Task<Result<Vec<String>>> {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return Task::ready(Ok(Vec::new()));
-        };
-
-        proxy.list_icon_theme_names(icon_theme_path, fs)
-    }
-
-    fn remove_icon_themes(&self, icon_themes: Vec<SharedString>) {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.remove_icon_themes(icon_themes)
-    }
-
-    fn load_icon_theme(
-        &self,
-        icon_theme_path: PathBuf,
-        icons_root_dir: PathBuf,
-        fs: Arc<dyn Fs>,
-    ) -> Task<Result<()>> {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return Task::ready(Ok(()));
-        };
-
-        proxy.load_icon_theme(icon_theme_path, icons_root_dir, fs)
-    }
-
-    fn reload_current_icon_theme(&self, cx: &mut App) {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.reload_current_icon_theme(cx)
-    }
-
-    fn set_language_icons(&self, language_icons: Vec<ExtensionLanguageIcon>) {
-        let Some(proxy) = self.theme_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.set_language_icons(language_icons)
+        proxy.set_language_icons(language_icons, cx)
     }
 }
 
@@ -329,137 +194,5 @@ impl ExtensionLanguageServerProxy for ExtensionHostProxy {
         };
 
         proxy.update_language_server_status(source, language_server_id, status)
-    }
-}
-
-pub trait ExtensionSnippetProxy: Send + Sync + 'static {
-    fn register_snippet(&self, path: &PathBuf, snippet_contents: &str) -> Result<()>;
-}
-
-impl ExtensionSnippetProxy for ExtensionHostProxy {
-    fn register_snippet(&self, path: &PathBuf, snippet_contents: &str) -> Result<()> {
-        let Some(proxy) = self.snippet_proxy.read().clone() else {
-            return Ok(());
-        };
-
-        proxy.register_snippet(path, snippet_contents)
-    }
-}
-
-pub trait ExtensionContextServerProxy: Send + Sync + 'static {
-    fn register_context_server(
-        &self,
-        extension: Arc<dyn Extension>,
-        server_id: Arc<str>,
-        cx: &mut App,
-    );
-
-    fn unregister_context_server(&self, server_id: Arc<str>, cx: &mut App);
-}
-
-impl ExtensionContextServerProxy for ExtensionHostProxy {
-    fn register_context_server(
-        &self,
-        extension: Arc<dyn Extension>,
-        server_id: Arc<str>,
-        cx: &mut App,
-    ) {
-        let Some(proxy) = self.context_server_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.register_context_server(extension, server_id, cx)
-    }
-
-    fn unregister_context_server(&self, server_id: Arc<str>, cx: &mut App) {
-        let Some(proxy) = self.context_server_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.unregister_context_server(server_id, cx)
-    }
-}
-
-pub trait ExtensionDebugAdapterProviderProxy: Send + Sync + 'static {
-    fn register_debug_adapter(
-        &self,
-        extension: Arc<dyn Extension>,
-        debug_adapter_name: Arc<str>,
-        schema_path: &Path,
-    );
-    fn register_debug_locator(&self, extension: Arc<dyn Extension>, locator_name: Arc<str>);
-    fn unregister_debug_adapter(&self, debug_adapter_name: Arc<str>);
-    fn unregister_debug_locator(&self, locator_name: Arc<str>);
-}
-
-impl ExtensionDebugAdapterProviderProxy for ExtensionHostProxy {
-    fn register_debug_adapter(
-        &self,
-        extension: Arc<dyn Extension>,
-        debug_adapter_name: Arc<str>,
-        schema_path: &Path,
-    ) {
-        let Some(proxy) = self.debug_adapter_provider_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.register_debug_adapter(extension, debug_adapter_name, schema_path)
-    }
-
-    fn register_debug_locator(&self, extension: Arc<dyn Extension>, locator_name: Arc<str>) {
-        let Some(proxy) = self.debug_adapter_provider_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.register_debug_locator(extension, locator_name)
-    }
-    fn unregister_debug_adapter(&self, debug_adapter_name: Arc<str>) {
-        let Some(proxy) = self.debug_adapter_provider_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.unregister_debug_adapter(debug_adapter_name)
-    }
-    fn unregister_debug_locator(&self, locator_name: Arc<str>) {
-        let Some(proxy) = self.debug_adapter_provider_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.unregister_debug_locator(locator_name)
-    }
-}
-
-/// A panel that an installed extension contributes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtensionPanel {
-    pub extension_id: Arc<str>,
-    /// The panel's key in the extension's manifest.
-    pub panel_id: Arc<str>,
-    pub manifest: PanelManifestEntry,
-    /// The directory the extension is installed in.
-    pub extension_dir: PathBuf,
-}
-
-pub trait ExtensionPanelProxy: Send + Sync + 'static {
-    fn register_panel(&self, panel: ExtensionPanel, cx: &mut App);
-
-    fn unregister_panel(&self, extension_id: &Arc<str>, panel_id: &Arc<str>, cx: &mut App);
-}
-
-impl ExtensionPanelProxy for ExtensionHostProxy {
-    fn register_panel(&self, panel: ExtensionPanel, cx: &mut App) {
-        let Some(proxy) = self.panel_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.register_panel(panel, cx)
-    }
-
-    fn unregister_panel(&self, extension_id: &Arc<str>, panel_id: &Arc<str>, cx: &mut App) {
-        let Some(proxy) = self.panel_proxy.read().clone() else {
-            return;
-        };
-
-        proxy.unregister_panel(extension_id, panel_id, cx)
     }
 }

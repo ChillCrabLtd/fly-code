@@ -175,7 +175,7 @@ macro_rules! impl_numeric_stepper_float {
     ($type:ident) => {
         impl NumberFieldType for $type {
             fn default_format(value: &Self) -> String {
-                format!("{:.2}", value)
+                format!("{}", (value * 100.).round() / 100.)
             }
 
             fn default_step() -> Self {

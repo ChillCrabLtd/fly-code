@@ -31,7 +31,7 @@ use settings::Settings;
 use task::{DebugScenario, SharedTaskContext};
 
 use flycode_actions::debug_panel::ToggleFocus;
-use ui::{ContextMenu, Divider, PopoverMenuHandle, Tab, Tooltip, prelude::*};
+use ui::{ContextMenu, Divider, KeyBinding, PopoverMenuHandle, Tab, Tooltip, prelude::*};
 use util::redact::redact_command;
 use util::rel_path::RelPath;
 use util::{ResultExt, debug_panic, maybe};
@@ -601,7 +601,7 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let active_session = self.active_session.clone();
+        let active_session = Some(self.active_session.clone()?);
         let focus_handle = self.focus_handle.clone();
         let is_side = self.position(window, cx).axis() == gpui::Axis::Horizontal;
         let div = h_flex();
@@ -642,17 +642,6 @@ impl DebugPanel {
                     window.dispatch_action(debugger_tools::OpenDebugAdapterLogs.boxed_clone(), cx)
                 })
                 .tooltip(Tooltip::text("Open Debug Adapter Logs"))
-        };
-
-        let close_bottom_panel_button = {
-            h_flex().pl_0p5().gap_1().child(Divider::vertical()).child(
-                IconButton::new("debug-close-panel", IconName::Close)
-                    .icon_size(IconSize::Small)
-                    .on_click(move |_, window, cx| {
-                        window.dispatch_action(workspace::ToggleBottomDock.boxed_clone(), cx)
-                    })
-                    .tooltip(Tooltip::text("Close Panel")),
-            )
         };
 
         let thread_status = active_session
@@ -972,8 +961,7 @@ impl DebugPanel {
                                 ))
                                 .child(new_session_button())
                                 .child(edit_debug_json_button())
-                                .child(logs_button())
-                                .when(!is_side, |this| this.child(close_bottom_panel_button)),
+                                .child(logs_button()),
                         ),
                 ),
         )
@@ -1604,7 +1592,7 @@ impl Render for DebugPanel {
                     let welcome_experience = v_flex()
                         .when_else(
                             docked_to_bottom,
-                            |this| this.w_2_3().h_full().pr_8(),
+                            |this| this.w_2_3().h_full(),
                             |this| this.w_full().h_1_3(),
                         )
                         .items_center()
@@ -1612,6 +1600,10 @@ impl Render for DebugPanel {
                         .gap_2()
                         .child(
                             Button::new("spawn-new-session-empty-state", "New Session")
+                                .key_binding(
+                                    KeyBinding::for_action(&crate::Start, cx)
+                                        .size(rems_from_px(12_f32)),
+                                )
                                 .start_icon(
                                     Icon::new(IconName::Plus)
                                         .size(IconSize::Small)
@@ -1634,29 +1626,6 @@ impl Render for DebugPanel {
                                         cx,
                                     );
                                 }),
-                        )
-                        .child(
-                            Button::new(
-                                "spawn-new-session-install-extensions",
-                                "Debugger Extensions",
-                            )
-                            .start_icon(
-                                Icon::new(IconName::Blocks)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    flycode_actions::Extensions {
-                                        category_filter: Some(
-                                            flycode_actions::ExtensionCategoryFilter::DebugAdapters,
-                                        ),
-                                        id: None,
-                                    }
-                                    .boxed_clone(),
-                                    cx,
-                                );
-                            }),
                         );
 
                     let has_breakpoints = self
@@ -1697,7 +1666,7 @@ impl Render for DebugPanel {
                         .when(!has_breakpoints, |this| {
                             this.child(
                                 v_flex().size_full().items_center().justify_center().child(
-                                    Label::new("No Breakpoints Set")
+                                    Label::new("No breakpoints")
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
                                 ),
@@ -1718,8 +1687,7 @@ impl Render for DebugPanel {
                                             .size_full()
                                             .child(breakpoint_list)
                                             .child(Divider::vertical().h_full())
-                                            .child(welcome_experience)
-                                            .child(Divider::vertical().h_full()),
+                                            .child(welcome_experience),
                                     )
                                 } else {
                                     this.child(

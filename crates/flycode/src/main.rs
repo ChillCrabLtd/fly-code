@@ -75,7 +75,7 @@ use workspace::{
     WorkspaceSettings, WorkspaceStore, notifications::NotificationId, restore_multiworkspace,
 };
 
-use crate::app::{CrashHandler, OpenRequestKind, eager_load_active_theme_and_icon_theme};
+use crate::app::{CrashHandler, OpenRequestKind};
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -516,7 +516,6 @@ fn main() {
 
         let managed_resources = AppState::create_managed_resources(fs.clone(), cx);
 
-        debug_adapter_extension::init(extension_host_proxy.clone(), cx);
         languages::init(languages.clone(), managed_resources.clone(), cx);
         let workspace_store = cx.new(|_| WorkspaceStore::default());
 
@@ -564,7 +563,9 @@ fn main() {
         watcher_debug::init(app_state.clone(), cx);
         dap_adapters::init(cx);
         reliability::init(app_state.workspace_store.clone(), cx);
-        panel_extension::init(extension_host_proxy.clone(), cx);
+        agent_panel::init(cx);
+        theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
+        language_extension::init_language_icons(&extension_host_proxy, ThemeRegistry::global(cx));
         extension_host::init(
             extension_host_proxy.clone(),
             app_state.fs.clone(),
@@ -573,16 +574,13 @@ fn main() {
             cx,
         );
 
-        theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
-        eager_load_active_theme_and_icon_theme(fs.clone(), cx);
-        theme_extension::init(
-            extension_host_proxy,
-            ThemeRegistry::global(cx),
-            cx.background_executor().clone(),
-        );
         command_palette::init(cx);
+        command_palette_hooks::CommandPaletteFilter::update_global(cx, |filter, _| {
+            filter.hide_action_types(&[std::any::TypeId::of::<
+                workspace::MoveFocusedPanelToNextPosition,
+            >()]);
+        });
         app::remote_debug::init(cx);
-        snippet_provider::init(cx);
         project::AgentRegistryStore::init_global(
             cx,
             app_state.fs.clone(),
@@ -633,7 +631,6 @@ fn main() {
         line_ending_selector::init(cx);
         lsp_command_selector::init(cx);
         toolchain_selector::init(cx);
-        theme_selector::init(cx);
         settings_profile_selector::init(cx);
         language_tools::init(cx);
         title_bar::init(cx);
@@ -1334,7 +1331,6 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                     workspace.update(cx, |_, window, cx| {
                         window.dispatch_action(
                             Box::new(flycode_actions::Extensions {
-                                category_filter: None,
                                 id: Some(extension_id),
                             }),
                             cx,

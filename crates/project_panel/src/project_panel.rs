@@ -1253,7 +1253,7 @@ impl ProjectPanel {
                             )
                             .when(is_remote, |menu| {
                                 menu.separator()
-                                    .action("Download...", Box::new(DownloadFromRemote))
+                                    .action("Download…", Box::new(DownloadFromRemote))
                             })
                             .separator()
                             .action("Copy Path", Box::new(flycode_actions::workspace::CopyPath))
@@ -3885,7 +3885,7 @@ impl ProjectPanel {
                             workspace.show_toast(
                                 workspace::Toast::new(
                                     notification_id.clone(),
-                                    format!("Downloading 0/{} files...", total_files),
+                                    format!("Downloading 0/{} files…", total_files),
                                 ),
                                 cx,
                             );
@@ -3900,11 +3900,7 @@ impl ProjectPanel {
                                 workspace.show_toast(
                                     workspace::Toast::new(
                                         notification_id.clone(),
-                                        format!(
-                                            "Downloading {}/{} files...",
-                                            index + 1,
-                                            total_files
-                                        ),
+                                        format!("Downloading {}/{} files…", index + 1, total_files),
                                     ),
                                     cx,
                                 );
@@ -6688,9 +6684,8 @@ impl ProjectPanel {
                     .child(if show_editor {
                         h_flex().h_6().w_full().child(self.filename_editor.clone())
                     } else {
-                        h_flex()
-                            .h_6()
-                            .map(|this| match self.state.ancestors.get(&entry_id) {
+                        h_flex().h_6().min_w_0().map(|this| {
+                            match self.state.ancestors.get(&entry_id) {
                                 Some(folded_ancestors) => {
                                     this.children(self.render_folder_elements(
                                         folded_ancestors,
@@ -6713,13 +6708,17 @@ impl ProjectPanel {
                                     Label::new(file_name)
                                         .single_line()
                                         .color(filename_text_color)
+                                        .when(!settings.scrollbar.horizontal_scroll, |this| {
+                                            this.truncate()
+                                        })
                                         .when(
                                             settings.bold_folder_labels && kind.is_dir(),
                                             |this| this.weight(FontWeight::SEMIBOLD),
                                         )
                                         .into_any_element(),
                                 ),
-                            })
+                            }
+                        })
                     })
                     .on_secondary_mouse_down(cx.listener(
                         move |this, event: &MouseDownEvent, window, cx| {
@@ -6735,7 +6734,9 @@ impl ProjectPanel {
                             );
                         },
                     ))
-                    .overflow_x(),
+                    .when(settings.scrollbar.horizontal_scroll, |this| {
+                        this.overflow_x()
+                    }),
             )
             .when_some(validation_color_and_message, |this, (color, message)| {
                 this.relative().child(deferred(

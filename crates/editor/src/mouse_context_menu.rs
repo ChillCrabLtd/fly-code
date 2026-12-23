@@ -194,17 +194,16 @@ pub fn deploy_context_menu(
             .all::<PointUtf16>(&display_map)
             .into_iter()
             .any(|s| !s.is_empty());
-        let has_git_repo =
-            buffer
-                .anchor_to_buffer_anchor(anchor)
-                .is_some_and(|(buffer_anchor, _)| {
-                    project
-                        .read(cx)
-                        .git_store()
-                        .read(cx)
-                        .repository_and_path_for_buffer_id(buffer_anchor.buffer_id, cx)
-                        .is_some()
-                });
+        let repository = buffer
+            .anchor_to_buffer_anchor(anchor)
+            .and_then(|(buffer_anchor, _)| {
+                let git_store = project.read(cx).git_store().read(cx);
+                git_store.repository_and_path_for_buffer_id(buffer_anchor.buffer_id, cx)
+            })
+            .map(|(repository, _)| repository);
+        let has_git_repo = repository.is_some();
+        let has_git_remote =
+            repository.is_some_and(|repository| repository.read(cx).default_remote_url().is_some());
 
         let evaluate_selection = window.is_action_available(&EvaluateSelectedText, cx);
         let run_to_cursor = window.is_action_available(&RunToCursor, cx);
@@ -308,7 +307,7 @@ pub fn deploy_context_menu(
                     Box::new(OpenInTerminal),
                 )
                 .action_disabled_when(
-                    !has_git_repo,
+                    !has_git_remote,
                     "Copy Permalink to Line",
                     Box::new(CopyPermalinkToLine),
                 )

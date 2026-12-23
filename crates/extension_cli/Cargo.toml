@@ -27,9 +27,7 @@ reqwest_client.workspace = true
 serde_json.workspace = true
 serde_json_lenient.workspace = true
 settings_content.workspace = true
-snippet_provider.workspace = true
 task.workspace = true
-theme_settings.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "parking_lot", "process", "sync", "time"] }
 toml.workspace = true

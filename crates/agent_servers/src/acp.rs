@@ -48,12 +48,7 @@ fn mcp_configurations_for_project(
         .filter_map(|id| {
             let configuration = store.configuration_for_server(id)?;
             match &*configuration {
-                ContextServerConfiguration::Custom { remote, .. }
-                | ContextServerConfiguration::Extension { remote, .. }
-                    if !is_local && !remote =>
-                {
-                    None
-                }
+                ContextServerConfiguration::Custom { remote, .. } if !is_local && !remote => None,
                 _ => Some((id.0.to_string(), configuration)),
             }
         })

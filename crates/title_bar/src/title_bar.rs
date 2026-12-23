@@ -488,11 +488,11 @@ impl TitleBar {
             remote::ConnectionState::Connected => (Color::Success, format!("Connected to: {host}")),
             remote::ConnectionState::HeartbeatMissed => (
                 Color::Warning,
-                format!("Connection attempt to {host} missed. Retrying..."),
+                format!("Connection attempt to {host} missed. Retrying…"),
             ),
             remote::ConnectionState::Reconnecting => (
                 Color::Warning,
-                format!("Lost connection to {host}. Reconnecting..."),
+                format!("Lost connection to {host}. Reconnecting…"),
             ),
             remote::ConnectionState::Disconnected => {
                 (Color::Error, format!("Disconnected from {host}"))
@@ -991,14 +991,6 @@ impl TitleBar {
                 Some(ContextMenu::build(window, cx, |menu, _, _| {
                     menu.action("Settings", flycode_actions::OpenSettings.boxed_clone())
                         .action("Keymap", flycode_actions::OpenKeymap.boxed_clone())
-                        .action(
-                            "Themes…",
-                            flycode_actions::theme_selector::Toggle::default().boxed_clone(),
-                        )
-                        .action(
-                            "Icon Themes…",
-                            flycode_actions::icon_theme_selector::Toggle::default().boxed_clone(),
-                        )
                         .action(
                             "Extensions",
                             flycode_actions::Extensions::default().boxed_clone(),

@@ -53,6 +53,7 @@ impl RegistryFilter {
 #[derive(IntoElement)]
 pub(crate) struct RegistryPage {
     pub title: &'static str,
+    pub description: &'static str,
     pub query_editor: Entity<Editor>,
     pub filters: Div,
     pub content: AnyElement,
@@ -65,7 +66,16 @@ impl RenderOnce for RegistryPage {
             .gap_4()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
-            .child(Headline::new(self.title).size(HeadlineSize::Large))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(Headline::new(self.title).size(HeadlineSize::Large))
+                    .child(
+                        Label::new(self.description)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
             .child(
                 h_flex()
                     .w_full()
@@ -108,7 +118,7 @@ fn search_input(editor: &Entity<Editor>, cx: &App) -> Div {
     h_flex()
         .key_context(key_context)
         .h_8()
-        .min_w(rems_from_px(384_f32))
+        .min_w(rems_from_px(200_f32))
         .flex_1()
         .pl_1p5()
         .pr_2()
@@ -178,7 +188,6 @@ impl RegistryAction {
 
 #[derive(IntoElement)]
 pub(crate) struct RegistryCard {
-    pub id: SharedString,
     pub name: SharedString,
     pub version: SharedString,
     pub description: SharedString,
@@ -191,10 +200,16 @@ pub(crate) struct RegistryCard {
 impl RenderOnce for RegistryCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let title = h_flex()
+            .flex_1()
+            .min_w_0()
             .gap_2()
-            .child(self.icon.size(IconSize::Medium).color(Color::Muted))
-            .child(Headline::new(self.name).size(HeadlineSize::Small))
-            .child(Label::new(format!("v{}", self.version)).color(Color::Muted))
+            .child(self.icon.size(IconSize::Medium))
+            .child(Label::new(self.name).truncate())
+            .child(
+                Label::new(format!("v{}", self.version))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
             .when_some(self.warning, |this, warning| {
                 this.child(
                     Label::new(warning)
@@ -202,30 +217,30 @@ impl RenderOnce for RegistryCard {
                         .color(Color::Warning),
                 )
             });
-        let links = h_flex()
-            .gap_1()
-            .child(
-                Label::new(format!("ID: {}", self.id))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .truncate(),
-            )
-            .children(self.links);
-        let description = Label::new(self.description)
-            .size(LabelSize::Small)
-            .truncate();
+        let links = h_flex().flex_none().gap_1().children(self.links);
+        let description = div().flex_1().min_w_0().child(
+            Label::new(self.description)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .truncate(),
+        );
         div().w_full().child(
             v_flex()
                 .p_3()
-                .mt_4()
+                .mt_3()
                 .w_full()
-                .min_h(rems_from_px(86_f32))
-                .gap_2()
-                .bg(cx.theme().colors().elevated_surface_background.opacity(0.5))
+                .gap_1p5()
+                .bg(cx.theme().colors().surface_background)
                 .border_1()
                 .border_color(cx.theme().colors().border_variant)
                 .rounded_md()
-                .child(h_flex().justify_between().child(title).child(self.action))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_between()
+                        .child(title)
+                        .child(self.action),
+                )
                 .child(
                     h_flex()
                         .gap_2()

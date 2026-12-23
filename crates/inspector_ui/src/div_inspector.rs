@@ -506,9 +506,7 @@ impl Render for DivInspector {
                 )
             })
             .map(|this| match &self.state {
-                State::Loading | State::BuffersLoaded { .. } => {
-                    this.child(Label::new("Loading..."))
-                }
+                State::Loading | State::BuffersLoaded { .. } => this.child(Label::new("Loading…")),
                 State::LoadError { message } => this.child(
                     div()
                         .w_full()

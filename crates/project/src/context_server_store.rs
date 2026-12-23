@@ -1,6 +1,3 @@
-pub mod extension;
-pub mod registry;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,15 +9,13 @@ use context_server::oauth::{self, McpOAuthTokenProvider, OAuthDiscovery, OAuthSe
 use context_server::transport::HttpTransport;
 use context_server::{ContextServer, ContextServerCommand, ContextServerId};
 use credentials_provider::CredentialsProvider;
-use futures::future::Either;
-use futures::{FutureExt as _, StreamExt as _, future::join_all};
+use futures::StreamExt as _;
 use gpui::{
     App, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, TaskExt, WeakEntity, actions,
 };
 use http_client::HttpClient;
 use itertools::Itertools;
 use rand::Rng as _;
-use registry::ContextServerDescriptorRegistry;
 use remote::{RemoteClient, command::RemoteCommand};
 use rpc::{AnyProtoClient, TypedEnvelope, proto};
 use settings::{Settings as _, SettingsLocation, SettingsStore, WorktreeId};
@@ -35,10 +30,6 @@ use crate::{
 /// Maximum timeout for context server requests
 /// Prevents extremely large timeout values from tying up resources indefinitely.
 const MAX_TIMEOUT_SECS: u64 = 600;
-
-pub fn init(cx: &mut App) {
-    extension::init(cx);
-}
 
 actions!(
     context_server,
@@ -164,11 +155,6 @@ pub enum ContextServerConfiguration {
         remote: bool,
         launcher: Option<RemoteStdioLauncher>,
     },
-    Extension {
-        command: ContextServerCommand,
-        settings: serde_json::Value,
-        remote: bool,
-    },
     Http {
         url: url::Url,
         headers: HashMap<String, String>,
@@ -187,7 +173,6 @@ impl ContextServerConfiguration {
     pub fn command(&self) -> Option<&ContextServerCommand> {
         match self {
             ContextServerConfiguration::Custom { command, .. } => Some(command),
-            ContextServerConfiguration::Extension { command, .. } => Some(command),
             ContextServerConfiguration::Http { .. } => None,
         }
     }
@@ -204,20 +189,11 @@ impl ContextServerConfiguration {
     pub fn remote(&self) -> bool {
         match self {
             ContextServerConfiguration::Custom { remote, .. } => *remote,
-            ContextServerConfiguration::Extension { remote, .. } => *remote,
             ContextServerConfiguration::Http { .. } => false,
         }
     }
 
-    pub async fn from_settings(
-        settings: ContextServerSettings,
-        id: ContextServerId,
-        registry: Entity<ContextServerDescriptorRegistry>,
-        worktree_store: Entity<WorktreeStore>,
-        cx: &AsyncApp,
-    ) -> Option<Self> {
-        const EXTENSION_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-
+    pub fn from_settings(settings: ContextServerSettings) -> Option<Self> {
         match settings {
             ContextServerSettings::Stdio {
                 enabled: _,
@@ -228,37 +204,6 @@ impl ContextServerConfiguration {
                 remote,
                 launcher: None,
             }),
-            ContextServerSettings::Extension {
-                enabled: _,
-                settings,
-                remote,
-            } => {
-                let descriptor =
-                    cx.update(|cx| registry.read(cx).context_server_descriptor(&id.0))?;
-
-                let command_future = descriptor.command(worktree_store, cx);
-                let timeout_future = cx.background_executor().timer(EXTENSION_COMMAND_TIMEOUT);
-
-                match futures::future::select(command_future, timeout_future).await {
-                    Either::Left((Ok(command), _)) => Some(ContextServerConfiguration::Extension {
-                        command,
-                        settings,
-                        remote,
-                    }),
-                    Either::Left((Err(e), _)) => {
-                        log::error!(
-                            "Failed to create context server configuration from settings: {e:#}"
-                        );
-                        None
-                    }
-                    Either::Right(_) => {
-                        log::error!(
-                            "Timed out resolving command for extension context server {id}"
-                        );
-                        None
-                    }
-                }
-            }
             ContextServerSettings::Http {
                 enabled: _,
                 url,
@@ -305,7 +250,6 @@ pub struct ContextServerStore {
     server_ids: Vec<ContextServerId>,
     worktree_store: Entity<WorktreeStore>,
     project: Option<WeakEntity<Project>>,
-    registry: Entity<ContextServerDescriptorRegistry>,
     update_servers_task: Option<Task<Result<()>>>,
     context_server_factory: Option<ContextServerFactory>,
     /// The working directory each server was last started with. The working
@@ -336,7 +280,6 @@ impl ContextServerStore {
         Self::new_internal(
             !headless,
             None,
-            ContextServerDescriptorRegistry::default_global(cx),
             worktree_store,
             weak_project,
             ContextServerStoreState::Local {
@@ -357,7 +300,6 @@ impl ContextServerStore {
         Self::new_internal(
             true,
             None,
-            ContextServerDescriptorRegistry::default_global(cx),
             worktree_store,
             weak_project,
             ContextServerStoreState::Remote {
@@ -396,7 +338,6 @@ impl ContextServerStore {
 
     #[cfg(feature = "test-support")]
     pub fn test(
-        registry: Entity<ContextServerDescriptorRegistry>,
         worktree_store: Entity<WorktreeStore>,
         weak_project: Option<WeakEntity<Project>>,
         cx: &mut Context<Self>,
@@ -404,7 +345,6 @@ impl ContextServerStore {
         Self::new_internal(
             false,
             None,
-            registry,
             worktree_store,
             weak_project,
             ContextServerStoreState::Local {
@@ -418,11 +358,6 @@ impl ContextServerStore {
     #[cfg(feature = "test-support")]
     pub fn set_context_server_factory(&mut self, factory: ContextServerFactory) {
         self.context_server_factory = Some(factory);
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn registry(&self) -> &Entity<ContextServerDescriptorRegistry> {
-        &self.registry
     }
 
     #[cfg(feature = "test-support")]
@@ -443,7 +378,6 @@ impl ContextServerStore {
     fn new_internal(
         maintain_server_loop: bool,
         context_server_factory: Option<ContextServerFactory>,
-        registry: Entity<ContextServerDescriptorRegistry>,
         worktree_store: Entity<WorktreeStore>,
         weak_project: Option<WeakEntity<Project>>,
         state: ContextServerStoreState,
@@ -463,9 +397,6 @@ impl ContextServerStore {
         })];
 
         if maintain_server_loop {
-            subscriptions.push(cx.observe(&registry, |this, _registry, cx| {
-                this.available_context_servers_changed(cx);
-            }));
             subscriptions.push(cx.subscribe(&worktree_store, |this, _store, event, cx| {
                 if matches!(
                     event,
@@ -485,7 +416,6 @@ impl ContextServerStore {
             context_server_settings: Self::resolve_all_context_server_settings(&worktree_store, cx),
             worktree_store,
             project: weak_project,
-            registry,
             needs_server_update: false,
             servers: HashMap::default(),
             server_ids: Default::default(),
@@ -531,37 +461,10 @@ impl ContextServerStore {
             .map(|entry| &entry.settings)
     }
 
-    /// Returns whether a server is provided by an extension (as opposed to a
-    /// custom Stdio/HTTP server configured directly in settings).
-    ///
-    /// This is derived from the configured settings rather than the runtime
-    /// configuration, so it stays correct even when a custom server is disabled
-    /// or has not been started yet (in which case it has no runtime state).
-    pub fn is_extension_provided(&self, id: &ContextServerId, cx: &App) -> bool {
-        match self.settings_for_server(id) {
-            Some(ContextServerSettings::Stdio { .. } | ContextServerSettings::Http { .. }) => false,
-            Some(ContextServerSettings::Extension { .. }) => true,
-            None => self
-                .registry
-                .read(cx)
-                .context_server_descriptor(&id.0)
-                .is_some(),
-        }
-    }
-
-    /// Returns whether a server is enabled.
-    /// Servers with no settings entry only originate from an extension
-    /// descriptor in the registry, and those are enabled by default
-    /// ([`ContextServerSettings::default_extension`]).
-    pub fn is_server_enabled(&self, id: &ContextServerId, cx: &App) -> bool {
-        match self.settings_for_server(id) {
-            Some(settings) => settings.enabled(),
-            None => self
-                .registry
-                .read(cx)
-                .context_server_descriptor(&id.0)
-                .is_some(),
-        }
+    /// Returns whether a server is configured and enabled.
+    pub fn is_server_enabled(&self, id: &ContextServerId) -> bool {
+        self.settings_for_server(id)
+            .is_some_and(ContextServerSettings::enabled)
     }
 
     /// Returns a sorted slice of available unique context server IDs. Within the
@@ -571,18 +474,11 @@ impl ContextServerStore {
         self.server_ids.as_slice()
     }
 
-    fn populate_server_ids(&mut self, cx: &App) {
+    fn populate_server_ids(&mut self) {
         self.server_ids = self
             .servers
             .keys()
             .cloned()
-            .chain(
-                self.registry
-                    .read(cx)
-                    .context_server_descriptors()
-                    .into_iter()
-                    .map(|(id, _)| ContextServerId(id)),
-            )
             .chain(
                 self.context_server_settings
                     .keys()
@@ -628,18 +524,8 @@ impl ContextServerStore {
                 return anyhow::Ok(());
             }
 
-            let (registry, worktree_store) = this.update(cx, |this, _| {
-                (this.registry.clone(), this.worktree_store.clone())
-            });
-            let configuration = ContextServerConfiguration::from_settings(
-                settings_entry.settings,
-                id.clone(),
-                registry,
-                worktree_store,
-                cx,
-            )
-            .await
-            .context("Failed to create context server configuration")?;
+            let configuration = ContextServerConfiguration::from_settings(settings_entry.settings)
+                .context("Failed to create context server configuration")?;
 
             this.update(cx, |this, cx| {
                 this.run_server(server, Arc::new(configuration), cx)
@@ -877,8 +763,7 @@ impl ContextServerStore {
     ) -> Result<(Arc<ContextServer>, Arc<ContextServerConfiguration>)> {
         let remote = configuration.remote();
         let needs_remote_command = match configuration.as_ref() {
-            ContextServerConfiguration::Custom { .. }
-            | ContextServerConfiguration::Extension { .. } => remote,
+            ContextServerConfiguration::Custom { .. } => remote,
             ContextServerConfiguration::Http { .. } => false,
         };
 
@@ -1054,44 +939,22 @@ impl ContextServerStore {
     ) -> Result<proto::ContextServerCommand> {
         let server_id = ContextServerId(envelope.payload.server_id.into());
 
-        let (settings_entry, registry, worktree_store) =
-            this.update(&mut cx, |this, inner_cx| {
-                let ContextServerStoreState::Local {
-                    is_headless: true, ..
-                } = &this.state
-                else {
-                    anyhow::bail!(
-                        "unexpected GetContextServerCommand request in a non-local project"
-                    );
-                };
+        let settings_entry = this.update(&mut cx, |this, _| {
+            let ContextServerStoreState::Local {
+                is_headless: true, ..
+            } = &this.state
+            else {
+                anyhow::bail!("unexpected GetContextServerCommand request in a non-local project");
+            };
 
-                let settings = this
-                    .context_server_settings
-                    .get(&server_id.0)
-                    .cloned()
-                    .or_else(|| {
-                        this.registry
-                            .read(inner_cx)
-                            .context_server_descriptor(&server_id.0)
-                            .map(|_| ContextServerSettingsEntry {
-                                worktree_id: None,
-                                settings: ContextServerSettings::default_extension(),
-                            })
-                    })
-                    .with_context(|| format!("context server `{}` not found", server_id))?;
+            this.context_server_settings
+                .get(&server_id.0)
+                .cloned()
+                .with_context(|| format!("context server `{}` not found", server_id))
+        })?;
 
-                anyhow::Ok((settings, this.registry.clone(), this.worktree_store.clone()))
-            })?;
-
-        let configuration = ContextServerConfiguration::from_settings(
-            settings_entry.settings,
-            server_id.clone(),
-            registry,
-            worktree_store,
-            &cx,
-        )
-        .await
-        .with_context(|| format!("failed to build configuration for `{}`", server_id))?;
+        let configuration = ContextServerConfiguration::from_settings(settings_entry.settings)
+            .with_context(|| format!("failed to build configuration for `{}`", server_id))?;
 
         let command = configuration
             .command()
@@ -1699,7 +1562,7 @@ impl ContextServerStore {
                 }
 
                 this.update(cx, |this, cx| {
-                    this.populate_server_ids(cx);
+                    this.populate_server_ids();
                     cx.notify();
                     this.update_servers_task.take();
                     if this.needs_server_update {
@@ -1713,43 +1576,21 @@ impl ContextServerStore {
     }
 
     async fn maintain_servers(this: WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
-        let (mut configured_servers, registry, worktree_store) = this.update(cx, |this, _| {
-            (
-                this.context_server_settings.clone(),
-                this.registry.clone(),
-                this.worktree_store.clone(),
-            )
-        })?;
-
-        for (id, _) in registry.read_with(cx, |registry, _| registry.context_server_descriptors()) {
-            configured_servers
-                .entry(id)
-                .or_insert(ContextServerSettingsEntry {
-                    worktree_id: None,
-                    settings: ContextServerSettings::default_extension(),
-                });
-        }
+        let configured_servers =
+            this.read_with(cx, |this, _| this.context_server_settings.clone())?;
 
         let (enabled_servers, disabled_servers): (HashMap<_, _>, HashMap<_, _>) =
             configured_servers
                 .into_iter()
                 .partition(|(_, entry)| entry.settings.enabled());
 
-        let configured_servers =
-            join_all(enabled_servers.into_iter().map(|(id, settings_entry)| {
-                let id = ContextServerId(id);
-                ContextServerConfiguration::from_settings(
-                    settings_entry.settings,
-                    id.clone(),
-                    registry.clone(),
-                    worktree_store.clone(),
-                    cx,
-                )
-                .map(move |config| (id, config))
-            }))
-            .await
+        let configured_servers = enabled_servers
             .into_iter()
-            .filter_map(|(id, config)| config.map(|config| (id, config)))
+            .filter_map(|(id, settings_entry)| {
+                let configuration =
+                    ContextServerConfiguration::from_settings(settings_entry.settings)?;
+                Some((ContextServerId(id), configuration))
+            })
             .collect::<HashMap<_, _>>();
 
         let mut servers_to_start = Vec::new();

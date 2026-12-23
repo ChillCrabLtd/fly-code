@@ -1141,7 +1141,6 @@ pub enum PulledDiagnostics {
 impl Project {
     pub fn init(cx: &mut App) {
         DapStore::register_locators(cx);
-        context_server_store::init(cx);
     }
 
     pub fn local(
