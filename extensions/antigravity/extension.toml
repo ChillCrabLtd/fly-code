@@ -1,0 +1,15 @@
+id = "antigravity"
+name = "Antigravity"
+description = "A chat panel for the Google Antigravity agent, connected over the Agent Client Protocol."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/fly-code/fly-code"
+
+[panels.chat]
+title = "Antigravity"
+icon = "sparkle"
+entry = "panel/index.html"
+# `antigravity-acp` is the agent's ID in the ACP registry. `Antigravity` is the name of
+# a custom entry that runs an installed `agy` directly.
+agents = ["antigravity-acp", "Antigravity"]

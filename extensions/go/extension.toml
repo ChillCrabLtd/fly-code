@@ -1,0 +1,28 @@
+id = "go"
+name = "Go"
+description = "Go, go.mod and go.work support for Fly Code, with gopls."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/fly-code/fly-code"
+
+[language_servers.gopls]
+name = "gopls"
+languages = ["Go", "Go Mod", "Go Work"]
+
+[language_servers.gopls.language_ids]
+"Go" = "go"
+"Go Mod" = "go.mod"
+"Go Work" = "go.work"
+
+[grammars.go]
+repository = "https://github.com/zed-industries/tree-sitter-go"
+commit = "6862a49e3c5a7567a6c576420e9a8f944e198a85"
+
+[grammars.gomod]
+repository = "https://github.com/camdencheek/tree-sitter-go-mod"
+commit = "2e886870578eeba1927a2dc4bd2e2b3f598c5f9a"
+
+[grammars.gowork]
+repository = "https://github.com/zed-industries/tree-sitter-go-work"
+commit = "acb0617bf7f4fda02c6217676cc64acb89536dc7"

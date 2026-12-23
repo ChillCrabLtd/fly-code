@@ -1,0 +1,8 @@
+[
+  {
+    "label": "cc $FLYCODE_FILENAME && run",
+    "command": "cc \"$FLYCODE_FILE\" -o \"$FLYCODE_DIRNAME/$FLYCODE_STEM\" && \"$FLYCODE_DIRNAME/$FLYCODE_STEM\"",
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": ["c-main"]
+  }
+]

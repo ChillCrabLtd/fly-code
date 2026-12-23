@@ -1,0 +1,12 @@
+// Fly Code keymap
+//
+// To see the default key bindings run `flycode: open default keymap`
+// from the command palette.
+[
+  {
+    "context": "Workspace",
+    "bindings": {
+      // "shift shift": "file_finder::Toggle"
+    },
+  },
+]

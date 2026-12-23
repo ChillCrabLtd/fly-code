@@ -1,0 +1,18 @@
+id = "bash"
+name = "Shell Script"
+description = "Shell script (bash, sh, zsh) and .env support for Fly Code, with bash-language-server."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/fly-code/fly-code"
+
+[language_servers.bash-language-server]
+name = "bash-language-server"
+languages = ["Shell Script"]
+
+[language_servers.bash-language-server.language_ids]
+"Shell Script" = "shellscript"
+
+[grammars.bash]
+repository = "https://github.com/tree-sitter/tree-sitter-bash"
+commit = "a06c2e4415e9bc0346c6b86d401879ffb44058f7"

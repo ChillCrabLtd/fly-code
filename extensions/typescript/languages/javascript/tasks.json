@@ -1,0 +1,22 @@
+[
+  {
+    "label": "npx vitest run -t $FLYCODE_SYMBOL",
+    "command": "npx",
+    "args": ["vitest", "run", "$FLYCODE_FILE", "-t", "$FLYCODE_SYMBOL"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT",
+    "tags": ["js-test"]
+  },
+  {
+    "label": "npx jest -t $FLYCODE_SYMBOL",
+    "command": "npx",
+    "args": ["jest", "$FLYCODE_FILE", "-t", "$FLYCODE_SYMBOL"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT",
+    "tags": ["js-test"]
+  },
+  {
+    "label": "node $FLYCODE_RELATIVE_FILE",
+    "command": "node",
+    "args": ["$FLYCODE_FILE"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT"
+  }
+]

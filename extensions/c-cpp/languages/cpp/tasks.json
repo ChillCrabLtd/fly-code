@@ -1,0 +1,8 @@
+[
+  {
+    "label": "c++ $FLYCODE_FILENAME && run",
+    "command": "c++ \"$FLYCODE_FILE\" -o \"$FLYCODE_DIRNAME/$FLYCODE_STEM\" && \"$FLYCODE_DIRNAME/$FLYCODE_STEM\"",
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": ["cpp-main"]
+  }
+]

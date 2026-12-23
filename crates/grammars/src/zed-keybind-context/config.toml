@@ -1,0 +1,7 @@
+name = "Zed Keybind Context"
+grammar = "zed-keybind-context"
+hidden = true
+autoclose_before = ")"
+brackets = [
+    { start = "(", end = ")", close = true, newline = false },
+]

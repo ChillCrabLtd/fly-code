@@ -1,0 +1,94 @@
+Fly Code
+========
+
+Fly Code is a modified version of Zed (https://github.com/zed-industries/zed),
+Copyright 2022 - 2025 Zed Industries, Inc. It was modified in 2026.
+
+Fly Code is distributed under the same licenses as the original: most of it
+under the GNU General Public License, version 3 or later (LICENSE-GPL), and some
+components under the Apache License, Version 2.0 (LICENSE-APACHE). The `license`
+field of each crate's Cargo.toml says which one applies to it.
+
+Fly Code is not affiliated with or endorsed by Zed Industries, Inc.
+
+
+Third-party code
+================
+
+The files below contain code copied or adapted from other projects, with
+modifications.
+
+crates/editor/src/cursor_animation.rs
+    Cursor animation physics adapted from vscode-neovide-cursor
+    (https://github.com/LengineerC/vscode-neovide-cursor), under the MIT License:
+
+    Copyright (c) 2025 LengineerC
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+crates/util/src/markdown.rs
+    Inline code escaping and `count_max_consecutive_chars`, copied from
+    pulldown-cmark-to-cmark 20.0.0
+    (https://github.com/Byron/pulldown-cmark-to-cmark), Apache License 2.0.
+
+crates/acp_thread/src/terminal.rs
+    `transform_exit_status`, adapted from `portable_pty::ExitStatus::from`,
+    version 0.9.0.
+
+crates/extension/src/extension_builder.rs
+    `strip_custom_sections`, adapted from wasm-tools
+    (https://github.com/bytecodealliance/wasm-tools, src/bin/wasm-tools/strip.rs).
+
+crates/terminal/src/mappings/mouse.rs
+    Mouse reporting code and constants, copied from Alacritty
+    (https://github.com/alacritty/alacritty).
+
+crates/project/src/color_extractor.rs
+    `extract_color`, adapted from Visual Studio Code
+    (https://github.com/microsoft/vscode, suggestWidgetRenderer.ts).
+
+crates/project/src/lsp_store/lsp_ext_command.rs
+    Definitions of the `Runnable` protocol extension, taken from rust-analyzer
+    (https://github.com/rust-lang/rust-analyzer, crates/rust-analyzer/src/lsp/ext.rs).
+
+crates/editor/src/bracket_colorization.rs
+crates/outline_panel/src/outline_panel.rs
+    Test data taken from or based on rust-analyzer
+    (https://github.com/rust-lang/rust-analyzer).
+
+crates/path/src/path_component.rs
+crates/path/src/windows_prefix.rs
+crates/util/src/paths.rs
+    Path parsing and normalization, copied or adapted from the Rust standard
+    library (https://github.com/rust-lang/rust, library/std/src/path.rs and
+    library/std/src/sys/path/windows_prefix.rs, revision 315ecf4a9).
+    `to_file_path_ext` is copied from `to_file_path` in the `url` crate.
+
+crates/sandbox/src/macos_seatbelt.rs
+    The list of allowed services was curated from the Seatbelt policies of Codex
+    and Chromium.
+
+
+Fonts
+=====
+
+The bundled fonts are under the SIL Open Font License, Version 1.1:
+
+assets/fonts/ibm-plex-sans    Copyright 2017 IBM Corp. (license.txt)
+assets/fonts/lilex            Copyright 2019 The Lilex Project Authors (OFL.txt)

@@ -1,0 +1,9 @@
+[
+  {
+    "label": "run $FLYCODE_RELATIVE_FILE",
+    "command": "sh",
+    "args": ["$FLYCODE_FILE"],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": ["bash-script"]
+  }
+]

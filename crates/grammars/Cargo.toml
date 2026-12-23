@@ -1,0 +1,66 @@
+[package]
+name = "grammars"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/grammars.rs"
+test = false
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+language_core.workspace = true
+rust-embed.workspace = true
+util.workspace = true
+
+tree-sitter = { workspace = true, optional = true }
+tree-sitter-bash = { workspace = true, optional = true }
+tree-sitter-c = { workspace = true, optional = true }
+tree-sitter-cpp = { workspace = true, optional = true }
+tree-sitter-css = { workspace = true, optional = true }
+tree-sitter-diff = { workspace = true, optional = true }
+tree-sitter-gitcommit = { workspace = true, optional = true }
+tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-go-mod = { workspace = true, optional = true }
+tree-sitter-gowork = { workspace = true, optional = true }
+tree-sitter-jsdoc = { workspace = true, optional = true }
+tree-sitter-json = { workspace = true, optional = true }
+tree-sitter-md = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-regex = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-yaml = { workspace = true, optional = true }
+
+[features]
+# Only the grammars Fly Code needs for its own files. Programming languages come from extensions.
+load-grammars = [
+    "tree-sitter",
+    "tree-sitter-diff",
+    "tree-sitter-gitcommit",
+    "tree-sitter-json",
+    "tree-sitter-md",
+    "tree-sitter-regex",
+    "tree-sitter-rust",
+]
+# Every grammar with query files in this crate, for tests that build those languages directly.
+all-grammars = [
+    "load-grammars",
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-go",
+    "tree-sitter-go-mod",
+    "tree-sitter-gowork",
+    "tree-sitter-jsdoc",
+    "tree-sitter-python",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+]
+test-support = ["all-grammars", "tree-sitter/wasm"]

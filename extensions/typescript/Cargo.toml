@@ -1,0 +1,17 @@
+# Standalone so the folder can be installed as a dev extension or published on its own.
+[workspace]
+
+[package]
+name = "fly_typescript"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+path = "src/typescript.rs"
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+zed_extension_api = "0.7.0"

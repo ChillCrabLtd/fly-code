@@ -1,0 +1,48 @@
+[
+  {
+    "label": "cargo test $FLYCODE_SYMBOL",
+    "command": "cargo",
+    "args": ["test", "--", "--nocapture", "--exact", "$FLYCODE_SYMBOL"],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": ["rust-test"]
+  },
+  {
+    "label": "cargo test --doc",
+    "command": "cargo",
+    "args": ["test", "--doc"],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": ["rust-doc-test"]
+  },
+  {
+    "label": "cargo test $FLYCODE_SYMBOL (module)",
+    "command": "cargo",
+    "args": ["test", "--", "$FLYCODE_SYMBOL"],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": ["rust-mod-test"]
+  },
+  {
+    "label": "cargo run",
+    "command": "cargo",
+    "args": ["run"],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": ["rust-main"]
+  },
+  {
+    "label": "cargo check --workspace --all-targets",
+    "command": "cargo",
+    "args": ["check", "--workspace", "--all-targets"],
+    "cwd": "$FLYCODE_DIRNAME"
+  },
+  {
+    "label": "cargo test (all)",
+    "command": "cargo",
+    "args": ["test"],
+    "cwd": "$FLYCODE_DIRNAME"
+  },
+  {
+    "label": "cargo clean",
+    "command": "cargo",
+    "args": ["clean"],
+    "cwd": "$FLYCODE_DIRNAME"
+  }
+]

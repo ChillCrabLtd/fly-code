@@ -1,0 +1,15 @@
+id = "yaml"
+name = "YAML"
+description = "YAML support for Fly Code, with yaml-language-server."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/fly-code/fly-code"
+
+[language_servers.yaml-language-server]
+name = "yaml-language-server"
+languages = ["YAML"]
+
+[grammars.yaml]
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-yaml"
+commit = "7708026449bed86239b1cd5bce6e3c34dbca6415"

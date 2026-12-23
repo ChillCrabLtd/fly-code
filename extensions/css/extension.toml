@@ -1,0 +1,15 @@
+id = "css"
+name = "CSS"
+description = "CSS support for Fly Code, with vscode-css-language-server."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/fly-code/fly-code"
+
+[language_servers.vscode-css-language-server]
+name = "vscode-css-language-server"
+languages = ["CSS"]
+
+[grammars.css]
+repository = "https://github.com/tree-sitter/tree-sitter-css"
+commit = "c0d581e32d183a536731ed6c3a72758b27e20411"

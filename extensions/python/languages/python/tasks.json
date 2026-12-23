@@ -1,0 +1,29 @@
+[
+  {
+    "label": "run $FLYCODE_RELATIVE_FILE",
+    "command": "python3",
+    "args": ["$FLYCODE_FILE"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT",
+    "tags": ["python-module-main-method"]
+  },
+  {
+    "label": "pytest $FLYCODE_SYMBOL",
+    "command": "python3",
+    "args": ["-m", "pytest", "$FLYCODE_FILE", "-k", "$FLYCODE_SYMBOL"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT",
+    "tags": ["python-pytest-class", "python-pytest-method"]
+  },
+  {
+    "label": "unittest $FLYCODE_SYMBOL",
+    "command": "python3",
+    "args": ["-m", "unittest", "-k", "$FLYCODE_SYMBOL", "$FLYCODE_FILE"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT",
+    "tags": ["python-unittest-class", "python-unittest-method"]
+  },
+  {
+    "label": "pytest $FLYCODE_RELATIVE_FILE",
+    "command": "python3",
+    "args": ["-m", "pytest", "$FLYCODE_FILE"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT"
+  }
+]

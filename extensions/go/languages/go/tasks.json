@@ -1,0 +1,98 @@
+[
+  {
+    "label": "go test -run $FLYCODE_SYMBOL",
+    "command": "go",
+    "args": [
+      "test",
+      "-v",
+      "-run",
+      "\\^$FLYCODE_SYMBOL\\$",
+      "."
+    ],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": [
+      "go-test",
+      "go-example",
+      "go-testify-suite",
+      "go-subtest",
+      "go-table-test-case",
+      "go-table-test-case-without-explicit-variable"
+    ]
+  },
+  {
+    "label": "go test -bench $FLYCODE_SYMBOL",
+    "command": "go",
+    "args": [
+      "test",
+      "-benchmem",
+      "-run='^$'",
+      "-bench",
+      "\\^$FLYCODE_SYMBOL\\$",
+      "."
+    ],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": [
+      "go-benchmark"
+    ]
+  },
+  {
+    "label": "go test -fuzz $FLYCODE_SYMBOL",
+    "command": "go",
+    "args": [
+      "test",
+      "-fuzz=Fuzz",
+      "-run",
+      "\\^$FLYCODE_SYMBOL\\$",
+      "."
+    ],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": [
+      "go-fuzz"
+    ]
+  },
+  {
+    "label": "go test (package)",
+    "command": "go",
+    "args": [
+      "test",
+      "-v",
+      "."
+    ],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": [
+      "go-package-test"
+    ]
+  },
+  {
+    "label": "go run .",
+    "command": "go",
+    "args": [
+      "run",
+      "."
+    ],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": [
+      "go-main"
+    ]
+  },
+  {
+    "label": "go generate",
+    "command": "go",
+    "args": [
+      "generate"
+    ],
+    "cwd": "$FLYCODE_DIRNAME",
+    "tags": [
+      "go-generate"
+    ]
+  },
+  {
+    "label": "go test ./...",
+    "command": "go",
+    "args": [
+      "test",
+      "./..."
+    ],
+    "cwd": "$FLYCODE_WORKTREE_ROOT"
+  }
+]

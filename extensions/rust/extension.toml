@@ -1,0 +1,28 @@
+id = "rust"
+name = "Rust"
+description = "Rust support for Fly Code: syntax, outline, runnables and rust-analyzer."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/fly-code/fly-code"
+
+[language_servers.rust-analyzer]
+name = "rust-analyzer"
+languages = ["Rust"]
+
+[grammars.rust]
+repository = "https://github.com/tree-sitter/tree-sitter-rust"
+commit = "77a3747266f4d621d0757825e6b11edcbf991ca5"
+
+# Used to check that a rust-analyzer found on PATH actually runs in the project: a rustup
+# proxy without the rust-analyzer component exists on PATH but fails. The shell form runs
+# the check in the project directory, so rustup picks the project's toolchain.
+[[capabilities]]
+kind = "process:exec"
+command = "/bin/sh"
+args = ["-c", "cd \"$1\" && exec \"$2\" --version", "*", "*", "*"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "*"
+args = ["--version"]

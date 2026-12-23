@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+
+cargo build -p flycode && cargo run -p cli -- --foreground --flycode=${CARGO_TARGET_DIR:-target}/debug/flycode "$@"

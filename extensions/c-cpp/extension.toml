@@ -1,0 +1,29 @@
+id = "c-cpp"
+name = "C/C++"
+description = "C and C++ support for Fly Code, with clangd."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/fly-code/fly-code"
+
+[language_servers.clangd]
+name = "clangd"
+languages = ["C", "C++"]
+
+[language_servers.clangd.language_ids]
+"C" = "c"
+"C++" = "cpp"
+
+[grammars.c]
+repository = "https://github.com/tree-sitter/tree-sitter-c"
+commit = "7fa1be1b694b6e763686793d97da01f36a0e5c12"
+
+[grammars.cpp]
+repository = "https://github.com/tree-sitter/tree-sitter-cpp"
+commit = "5cb9b693cfd7bfacab1d9ff4acac1a4150700609"
+
+# Used to check that a clangd found on PATH actually runs.
+[[capabilities]]
+kind = "process:exec"
+command = "*"
+args = ["--version"]
