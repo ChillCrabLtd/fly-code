@@ -9,7 +9,7 @@ export default defineConfig({
 			build: { rolldownOptions: { input: ["index.html", "404.html"] } },
 		},
 	},
-	fmt: { useTabs: true },
+	fmt: { useTabs: true, ignorePatterns: ["public/api/**"] },
 	lint: {
 		extends: [workersLint],
 		env: workersLint.env,
