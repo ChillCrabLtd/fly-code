@@ -253,7 +253,8 @@ impl PickerDelegate for PickerPromptDelegate {
     ) -> Option<Self::ListItem> {
         let hit = &self.matches.get(ix)?;
         if self.layout == Layout::Path {
-            let label = HighlightedLabel::new(hit.string.clone(), hit.positions.clone());
+            let label = HighlightedLabel::new(hit.string.clone(), hit.positions.clone())
+                .size(LabelSize::Small);
             return Some(
                 ListItem::new(format!("picker-prompt-menu-{ix}"))
                     .inset(true)
@@ -277,7 +278,9 @@ impl PickerDelegate for PickerPromptDelegate {
                         .copied()
                         .collect();
 
-                    el.child(HighlightedLabel::new(shortened_option, highlights))
+                    el.child(
+                        HighlightedLabel::new(shortened_option, highlights).size(LabelSize::Small),
+                    )
                 }),
         )
     }

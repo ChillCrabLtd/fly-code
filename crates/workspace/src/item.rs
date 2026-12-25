@@ -27,7 +27,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use ui::{Color, Icon, IntoElement, Label, LabelCommon};
+use ui::{Color, Icon, IntoElement, Label, LabelCommon, LabelSize};
 use util::ResultExt;
 
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +172,7 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
         let text = self.tab_content_text(params.detail.unwrap_or_default(), cx);
 
         Label::new(text)
+            .size(LabelSize::Small)
             .single_line()
             .color(params.text_color())
             .into_any_element()

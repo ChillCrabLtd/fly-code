@@ -304,6 +304,9 @@ impl SwitchColor {
             SwitchColor::Accent => {
                 let status = cx.theme().status();
                 let colors = cx.theme().colors();
+                if cx.theme().appearance().is_light() {
+                    return (colors.text_accent, colors.text_accent);
+                }
                 (status.info.opacity(0.4), colors.text_accent.opacity(0.2))
             }
             SwitchColor::Custom(color) => (*color, color.opacity(0.6)),
@@ -452,7 +455,11 @@ impl RenderOnce for Switch {
         let adjust_ratio = if is_light(cx) { 1.5 } else { 1.0 };
 
         let base_color = cx.theme().colors().text;
-        let thumb_color = base_color;
+        let thumb_color = if is_on && cx.theme().appearance().is_light() {
+            cx.theme().colors().editor_background
+        } else {
+            base_color
+        };
         let (bg_color, border_color) = self.color.get_colors(is_on, cx);
 
         let bg_hover_color = if is_on {

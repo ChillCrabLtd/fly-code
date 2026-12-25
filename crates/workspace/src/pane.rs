@@ -51,8 +51,7 @@ use ui::{
     Tooltip, prelude::*, right_click_menu,
 };
 use util::{
-    ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
-    serde::default_true, truncate_and_remove_front,
+    ResultExt, debug_panic, maybe, paths::PathStyle, serde::default_true, truncate_and_remove_front,
 };
 
 /// A selected entry in e.g. project panel.
@@ -1947,9 +1946,9 @@ impl Pane {
                     let detail = Self::file_names_for_prompt(&mut dirty_items.iter(), cx);
                     window.prompt(
                         PromptLevel::Warning,
-                        "Do you want to save changes to the following files?",
+                        "Save the changes to these files?",
                         Some(&detail),
-                        &["Save all", "Discard all", "Cancel"],
+                        &["Save All", "Discard All", "Cancel"],
                         cx,
                     )
                 })?;
@@ -2190,9 +2189,9 @@ impl Pane {
         save_intent: SaveIntent,
         cx: &mut AsyncWindowContext,
     ) -> Result<bool> {
-        const CONFLICT_MESSAGE: &str = "This file has changed on disk since you started editing it. Do you want to overwrite it?";
+        const CONFLICT_MESSAGE: &str = "The file has changed on disk since you started to edit it.";
 
-        const DELETED_MESSAGE: &str = "This file has been deleted on disk since you started editing it. Do you want to recreate it?";
+        const DELETED_MESSAGE: &str = "The file was deleted on disk since you started to edit it.";
 
         let path_style = project.read_with(cx, |project, cx| project.path_style(cx));
         if save_intent == SaveIntent::Skip {
@@ -2299,7 +2298,7 @@ impl Pane {
                         PromptLevel::Warning,
                         CONFLICT_MESSAGE,
                         None,
-                        &["Overwrite", "Discard Edits", "Cancel"],
+                        &["Overwrite", "Discard My Edits", "Cancel"],
                         cx,
                     )
                 })?;
@@ -3549,7 +3548,15 @@ impl Pane {
                     let (left_children, right_children) = render_tab_buttons(self, window, cx);
                     tab_bar
                         .start_children(left_children)
-                        .end_children(right_children)
+                        .end_children(right_children.map(|buttons| {
+                            div()
+                                .capture_any_mouse_down(cx.listener(|pane, _, window, cx| {
+                                    if !pane.has_focus(window, cx) {
+                                        window.focus(&pane.focus_handle(cx), cx);
+                                    }
+                                }))
+                                .child(buttons)
+                        }))
                 } else {
                     tab_bar
                 }
@@ -4173,7 +4180,7 @@ impl Pane {
                         _ = workspace.update_in(cx, |workspace, window, cx| {
                             for item in opened_items.into_iter().flatten() {
                                 if let Err(e) = item {
-                                    workspace.show_error(format!("Error: {e}"), cx);
+                                    workspace.show_error(e.to_string(), cx);
                                 }
                             }
                             if to_pane.read(cx).items_len() == 0 {
@@ -4251,12 +4258,9 @@ impl Pane {
 
 fn default_render_tab_bar_buttons(
     pane: &mut Pane,
-    window: &mut Window,
+    _: &mut Window,
     cx: &mut Context<Pane>,
 ) -> (Option<AnyElement>, Option<AnyElement>) {
-    if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
-        return (None, None);
-    }
     let (can_clone, can_split_move) = match pane.active_item() {
         Some(active_item) if active_item.can_split(cx) => (true, false),
         Some(_) => (false, pane.items_len() > 1),
@@ -4557,6 +4561,7 @@ impl Render for Pane {
                                 .id("pane_placeholder")
                                 .h_flex()
                                 .size_full()
+                                .bg(cx.theme().colors().editor_background)
                                 .justify_center()
                                 .on_click(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
@@ -4571,14 +4576,13 @@ impl Render for Pane {
                             if !self.should_display_welcome_page {
                                 placeholder
                             } else if has_worktrees {
-                                placeholder.child(crate::welcome::shortcut_hints(cx))
+                                placeholder
+                                    .child(crate::welcome::shortcut_hints(&self.focus_handle, cx))
                             } else {
                                 if self.welcome_page.is_none() {
                                     let workspace = self.workspace.clone();
                                     self.welcome_page = Some(cx.new(|cx| {
-                                        crate::welcome::WelcomePage::new(
-                                            workspace, true, window, cx,
-                                        )
+                                        crate::welcome::WelcomePage::new(workspace, window, cx)
                                     }));
                                 }
                                 placeholder.child(self.welcome_page.clone().unwrap())
@@ -4986,12 +4990,9 @@ fn dirty_message_for(buffer_path: Option<ProjectPath>, path_style: PathStyle) ->
     match path {
         Some(path) => {
             let path = truncate_and_remove_front(&path, 80);
-            format!(
-                "{} contains unsaved edits. Do you want to save it?",
-                MarkdownInlineCode(path.as_str())
-            )
+            format!("Save the changes to “{path}”?")
         }
-        None => "This buffer contains unsaved edits. Do you want to save it?".to_string(),
+        None => "Save the changes to this file?".to_string(),
     }
 }
 
@@ -8092,7 +8093,7 @@ mod tests {
         });
 
         cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Save all");
+        cx.simulate_prompt_answer("Save All");
         save.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8112,7 +8113,7 @@ mod tests {
         });
 
         cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.simulate_prompt_answer("Discard All");
         save.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8142,7 +8143,7 @@ mod tests {
         });
 
         cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.simulate_prompt_answer("Discard All");
         close_task.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8205,7 +8206,7 @@ mod tests {
         });
 
         cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.simulate_prompt_answer("Discard All");
         close_task.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8380,7 +8381,7 @@ mod tests {
         });
 
         cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.simulate_prompt_answer("Discard All");
         close_task.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8496,7 +8497,7 @@ mod tests {
         });
 
         cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Save all");
+        cx.simulate_prompt_answer("Save All");
         save.await.unwrap();
         assert_item_labels(&pane, ["C", "A*^"], cx);
 
@@ -8527,7 +8528,7 @@ mod tests {
         });
 
         cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.simulate_prompt_answer("Discard All");
         save.await.unwrap();
         assert_item_labels(&pane, ["C", "A*^"], cx);
     }
@@ -9365,18 +9366,18 @@ mod tests {
     }
 
     #[test]
-    fn test_dirty_message_for_escapes_markdown_in_path() {
+    fn test_dirty_message_for() {
         let project_path = ProjectPath {
             worktree_id: WorktreeId::from_usize(0),
             path: util::rel_path::rel_path("dir/__init__.py").into(),
         };
         assert_eq!(
             dirty_message_for(Some(project_path), PathStyle::Unix),
-            "`dir/__init__.py` contains unsaved edits. Do you want to save it?"
+            "Save the changes to “dir/__init__.py”?"
         );
         assert_eq!(
             dirty_message_for(None, PathStyle::Unix),
-            "This buffer contains unsaved edits. Do you want to save it?"
+            "Save the changes to this file?"
         );
     }
 

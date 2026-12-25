@@ -23,10 +23,7 @@ use futures::{StreamExt, channel::mpsc, select_biased};
 use git_ui::branch_diff::BranchDiffToolbar;
 use git_ui::commit_view::CommitViewToolbar;
 use git_ui::git_panel::GitPanel;
-use git_ui::project_diff::ProjectDiffToolbar;
 use git_ui::solo_diff_view::{SoloDiffGitToolbar, SoloDiffStyleToolbar};
-use git_ui::staged_diff::StagedDiffToolbar;
-use git_ui::unstaged_diff::UnstagedDiffToolbar;
 use git_ui_core::file_diff_view::FileDiffStyleToolbar;
 use gpui::{
     Action, App, AppContext as _, ClipboardItem, Context, DismissEvent, Element, Entity,
@@ -74,7 +71,7 @@ use std::{
 use terminal_view::terminal_panel::{self, TerminalPanel};
 use theme::ActiveTheme;
 use theme_settings::ThemeSettings;
-use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, prelude::*};
+use ui::{PopoverMenuHandle, prelude::*};
 use util::markdown::MarkdownString;
 use util::rel_path::RelPath;
 use util::{ResultExt, asset_str, maybe};
@@ -454,7 +451,9 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             }
         }
 
-        let search_button = cx.new(|_| search::search_status_button::SearchButton::new());
+        let search_button = cx.new(|_| search::search_status_button::SearchButton);
+        let left_dock = workspace.left_dock().clone();
+        left_dock.update(cx, |dock, cx| dock.add_action(search_button, cx));
         let diagnostic_summary =
             cx.new(|cx| diagnostics::items::DiagnosticIndicator::new(workspace, cx));
         let active_file_name = cx.new(|_| workspace::active_file_name::ActiveFileName::new());
@@ -484,7 +483,6 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             cx.new(|_| line_ending_selector::LineEndingIndicator::default());
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         workspace.status_bar().update(cx, |status_bar, cx| {
-            status_bar.add_left_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
             status_bar.add_left_item(diagnostic_summary, window, cx);
             status_bar.add_left_item(active_file_name, window, cx);
@@ -1203,12 +1201,6 @@ fn initialize_pane(
             let highlights_tree_item =
                 cx.new(|_| language_tools::HighlightsTreeToolbarItemView::new());
             toolbar.add_item(highlights_tree_item, window, cx);
-            let project_diff_toolbar = cx.new(|cx| ProjectDiffToolbar::new(workspace, cx));
-            toolbar.add_item(project_diff_toolbar, window, cx);
-            let staged_diff_toolbar = cx.new(|cx| StagedDiffToolbar::new(workspace, cx));
-            toolbar.add_item(staged_diff_toolbar, window, cx);
-            let unstaged_diff_toolbar = cx.new(|cx| UnstagedDiffToolbar::new(workspace, cx));
-            toolbar.add_item(unstaged_diff_toolbar, window, cx);
             let branch_diff_toolbar = cx.new(BranchDiffToolbar::new);
             toolbar.add_item(branch_diff_toolbar, window, cx);
             let solo_diff_git_toolbar = cx.new(SoloDiffGitToolbar::new);
@@ -1217,6 +1209,8 @@ fn initialize_pane(
             toolbar.add_item(commit_view_toolbar, window, cx);
             let image_view_toolbar = cx.new(|_| image_viewer::ImageViewToolbarControls::new());
             toolbar.add_item(image_view_toolbar, window, cx);
+            let review_toolbar = cx.new(agent_panel::ReviewToolbar::new);
+            toolbar.add_item(review_toolbar, window, cx);
         })
     });
 }
@@ -1243,154 +1237,84 @@ fn open_about_window(cx: &mut App) {
 
     struct AboutWindow {
         focus_handle: FocusHandle,
-        ok_entry: NavigableEntry,
-        copy_entry: NavigableEntry,
         app_icon: Arc<Image>,
-        message: SharedString,
-        commit: Option<SharedString>,
-        full_version: SharedString,
+        name: SharedString,
+        details: SharedString,
+        copied: bool,
     }
 
     impl AboutWindow {
         fn new(cx: &mut Context<Self>) -> Self {
             let release_channel = ReleaseChannel::global(cx);
-            let release_channel_name = release_channel.display_name();
-            let full_version: SharedString = AppVersion::global(cx).to_string().into();
             let version = env!("CARGO_PKG_VERSION");
-
-            let debug = if cfg!(debug_assertions) {
-                "(debug)"
-            } else {
-                ""
+            let commit = AppCommitSha::try_global(cx).map(|sha| sha.short());
+            let details = match commit.filter(|commit| !commit.is_empty()) {
+                Some(commit) => format!("Version {version} ({commit})"),
+                None => format!("Version {version}"),
             };
-            let message: SharedString = format!("{release_channel_name} {version} {debug}").into();
-            let commit = AppCommitSha::try_global(cx)
-                .map(|sha| sha.full())
-                .filter(|commit| !commit.is_empty())
-                .map(SharedString::from);
-
             Self {
                 focus_handle: cx.focus_handle(),
-                ok_entry: NavigableEntry::focusable(cx),
-                copy_entry: NavigableEntry::focusable(cx),
                 app_icon: about_window_icon(release_channel),
-                message,
-                commit,
-                full_version,
+                name: release_channel.display_name().into(),
+                details: details.into(),
+                copied: false,
             }
         }
 
-        fn copy_details(&self, window: &mut Window, cx: &mut Context<Self>) {
-            let content = match self.commit.as_ref() {
-                Some(commit) => {
-                    format!(
-                        "{}\nCommit: {}\nVersion: {}",
-                        self.message, commit, self.full_version
-                    )
-                }
-                None => format!("{}\nVersion: {}", self.message, self.full_version),
-            };
+        fn copy_details(&mut self, cx: &mut Context<Self>) {
+            let content = format!("{} {}", self.name, AppVersion::global(cx));
             cx.write_to_clipboard(ClipboardItem::new_string(content));
-            window.remove_window();
+            self.copied = true;
+            cx.notify();
         }
     }
 
     impl Render for AboutWindow {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let ok_is_focused = self.ok_entry.focus_handle.contains_focused(window, cx);
-            let copy_is_focused = self.copy_entry.focus_handle.contains_focused(window, cx);
-
-            Navigable::new(
-                v_flex()
-                    .id("about-window")
-                    .track_focus(&self.focus_handle)
-                    .on_action(cx.listener(|_, _: &menu::Cancel, window, _cx| {
-                        window.remove_window();
-                    }))
-                    .min_w_0()
-                    .size_full()
-                    .bg(cx.theme().colors().editor_background)
-                    .text_color(cx.theme().colors().text)
-                    .p_4()
-                    .when(cfg!(target_os = "macos"), |this| this.pt_10())
-                    .gap_4()
-                    .text_center()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(img(self.app_icon.clone()).size_16().flex_none())
-                            .child(Headline::new(self.message.clone()))
-                            .when_some(self.commit.clone(), |this, commit| {
-                                this.child(
-                                    Label::new("Commit")
-                                        .color(Color::Muted)
-                                        .size(LabelSize::XSmall),
-                                )
-                                .child(Label::new(commit).size(LabelSize::Small))
-                            })
-                            .child(
-                                Label::new("Version")
-                                    .color(Color::Muted)
-                                    .size(LabelSize::XSmall),
-                            )
-                            .child(Label::new(self.full_version.clone()).size(LabelSize::Small)),
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .id("about-window")
+                .key_context("menu")
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|_, _: &menu::Cancel, window, _| window.remove_window()))
+                .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.copy_details(cx)))
+                .size_full()
+                .bg(cx.theme().colors().editor_background)
+                .text_color(cx.theme().colors().text)
+                .items_center()
+                .justify_center()
+                .when(cfg!(target_os = "macos"), |this| this.pt_4())
+                .gap_4()
+                .child(img(self.app_icon.clone()).size_16().flex_none())
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(Headline::new(self.name.clone()).size(HeadlineSize::Small))
+                        .child(
+                            Label::new(self.details.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+                .child(
+                    Button::new(
+                        "copy-version",
+                        if self.copied {
+                            "Copied"
+                        } else {
+                            "Copy Version"
+                        },
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .track_focus(&self.ok_entry.focus_handle)
-                                    .on_action(cx.listener(|_, _: &menu::Confirm, window, _cx| {
-                                        window.remove_window();
-                                    }))
-                                    .child(
-                                        Button::new("ok", "OK")
-                                            .full_width()
-                                            .style(ButtonStyle::OutlinedGhost)
-                                            .toggle_state(ok_is_focused)
-                                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                                            .on_click(cx.listener(|_, _, window, _cx| {
-                                                window.remove_window();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .track_focus(&self.copy_entry.focus_handle)
-                                    .on_action(cx.listener(
-                                        |this, _: &menu::Confirm, window, cx| {
-                                            this.copy_details(window, cx);
-                                        },
-                                    ))
-                                    .child(
-                                        Button::new("copy", "Copy")
-                                            .full_width()
-                                            .style(ButtonStyle::Tinted(TintColor::Accent))
-                                            .toggle_state(copy_is_focused)
-                                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                                            .on_click(cx.listener(|this, _event, window, cx| {
-                                                this.copy_details(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .into_any_element(),
-            )
-            .entry(self.ok_entry.clone())
-            .entry(self.copy_entry.clone())
+                    .style(ButtonStyle::Outlined)
+                    .label_size(LabelSize::Small)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_details(cx))),
+                )
         }
     }
 
     impl Focusable for AboutWindow {
         fn focus_handle(&self, _cx: &App) -> FocusHandle {
-            self.ok_entry.focus_handle.clone()
+            self.focus_handle.clone()
         }
     }
 
@@ -1402,7 +1326,7 @@ fn open_about_window(cx: &mut App) {
         existing
             .update(cx, |about_window, window, cx| {
                 window.activate_window();
-                about_window.ok_entry.focus_handle.focus(window, cx);
+                about_window.focus_handle.focus(window, cx);
             })
             .log_err();
         return;
@@ -1413,8 +1337,8 @@ fn open_about_window(cx: &mut App) {
     cx.set_global(PendingAboutWindow);
 
     let window_size = Size {
-        width: px(440.),
-        height: px(300.),
+        width: px(320.),
+        height: px(260.),
     };
     let display_id = cx.active_display().map(|display| display.id());
 
@@ -1429,13 +1353,13 @@ fn open_about_window(cx: &mut App) {
             display_id,
             is_resizable: false,
             is_minimizable: false,
-            kind: WindowKind::Floating,
+            kind: WindowKind::Normal,
             app_id: Some(ReleaseChannel::global(cx).app_id().to_owned()),
             ..Default::default()
         },
         |window, cx| {
             let about_window = cx.new(AboutWindow::new);
-            let focus_handle = about_window.read(cx).ok_entry.focus_handle.clone();
+            let focus_handle = about_window.focus_handle(cx);
             window.activate_window();
             focus_handle.focus(window, cx);
             about_window
@@ -1937,8 +1861,8 @@ pub fn load_default_keymap(cx: &mut App) {
 
 /// Populates a freshly opened window according to the `on_new_window` setting.
 ///
-/// For `EmptyTab` this opens an empty buffer. For `Launchpad` the window is left
-/// without any items so the pane falls back to displaying the Launchpad.
+/// For `EmptyTab` this opens an empty buffer. For `StartPage` the window is left
+/// without any items, so the pane shows the start page.
 fn initialize_new_window(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -2710,7 +2634,7 @@ mod tests {
         multi_workspace_1
             .update(cx, |multi_workspace, _window, cx| {
                 assert_eq!(multi_workspace.workspaces().count(), 2);
-                assert!(multi_workspace.sidebar_open());
+                assert!(multi_workspace.keeps_workspaces());
                 let workspace = multi_workspace.workspace().read(cx);
                 assert_eq!(
                     workspace
@@ -3228,7 +3152,7 @@ mod tests {
     async fn test_new_window_initial_items(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         for on_new_window in [
-            settings::OnNewWindow::Launchpad,
+            settings::OnNewWindow::StartPage,
             settings::OnNewWindow::Readme,
             settings::OnNewWindow::EmptyTab,
         ] {
@@ -3466,7 +3390,7 @@ mod tests {
     async fn test_open_paths_readme_after_restoration(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         for restore_item in [false, true] {
-            set_on_new_window(Some(settings::OnNewWindow::Launchpad), cx);
+            set_on_new_window(Some(settings::OnNewWindow::StartPage), cx);
             let root = Path::new(path!("/root")).join(format!("restore-{restore_item}"));
             app_state
                 .fs
@@ -5258,6 +5182,7 @@ mod tests {
             let expected_namespaces = vec![
                 "action",
                 "activity_indicator",
+                "agent_manager",
                 "agent_panel",
                 "app_menu",
                 "branch_picker",
@@ -5315,7 +5240,6 @@ mod tests {
                 "task",
                 "terminal",
                 "terminal_panel",
-                "text_finder",
                 "theme",
                 "toast",
                 "toolchain",
@@ -5809,7 +5733,7 @@ mod tests {
         });
         window
             .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.open_sidebar(cx);
+                multi_workspace.keep_workspaces(cx);
             })
             .unwrap();
 
@@ -6081,7 +6005,7 @@ mod tests {
         });
         window1
             .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.open_sidebar(cx);
+                multi_workspace.keep_workspaces(cx);
             })
             .unwrap();
 
@@ -6111,7 +6035,7 @@ mod tests {
         });
         window2
             .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.open_sidebar(cx);
+                multi_workspace.keep_workspaces(cx);
             })
             .unwrap();
 
@@ -6367,7 +6291,7 @@ mod tests {
         });
         window
             .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.open_sidebar(cx);
+                multi_workspace.keep_workspaces(cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -6514,7 +6438,7 @@ mod tests {
 
         window_a
             .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.open_sidebar(cx);
+                multi_workspace.keep_workspaces(cx);
             })
             .unwrap();
 
@@ -6546,7 +6470,7 @@ mod tests {
 
         window_b
             .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.open_sidebar(cx);
+                multi_workspace.keep_workspaces(cx);
             })
             .unwrap();
 
@@ -6709,7 +6633,7 @@ mod tests {
 
         window
             .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.open_sidebar(cx);
+                multi_workspace.keep_workspaces(cx);
             })
             .unwrap();
 
@@ -6974,7 +6898,9 @@ mod tests {
             .await
             .expect("failed to open workspace");
 
-        window.update(cx, |mw, _, cx| mw.open_sidebar(cx)).unwrap();
+        window
+            .update(cx, |mw, _, cx| mw.keep_workspaces(cx))
+            .unwrap();
 
         window
             .update(cx, |mw, window, cx| {
@@ -7110,7 +7036,9 @@ mod tests {
             .await
             .unwrap();
 
-        window.update(cx, |mw, _, cx| mw.open_sidebar(cx)).unwrap();
+        window
+            .update(cx, |mw, _, cx| mw.keep_workspaces(cx))
+            .unwrap();
         cx.background_executor.run_until_parked();
 
         let project_key = ProjectGroupKey::new(None, PathList::new(&[path!("/my-project")]));

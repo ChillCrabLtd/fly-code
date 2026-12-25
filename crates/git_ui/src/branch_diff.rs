@@ -1,15 +1,14 @@
 use crate::{
     branch_picker,
     diff_multibuffer::DiffMultibuffer,
-    git_panel::GitStatusEntry,
-    project_diff::{self, CompareWithBranch, DeployBranchDiff, ProjectDiff},
+    git_panel::{GitStatusEntry, show_local_changes},
 };
 use anyhow::{Context as _, Result, anyhow};
 use editor::{Addon, Editor, EditorEvent, HiddenDiffHunkRenderer, SplittableEditor};
 use git::status::FileStatus;
 use gpui::{
-    App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render, SharedString,
-    Subscription, Task, WeakEntity,
+    Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
+    SharedString, Subscription, Task, WeakEntity, actions,
 };
 use language::{BufferId, Capability};
 use project::{
@@ -19,12 +18,15 @@ use project::{
         diff_buffer_list::{self, DiffBase},
     },
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
 use settings::GitDiffBaseSetting;
 use std::{
     any::{Any, TypeId},
     sync::Arc,
 };
-use ui::{DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
+use util::ResultExt as _;
 use workspace::{
     ItemHandle, ItemNavHistory, SerializableItem, ToolbarItemEvent, ToolbarItemLocation,
     ToolbarItemView, Workspace,
@@ -32,6 +34,22 @@ use workspace::{
     notifications::NotifyTaskExt,
     searchable::SearchableItemHandle,
 };
+
+const MAX_SUBJECT_LENGTH: usize = 60;
+
+actions!(
+    git,
+    [
+        /// Compare with a specific branch
+        CompareWithBranch,
+    ]
+);
+
+/// Shows the diff between the working directory and your default
+/// branch (typically main or master).
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = git, name = "DiffBranch")]
+pub(crate) struct DeployBranchDiff;
 
 /// The workspace item for a branch (merge-base) diff: "Changes since {branch}".
 /// It wraps a single [`DiffMultibuffer`] over [`DiffBase::Merge`] and delegates
@@ -96,7 +114,7 @@ impl BranchDiff {
                 workspace.update_in(cx, |workspace, window, cx| {
                     let git_store = project.read(cx).git_store().clone();
                     let Some(base_ref) = base_ref else {
-                        ProjectDiff::deploy_at(workspace, None, window, cx);
+                        show_local_changes(workspace, window, cx);
                         return;
                     };
                     let branch_diff =
@@ -347,10 +365,6 @@ impl BranchDiff {
         self.diff.read(cx).repo(cx)
     }
 
-    pub(crate) fn branch_diff_list(&self, cx: &App) -> Entity<diff_buffer_list::DiffBufferList> {
-        self.diff.read(cx).branch_diff().clone()
-    }
-
     pub(crate) fn move_to_entry(
         &mut self,
         entry: GitStatusEntry,
@@ -359,10 +373,6 @@ impl BranchDiff {
     ) {
         self.diff
             .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
-    }
-
-    pub(crate) fn autoscroll(&self, cx: &mut Context<Self>) {
-        self.diff.update(cx, |diff, cx| diff.autoscroll(cx));
     }
 
     fn set_merge_base(&mut self, base_ref: SharedString, cx: &mut Context<Self>) {
@@ -597,7 +607,7 @@ impl SerializableItem for BranchDiff {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
-        let db = project_diff::persistence::ProjectDiffDb::global(cx);
+        let db = persistence::ProjectDiffDb::global(cx);
         window.spawn(cx, async move |cx| {
             let diff_base = db.get_project_diff_base(item_id, workspace_id)?;
             let DiffBase::Merge { base_ref } = diff_base else {
@@ -624,7 +634,7 @@ impl SerializableItem for BranchDiff {
             return None;
         };
         let diff_base = DiffBase::Merge { base_ref };
-        let db = project_diff::persistence::ProjectDiffDb::global(cx);
+        let db = persistence::ProjectDiffDb::global(cx);
         Some(cx.background_spawn(async move {
             db.save_project_diff_base(item_id, workspace_id, diff_base)
                 .await
@@ -707,6 +717,7 @@ impl Render for BranchDiffToolbar {
                 .display_diff_for_repo(repository.read(cx).id)
                 .is_some_and(|display_diff| display_diff.entity_id() == buffers.entity_id())
         });
+        let merge_base_menu = render_merge_base_menu(&base_ref, &buffers, cx);
         let view_for_picker = branch_diff.downgrade();
         let is_multibuffer_empty = branch_diff
             .read(cx)
@@ -781,14 +792,159 @@ impl Render for BranchDiffToolbar {
                         ))
                     })
                     .trigger_with_tooltip(
-                        Button::new("branch-diff-base-branch", base_ref_label).end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        ),
+                        Button::new("branch-diff-base-branch", base_ref_label)
+                            .label_size(LabelSize::Small)
+                            .end_icon(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
                         Tooltip::text("Select Base Branch"),
                     ),
             )
+            .children(merge_base_menu)
+    }
+}
+
+/// Offers the commits from which the branches have diverged. There is nothing to choose unless
+/// they were merged into each other.
+fn render_merge_base_menu(
+    base_ref: &SharedString,
+    files: &Entity<diff_buffer_list::DiffBufferList>,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let merge_bases = files.read(cx).merge_bases().to_vec();
+    if merge_bases.len() < 2 {
+        return None;
+    }
+    let shown = files.read(cx).merge_base()?.commit;
+    let count = merge_bases.len();
+    let files = files.downgrade();
+    Some(
+        PopoverMenu::new("branch-diff-merge-base-menu")
+            .menu(move |window, cx| {
+                let (merge_bases, files) = (merge_bases.clone(), files.clone());
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    let menu = menu.header("Compare Since");
+                    merge_bases.into_iter().fold(menu, |menu, base| {
+                        let files = files.clone();
+                        let subject =
+                            util::truncate_and_trailoff(&base.subject, MAX_SUBJECT_LENGTH);
+                        menu.toggleable_entry(
+                            format!("{}  {subject}", base.commit.display_short()),
+                            base.commit == shown,
+                            IconPosition::Start,
+                            None,
+                            move |_, cx| {
+                                files
+                                    .update(cx, |files, cx| files.pick_merge_base(base.commit, cx))
+                                    .log_err();
+                            },
+                        )
+                    })
+                }))
+            })
+            .trigger_with_tooltip(
+                Button::new(
+                    "branch-diff-merge-base",
+                    format!("Since {}", shown.display_short()),
+                )
+                .label_size(LabelSize::Small)
+                .end_icon(
+                    Icon::new(IconName::ChevronDown)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                ),
+                Tooltip::text(format!(
+                    "This branch and “{base_ref}” were merged into each other and have {count} \
+                     commits in common. Choose the one to compare with."
+                )),
+            ),
+    )
+}
+
+mod persistence {
+
+    use anyhow::Context as _;
+    use db::{
+        sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
+        sqlez_macros::sql,
+    };
+    use project::git_store::diff_buffer_list::DiffBase;
+    use workspace::{ItemId, WorkspaceDb, WorkspaceId};
+
+    pub struct ProjectDiffDb(ThreadSafeConnection);
+
+    impl Domain for ProjectDiffDb {
+        const NAME: &str = stringify!(ProjectDiffDb);
+
+        const MIGRATIONS: &[&str] = &[
+            sql!(
+                CREATE TABLE project_diffs(
+                    workspace_id INTEGER,
+                    item_id INTEGER UNIQUE,
+
+                    diff_base TEXT,
+
+                    PRIMARY KEY(workspace_id, item_id),
+                    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                    ON DELETE CASCADE
+                ) STRICT;
+            ),
+            r#"
+                UPDATE items SET kind = 'BranchDiff'
+                WHERE kind = 'ProjectDiff' AND EXISTS (
+                    SELECT 1 FROM project_diffs
+                    WHERE project_diffs.item_id = items.item_id
+                    AND project_diffs.workspace_id = items.workspace_id
+                    AND project_diffs.diff_base LIKE '{"Merge"%'
+                );
+            "#,
+        ];
+    }
+
+    db::static_connection!(ProjectDiffDb, [WorkspaceDb]);
+
+    impl ProjectDiffDb {
+        pub async fn save_project_diff_base(
+            &self,
+            item_id: ItemId,
+            workspace_id: WorkspaceId,
+            diff_base: DiffBase,
+        ) -> anyhow::Result<()> {
+            self.write(move |connection| {
+                let sql_stmt = sql!(
+                    INSERT OR REPLACE INTO project_diffs(item_id, workspace_id, diff_base) VALUES (?, ?, ?)
+                );
+                let diff_base_str = serde_json::to_string(&diff_base)?;
+                let mut query = connection.exec_bound::<(ItemId, WorkspaceId, String)>(sql_stmt)?;
+                query((item_id, workspace_id, diff_base_str)).context(format!(
+                    "exec_bound failed to execute or parse for: {}",
+                    sql_stmt
+                ))
+            })
+            .await
+        }
+
+        pub fn get_project_diff_base(
+            &self,
+            item_id: ItemId,
+            workspace_id: WorkspaceId,
+        ) -> anyhow::Result<DiffBase> {
+            let sql_stmt =
+                sql!(SELECT diff_base FROM project_diffs WHERE item_id =  ?AND workspace_id =  ?);
+            let diff_base_str = self.select_row_bound::<(ItemId, WorkspaceId), String>(sql_stmt)?(
+                (item_id, workspace_id),
+            )
+            .context(::std::format!(
+                "Error in get_diff_base, select_row_bound failed to execute or parse for: {}",
+                sql_stmt
+            ))?;
+            let Some(diff_base_str) = diff_base_str else {
+                return Ok(DiffBase::Head);
+            };
+            serde_json::from_str(&diff_base_str).context("deserializing diff base")
+        }
     }
 }
 
@@ -1148,5 +1304,62 @@ mod tests {
 
         assert_eq!(active_base_ref, "origin/main");
         assert_eq!(base_refs, vec!["origin/main", "topic"]);
+    }
+
+    #[test]
+    fn test_legacy_branch_diff_rows_migrate_to_their_own_kind() {
+        use db::sqlez::{
+            connection::Connection,
+            domain::{Domain as _, Migrator as _},
+        };
+
+        let connection = Connection::open_memory(Some(
+            "test_legacy_branch_diff_rows_migrate_to_their_own_kind",
+        ));
+        connection.exec("PRAGMA foreign_keys = OFF").unwrap()().unwrap();
+        workspace::WorkspaceDb::migrate(&connection).unwrap();
+        connection
+            .migrate(
+                persistence::ProjectDiffDb::NAME,
+                &persistence::ProjectDiffDb::MIGRATIONS[..1],
+                &mut |_, _, _| false,
+            )
+            .unwrap();
+
+        connection
+            .exec(
+                "INSERT INTO workspaces(workspace_id) VALUES (1);
+                INSERT INTO panes(pane_id, workspace_id, active) VALUES (1, 1, 1);
+                INSERT INTO items(item_id, workspace_id, pane_id, kind, position, active) VALUES
+                    (1, 1, 1, 'ProjectDiff', 0, 1),
+                    (2, 1, 1, 'ProjectDiff', 1, 0)",
+            )
+            .unwrap()()
+        .unwrap();
+        let head = serde_json::to_string(&DiffBase::Head).unwrap();
+        let merge = serde_json::to_string(&DiffBase::Merge {
+            base_ref: "main".into(),
+        })
+        .unwrap();
+        connection
+            .exec_bound::<(String, String)>(
+                "INSERT INTO project_diffs(workspace_id, item_id, diff_base) VALUES (1, 1, ?), (1, 2, ?)",
+            )
+            .unwrap()((head, merge))
+        .unwrap();
+
+        persistence::ProjectDiffDb::migrate(&connection).unwrap();
+
+        let kinds = connection
+            .select::<(i64, String)>("SELECT item_id, kind FROM items ORDER BY item_id")
+            .unwrap()()
+        .unwrap();
+        assert_eq!(
+            kinds,
+            [
+                (1, "ProjectDiff".to_string()),
+                (2, "BranchDiff".to_string())
+            ]
+        );
     }
 }

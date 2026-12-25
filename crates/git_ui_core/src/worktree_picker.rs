@@ -40,6 +40,7 @@ use workspace::{
 
 use crate::notifications::show_error_toast;
 use crate::worktree_labels::workspace_menu_worktree_labels;
+use crate::worktree_losses::{self, Answer};
 use crate::worktree_service::{
     RemoteBranchName, WorktreeCreateTarget, classify_worktrees, switch_worktree_paths,
     worktree_create_targets,
@@ -106,7 +107,11 @@ impl WorktreePicker {
 
         let project_worktree_paths = active_worktree_paths.clone();
 
-        let has_multiple_repositories = project_ref.repositories(cx).len() > 1;
+        let has_multiple_repositories =
+            crate::worktree_service::classify_worktrees(project_ref, cx)
+                .0
+                .len()
+                > 1;
         let path_style = project_ref.path_style(cx);
         let repository = project_ref.active_repository(cx);
         let repository_identity_path = repository.as_ref().map(|repository| {
@@ -1290,6 +1295,21 @@ impl WorktreePickerDelegate {
         cx.notify();
 
         cx.spawn_in(window, async move |picker, cx| {
+            let answer =
+                worktree_losses::ask_to_remove(&repo.downgrade(), path.clone(), &display_name, cx)
+                    .await;
+            let force = match answer {
+                Ok(Answer::Remove { needs_force }) => needs_force,
+                Ok(Answer::NotAsked) => force,
+                Ok(Answer::Cancel) | Err(_) => {
+                    picker.update_in(cx, |picker, _window, cx| {
+                        if picker.delegate.deleting_worktree_paths.remove(&path) {
+                            cx.notify();
+                        }
+                    })?;
+                    return answer.map(|_| ());
+                }
+            };
             let initial_result = match repo
                 .update(cx, |repo, _| repo.remove_worktree(path.clone(), force))
                 .await
@@ -2223,6 +2243,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                                         .min_w_0()
                                         .child(
                                             HighlightedLabel::new(first_line.to_owned(), positions)
+                                                .size(LabelSize::Small)
                                                 .truncate(),
                                         )
                                         .child(
@@ -2491,6 +2512,7 @@ impl PickerDelegate for WorktreePickerDelegate {
             .border_color(cx.theme().colors().border_variant)
             .child(
                 Button::new("configure-worktree-tasks", "Automate Setup")
+                    .label_size(LabelSize::Small)
                     .key_binding(
                         KeyBinding::for_action_in(&OpenWorktreeSetupTasks, &focus_handle, cx)
                             .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -2505,6 +2527,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                 footer
                     .child(
                         Button::new("create-worktree", "Create")
+                            .label_size(LabelSize::Small)
                             .key_binding(
                                 KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
                                     .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -2524,6 +2547,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                             .when(is_deleting, |this| {
                                 this.child(
                                     Button::new("delete-worktree", "Deleting…")
+                                        .label_size(LabelSize::Small)
                                         .loading(true)
                                         .disabled(true),
                                 )
@@ -2532,6 +2556,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                                 let focus_handle = focus_handle.clone();
                                 this.child(
                                     Button::new("delete-worktree", "Delete")
+                                        .label_size(LabelSize::Small)
                                         .key_binding(
                                             KeyBinding::for_action_in(
                                                 &DeleteWorktree,
@@ -2549,6 +2574,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                                 let focus_handle = focus_handle.clone();
                                 this.child(
                                     Button::new("open-in-new-window", "Open in New Window")
+                                        .label_size(LabelSize::Small)
                                         .key_binding(
                                             KeyBinding::for_action_in(
                                                 &menu::SecondaryConfirm,
@@ -2568,6 +2594,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                             .when(!is_deleting, |this| {
                                 this.child(
                                     Button::new("open-worktree", "Open")
+                                        .label_size(LabelSize::Small)
                                         .key_binding(
                                             KeyBinding::for_action_in(
                                                 &menu::Confirm,
@@ -2616,7 +2643,11 @@ fn render_workspace_row(
                     v_flex()
                         .w_full()
                         .min_w_0()
-                        .child(HighlightedLabel::new(name, positions).truncate())
+                        .child(
+                            HighlightedLabel::new(name, positions)
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        )
                         .child(
                             h_flex()
                                 .w_full()
@@ -2675,7 +2706,11 @@ fn create_new_list_item(
                         })
                         .size(IconSize::Small),
                 )
-                .child(Label::new(label).when(is_disabled, |this| this.color(Color::Disabled))),
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .when(is_disabled, |this| this.color(Color::Disabled)),
+                ),
         )
         .when_some(disabled_tooltip, |this, reason| {
             this.tooltip(Tooltip::text(reason))

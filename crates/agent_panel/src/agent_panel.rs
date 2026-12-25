@@ -1,39 +1,85 @@
 //! The panel in the right dock where the user works with agents over the Agent Client Protocol.
 //!
-//! [`connections`] runs the agents, and each open session is a [`thread_view::ThreadView`].
+//! [`connections`] runs the agents, and each open session is a [`thread_view::ThreadView`]. Other
+//! parts of the app hand over files and text as [`workspace::agent_context`] describes.
 
+mod attachments;
+mod attention;
+mod changes;
+mod choose_agent;
+mod comments;
 mod composer;
 mod connections;
+mod context;
+mod context_button;
+mod follow;
+mod mentions;
+mod new_worktree;
+mod notices;
+mod overlap;
+mod permission;
+mod plan;
+mod prose;
+mod protocol_log;
+mod question;
+mod queue;
+mod registry;
+mod replace;
+mod restore;
+mod review;
+mod review_bar;
+mod rows;
+mod session_menu;
+mod session_options;
+mod snapshots;
+mod status;
 mod thread_view;
+mod tool_call;
 mod transcript;
+mod tray;
+mod welcome;
+mod worktree_bar;
+
+pub use review::ReviewToolbar;
 
 use acp_thread::AgentSessionInfo;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
+use attention::SessionState;
+use collections::HashMap;
+use composer::{Composer, Draft, action_button, render_composer};
 use connections::{AgentConnections, ConnectionsEvent, SignInMethod, StartError};
 use db::kvp::KeyValueStore;
 use gpui::{
-    Action, Anchor, AnyElement, App, AsyncWindowContext, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, Pixels, SharedString, Subscription, Task, TextAlign, WeakEntity,
-    Window, actions, px,
+    Action, Anchor, AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, MouseButton, Pixels, SharedString, Subscription, Task, TextAlign,
+    WeakEntity, Window, actions, px,
 };
-use project::{AgentId, Project};
+use project::{
+    AgentId, Project,
+    trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
+};
+use registry::SessionRegistry;
+use session_menu::SessionMenu;
 use settings::{IntoGpui as _, RegisterSetting, Settings};
-use thread_view::{ThreadView, ThreadViewEvent};
+use snapshots::Snapshots;
+use status::AgentStatus;
+use std::rc::Rc;
+use thread_view::{ThreadView, ThreadViewEvent, ThreadViewParams};
 use ui::{
-    CommonAnimationExt as _, ContextMenu, ContextMenuEntry, PopoverMenu, PopoverMenuHandle,
-    TintColor, Tooltip, prelude::*,
+    CommonAnimationExt as _, ContextMenu, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip,
+    prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{
     HideStatusItem, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
 };
+use worktree_bar::WorktreeBar;
 
 const PANEL_KEY: &str = "AgentPanel";
 const LAST_AGENT_KEY: &str = "agent_panel_last_agent";
-/// How many earlier sessions the history menu lists.
-const MAX_PAST_SESSIONS: usize = 30;
+const PLACEHOLDER: &str = "Ask, @ files, / commands";
 
 actions!(
     agent_panel,
@@ -42,6 +88,10 @@ actions!(
         ToggleFocus,
         /// Starts a new session with the current agent.
         NewSession,
+        /// Starts a new session in a new worktree of the repository, in its own window.
+        NewWorktreeSession,
+        /// Lists all sessions, to go to one, stop it or give it another name.
+        OpenSessions,
         /// Sends the message in the composer.
         SendMessage,
         /// Stops the agent's current turn.
@@ -50,10 +100,39 @@ actions!(
         AllowPermission,
         /// Rejects what the agent asks permission for.
         RejectPermission,
+        /// Brings the last message back into the empty composer, or the one before it.
+        RecallPreviousMessage,
+        /// Goes on to the message after the one that was brought back.
+        RecallNextMessage,
+        /// Shows in the editor what the agent reads and edits, or stops that.
+        ToggleFollow,
+        /// Opens the files that the agent has changed.
+        ReviewChanges,
+        /// Keeps the change under the cursor.
+        KeepChange,
+        /// Undoes the change under the cursor.
+        UndoChange,
+        /// Keeps everything that the agent has changed.
+        KeepAllChanges,
+        /// Undoes everything that the agent has changed.
+        UndoAllChanges,
+        /// Writes a comment on the selected lines for the agent.
+        CommentOnChange,
+        /// Sends the comments on the changes to the agent.
+        SendComments,
+        /// Goes to the next choice in a question of the agent.
+        NextChoice,
+        /// Goes to the previous choice in a question of the agent.
+        PreviousChoice,
+        /// Selects the choice in a question of the agent, or removes it.
+        ToggleChoice,
     ]
 );
 
 pub fn init(cx: &mut App) {
+    context::init(cx);
+    attention::init(cx);
+    follow::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<AgentPanel>(window, cx);
@@ -61,6 +140,15 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &NewSession, window, cx| {
             if let Some(panel) = workspace.focus_panel::<AgentPanel>(window, cx) {
                 panel.update(cx, |panel, cx| panel.new_session(window, cx));
+            }
+        });
+        new_worktree::register(workspace);
+        workspace.register_action(|workspace, _: &OpenSessions, window, cx| {
+            if let Some(panel) = workspace.focus_panel::<AgentPanel>(window, cx) {
+                let menu = panel.read(cx).history_menu.clone();
+                window.on_next_frame(move |window, cx| {
+                    window.defer(cx, move |window, cx| menu.show(window, cx))
+                });
             }
         });
     })
@@ -87,15 +175,32 @@ pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     focus_handle: FocusHandle,
+    /// The first agent of the list that is shown while none was chosen.
+    choice_focus_handle: FocusHandle,
     connections: Entity<AgentConnections>,
-    /// The agent that new sessions use.
+    /// The agent that new sessions use. The user has picked it, now or earlier.
     agent: Option<AgentId>,
+    /// The agent that the user picked last, even if it is not configured at the moment.
+    last_agent: Option<AgentId>,
     /// Every open session, oldest first.
     threads: Vec<Entity<ThreadView>>,
+    /// How the last turn ended in the sessions that the user has not looked at since.
+    unseen: HashMap<EntityId, SessionState>,
     view: View,
+    /// What the user writes while no session is open. The next session takes it over.
+    draft: Option<Entity<Composer>>,
+    /// Messages that waited in the session that the next one replaces.
+    queue: Vec<Draft>,
+    snapshots: Rc<Snapshots>,
+    /// Whether the draft is sent as soon as the agent has started.
+    sends_draft: bool,
     start_task: Option<Task<()>>,
     is_active: bool,
-    history_menu: PopoverMenuHandle<ContextMenu>,
+    history_menu: PopoverMenuHandle<SessionMenu>,
+    /// What the panels of all windows report about their sessions.
+    registry: Entity<SessionRegistry>,
+    report_task: Option<Task<()>>,
+    worktree_bar: Entity<WorktreeBar>,
     _thread_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -104,7 +209,10 @@ pub struct AgentPanel {
 enum View {
     /// Nothing was started yet, because the panel was not shown or something is missing.
     Idle,
-    Starting(SharedString),
+    Starting {
+        status: SharedString,
+        is_new: bool,
+    },
     SignIn(SignIn),
     Failed(SharedString),
     Thread(Entity<ThreadView>),
@@ -126,8 +234,13 @@ impl AgentPanel {
     ) -> Result<Entity<Self>> {
         workspace.update_in(&mut cx, |workspace, window, cx| {
             let project = workspace.project().clone();
-            let workspace = cx.weak_entity();
-            cx.new(|cx| Self::new(workspace, project, window, cx))
+            let this = cx.weak_entity();
+            let panel = cx.new(|cx| Self::new(this, project, window, cx));
+            let status = cx.new(|cx| AgentStatus::new(&panel, cx));
+            workspace.status_bar().update(cx, |status_bar, cx| {
+                status_bar.add_right_item(status, window, cx)
+            });
+            panel
         })
     }
 
@@ -139,9 +252,13 @@ impl AgentPanel {
     ) -> Self {
         let connections =
             cx.new(|cx| AgentConnections::new(workspace.clone(), project.clone(), window, cx));
-        let subscriptions = vec![
+        let focus_handle = cx.focus_handle();
+        let registry = SessionRegistry::global(cx);
+        let mut subscriptions = vec![
+            cx.on_focus(&focus_handle, window, Self::focus_composer),
             cx.subscribe_in(&connections, window, Self::handle_connections_event),
             cx.observe(&connections, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, Self::mark_seen),
             cx.subscribe_in(&project, window, |this, _, event, window, cx| {
                 if matches!(
                     event,
@@ -152,22 +269,51 @@ impl AgentPanel {
                 }
             }),
         ];
-        let agent = KeyValueStore::global(cx)
+        if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
+            subscriptions.push(cx.subscribe_in(
+                &trusted_worktrees,
+                window,
+                |this, _, event, window, cx| {
+                    if matches!(event, TrustedWorktreesEvent::Trusted(..)) {
+                        this.validate_agent(cx);
+                        this.start_if_idle(window, cx);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        subscriptions.extend(Self::join_registry(&registry, cx));
+        let worktree_bar = {
+            let (panel, workspace, project) =
+                (cx.weak_entity(), workspace.clone(), project.clone());
+            cx.new(|cx| WorktreeBar::new(panel, workspace, project, cx))
+        };
+        let last_agent = KeyValueStore::global(cx)
             .read_kvp(LAST_AGENT_KEY)
             .log_err()
             .flatten()
             .map(AgentId::new);
         let mut this = Self {
+            snapshots: Rc::new(Snapshots::new(project.clone())),
             workspace,
             project,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
+            choice_focus_handle: cx.focus_handle(),
             connections,
-            agent,
+            agent: None,
+            last_agent,
             threads: Vec::new(),
+            unseen: HashMap::default(),
             view: View::Idle,
+            draft: None,
+            queue: Vec::new(),
+            sends_draft: false,
             start_task: None,
             is_active: false,
             history_menu: PopoverMenuHandle::default(),
+            registry,
+            report_task: None,
+            worktree_bar,
             _thread_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
         };
@@ -175,16 +321,36 @@ impl AgentPanel {
         this
     }
 
-    /// Falls back to the first configured agent when the chosen one is not configured.
-    fn validate_agent(&mut self, cx: &App) {
-        let agents = self.connections.read(cx).agents(cx);
-        if self
-            .agent
-            .as_ref()
-            .is_none_or(|agent| !agents.contains(agent))
-        {
-            self.agent = agents.into_iter().next();
+    /// Writing is what the panel is for, so a click next to anything else leads to the composer.
+    fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus_handle = self.activation_focus_handle(cx);
+        if focus_handle != self.focus_handle {
+            focus_handle.focus(window, cx);
         }
+    }
+
+    /// Uses the agent that the user picked last, if it is configured. No other agent is started
+    /// in its place.
+    fn validate_agent(&mut self, cx: &App) {
+        if matches!(self.view, View::Thread(_)) {
+            return;
+        }
+        let agents = self.connections.read(cx).agents(cx);
+        let is_configured = |agent: &AgentId| agents.contains(agent);
+        self.agent = self
+            .agent
+            .take()
+            .filter(is_configured)
+            .or_else(|| self.last_agent.clone().filter(is_configured));
+    }
+
+    /// Whether the dock shows the panel. A closed dock also has an active panel.
+    fn is_in_open_dock(&self, cx: &Context<Self>) -> bool {
+        self.workspace.upgrade().is_some_and(|workspace| {
+            let dock = workspace.read(cx).right_dock().read(cx);
+            dock.visible_panel()
+                .is_some_and(|panel| panel.panel_id() == cx.entity_id())
+        })
     }
 
     fn has_agents(&self, cx: &App) -> bool {
@@ -214,7 +380,7 @@ impl AgentPanel {
             }
             ConnectionsEvent::Status { agent, message } => {
                 if self.agent.as_ref() == Some(agent)
-                    && let View::Starting(status) = &mut self.view
+                    && let View::Starting { status, .. } = &mut self.view
                 {
                     *status = message.clone();
                 }
@@ -223,8 +389,20 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Starts the first session as soon as the panel is shown and nothing is missing.
+    /// Whether the user has not trusted a folder of the project. An agent follows the settings
+    /// that it finds there, and these can name programs.
+    fn is_restricted(&self, cx: &mut App) -> bool {
+        let worktree_store = self.project.read(cx).worktree_store();
+        !TrustedWorktrees::can_run_programs(&worktree_store, cx)
+    }
+
+    /// Starts the first session as soon as the panel is shown and nothing is missing. In a project
+    /// that is not trusted, the user has to choose the agent again.
     fn start_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active && matches!(self.view, View::Idle) && self.is_restricted(cx) {
+            self.agent = None;
+            cx.notify();
+        }
         if self.is_active
             && matches!(self.view, View::Idle)
             && self.agent.is_some()
@@ -243,15 +421,31 @@ impl AgentPanel {
         let Some(agent) = self.agent.clone() else {
             return;
         };
-        let name = self.connections.read(cx).agent_name(&agent, cx);
-        self.view = View::Starting(if past_session.is_some() {
-            "Opening the session…".into()
-        } else {
-            format!("Starting {name}…").into()
+        let already_open = past_session.as_ref().and_then(|session| {
+            self.threads.iter().find(|thread| {
+                let thread = thread.read(cx);
+                !thread.is_disconnected() && thread.session_id(cx) == session.session_id
+            })
         });
+        if let Some(thread) = already_open.cloned() {
+            self.show_thread(thread, window, cx);
+            return;
+        }
+        let name = self.connections.read(cx).agent_name(&agent, cx);
         let had_focus = self.focus_handle.contains_focused(window, cx);
+        let is_new = past_session.is_none();
+        self.view = View::Starting {
+            status: if is_new {
+                format!("Starting {name}…").into()
+            } else {
+                "Opening the session…".into()
+            },
+            is_new,
+        };
+        self.sends_draft = false;
+        let draft = self.draft(window, cx);
         if had_focus {
-            self.focus_handle.focus(window, cx);
+            draft.focus_handle(cx).focus(window, cx);
         }
         let session = self.connections.update(cx, |connections, cx| {
             connections.open_session(&agent, past_session, cx)
@@ -279,6 +473,72 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Opens a copy of a session that goes on separately. It knows the first `entry_count` entries,
+    /// or all of them.
+    fn fork_session(
+        &mut self,
+        source: Entity<ThreadView>,
+        entry_count: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = source.read(cx).agent().clone();
+        let thread = source.read(cx).thread.clone();
+        self.view = View::Starting {
+            status: "Forking the session…".into(),
+            is_new: false,
+        };
+        self.sends_draft = false;
+        let draft = self.draft(window, cx);
+        if self.focus_handle.contains_focused(window, cx) {
+            draft.focus_handle(cx).focus(window, cx);
+        }
+        let fork = self.connections.update(cx, |connections, cx| {
+            connections.fork_session(&agent, thread, entry_count, cx)
+        });
+        self.start_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = fork.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(thread) => this.add_thread(agent, thread, window, cx),
+                Err(error) => {
+                    let message = match error {
+                        StartError::Failed(message) => message,
+                        StartError::AuthRequired { message, .. } => {
+                            message.unwrap_or_else(|| "The agent asks to sign in first.".into())
+                        }
+                    };
+                    source.update(cx, |source, cx| {
+                        source.problem = Some(("The session was not forked".into(), message));
+                        cx.notify();
+                    });
+                    this.show_thread(source, window, cx);
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// The composer that the next session takes over.
+    fn draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Composer> {
+        if let Some(draft) = &self.draft {
+            return draft.clone();
+        }
+        let name = self
+            .agent
+            .as_ref()
+            .map(|agent| self.connections.read(cx).agent_name(agent, cx))
+            .unwrap_or_default();
+        let workspace = self.workspace.clone();
+        let draft = cx.new(|cx| {
+            let mut composer = Composer::new(name, workspace, window, cx);
+            composer.set_placeholder(PLACEHOLDER, window, cx);
+            composer
+        });
+        self.draft = Some(draft.clone());
+        draft
+    }
+
     fn add_thread(
         &mut self,
         agent: AgentId,
@@ -287,16 +547,31 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let name = self.connections.read(cx).agent_name(&agent, cx);
-        let workspace = self.workspace.clone();
-        let project = self.project.clone();
-        let view =
-            cx.new(|cx| ThreadView::new(agent, name, thread, workspace, project, window, cx));
+        let composer = self.draft(window, cx);
+        self.draft = None;
+        let params = ThreadViewParams {
+            agent,
+            agent_name: name,
+            thread,
+            connections: self.connections.clone(),
+            composer,
+            queue: std::mem::take(&mut self.queue),
+            snapshots: self.snapshots.clone(),
+            workspace: self.workspace.clone(),
+            project: self.project.clone(),
+        };
+        let view = cx.new(|cx| ThreadView::new(params, window, cx));
         self._thread_subscriptions
             .push(cx.subscribe_in(&view, window, Self::handle_thread_event));
         self._thread_subscriptions
             .push(cx.observe(&view, |_, _, cx| cx.notify()));
+        let thread = view.read(cx).thread.clone();
+        self.watch_session(&view, &thread, window, cx);
         self.threads.push(view.clone());
-        self.show_thread(view, window, cx);
+        self.show_thread(view.clone(), window, cx);
+        if std::mem::take(&mut self.sends_draft) {
+            view.update(cx, |view, cx| view.send_message(&SendMessage, window, cx));
+        }
     }
 
     fn show_thread(
@@ -311,6 +586,7 @@ impl AgentPanel {
             thread.focus_handle(cx).focus(window, cx);
         }
         self.view = View::Thread(thread);
+        self.mark_seen(window, cx);
         cx.notify();
     }
 
@@ -330,7 +606,8 @@ impl AgentPanel {
             ThreadViewEvent::Reconnect => {
                 let session = thread.read(cx).session_info(cx);
                 let can_reopen = thread.read(cx).can_reopen(cx);
-                self.forget_thread(thread);
+                self.keep_draft_of(thread, cx);
+                self.forget_thread(thread, cx);
                 self.agent = Some(agent);
                 self.open_session(can_reopen.then_some(session), window, cx);
             }
@@ -344,6 +621,20 @@ impl AgentPanel {
                 });
             }
             ThreadViewEvent::AuthRequired(StartError::Failed(_)) => {}
+            ThreadViewEvent::OpenSession(session) => {
+                if thread.read(cx).is_unused(cx) {
+                    self.keep_draft_of(thread, cx);
+                    self.forget_thread(thread, cx);
+                    thread.update(cx, |thread, cx| thread.close(cx));
+                }
+                self.open_session(Some(session.clone()), window, cx);
+            }
+            ThreadViewEvent::Fork { entry_count } => {
+                self.fork_session(thread.clone(), *entry_count, window, cx);
+            }
+            ThreadViewEvent::MoveToWorktree => {
+                self.ask_to_move_to_worktree(thread.clone(), window, cx);
+            }
             ThreadViewEvent::TurnEnded => {
                 self.connections.update(cx, |connections, cx| {
                     connections.refresh_past_sessions(&agent, cx)
@@ -373,9 +664,10 @@ impl AgentPanel {
             .detach_and_log_err(cx);
 
         let is_current = self.agent.as_ref() == Some(&agent);
-        if is_current && matches!(self.view, View::Thread(_) | View::Starting(_)) {
+        if is_current && matches!(self.view, View::Thread(_) | View::Starting { .. }) {
             return;
         }
+        self.last_agent = Some(agent.clone());
         self.agent = Some(agent.clone());
         let open_thread = self
             .threads
@@ -389,8 +681,15 @@ impl AgentPanel {
         }
     }
 
-    fn forget_thread(&mut self, thread: &Entity<ThreadView>) {
+    fn forget_thread(&mut self, thread: &Entity<ThreadView>, cx: &mut App) {
+        self.forget_attention(thread, cx);
         self.threads.retain(|open| open != thread);
+    }
+
+    /// Moves what the user has written in a session to the one that replaces it.
+    fn keep_draft_of(&mut self, thread: &Entity<ThreadView>, cx: &mut Context<Self>) {
+        self.draft = Some(thread.read(cx).composer.clone());
+        self.queue = thread.update(cx, |thread, _| std::mem::take(&mut thread.queue));
     }
 
     fn close_thread(
@@ -399,7 +698,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.forget_thread(&thread);
+        self.forget_thread(&thread, cx);
         thread.update(cx, |thread, cx| thread.close(cx));
         let is_shown = matches!(&self.view, View::Thread(shown) if *shown == thread);
         if is_shown {
@@ -467,7 +766,7 @@ impl AgentPanel {
         }
     }
 
-    fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.view {
             View::Thread(thread) => thread.read(cx).title(cx),
             _ => SharedString::default(),
@@ -496,7 +795,9 @@ impl AgentPanel {
                         .tooltip(Tooltip::text(title))
                     }),
             )
-            .children(self.render_history_button(window, cx))
+            .when(self.agent.is_some(), |this| {
+                this.child(self.render_history_button(cx))
+            })
             .when(self.agent.is_some() && self.has_project(cx), |this| {
                 this.child(
                     IconButton::new("new-session", IconName::Plus)
@@ -545,177 +846,54 @@ impl AgentPanel {
                             let icon = connections.agent_icon(&agent, cx);
                             let is_selected = selected.as_ref() == Some(&agent);
                             let this = this.clone();
-                            menu = menu.item(
-                                ContextMenuEntry::new(name)
-                                    .toggleable(IconPosition::End, is_selected)
-                                    .map(|entry| match icon {
-                                        Some(svg) => entry.custom_icon_svg(svg),
-                                        None => entry.icon(IconName::Sparkle),
-                                    })
-                                    .icon_color(Color::Muted)
-                                    .handler(move |window, cx| {
-                                        this.update(cx, |this, cx| {
-                                            this.focus_handle.focus(window, cx);
-                                            this.select_agent(agent.clone(), window, cx)
+                            menu = menu.custom_entry(
+                                move |_, _| {
+                                    let icon = match &icon {
+                                        Some(svg) => Icon::from_external_svg(svg.clone()),
+                                        None => Icon::new(IconName::Sparkle),
+                                    };
+                                    h_flex()
+                                        .min_w(rems_from_px(180_f32))
+                                        .w_full()
+                                        .gap_2()
+                                        .child(icon.size(IconSize::Small).color(Color::Muted))
+                                        .child(div().flex_1().child(Label::new(name.clone())))
+                                        .when(is_selected, |this| {
+                                            this.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(IconSize::Small)
+                                                    .color(Color::Accent),
+                                            )
                                         })
-                                        .ok();
-                                    }),
+                                        .into_any_element()
+                                },
+                                move |window, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        this.select_agent(agent.clone(), window, cx)
+                                    })
+                                    .ok();
+                                },
                             );
                         }
-                        menu.separator()
-                            .action("Add Agent…", Box::new(flycode_actions::AcpRegistry))
-                            .action(
-                                "Agent Settings",
-                                Box::new(flycode_actions::OpenSettingsAt {
-                                    path: "agent_servers".into(),
-                                    target: None,
-                                }),
-                            )
+                        menu = menu.separator();
+                        if let Some(agent) = selected {
+                            let this = this.clone();
+                            menu = menu.entry("Show Protocol Log", None, move |window, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.show_protocol_log(agent.clone(), window, cx)
+                                })
+                                .ok();
+                            });
+                        }
+                        menu.action("Manage Agents…", manage_agents())
                     }))
                 })
                 .into_any_element(),
         )
     }
 
-    /// The menu with the open sessions and, if the agent supports it, the earlier ones.
-    fn render_history_button(
-        &self,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let agent = self.agent.clone()?;
-        let has_history = self.connections.update(cx, |connections, cx| {
-            connections.supports_history(&agent, cx)
-        });
-        if !has_history && self.threads.len() < 2 {
-            return None;
-        }
-        let this = cx.weak_entity();
-        Some(
-            PopoverMenu::new("session-history")
-                .anchor(Anchor::TopRight)
-                .with_handle(self.history_menu.clone())
-                .trigger_with_tooltip(
-                    IconButton::new("session-history-trigger", IconName::HistoryRerun)
-                        .icon_size(IconSize::Small)
-                        .aria_label("Sessions"),
-                    Tooltip::text("Sessions"),
-                )
-                .menu(move |window, cx| {
-                    let panel = this.upgrade()?;
-                    Some(ContextMenu::build(window, cx, |menu, _, cx| {
-                        Self::build_history_menu(menu, &panel, cx)
-                    }))
-                }),
-        )
-    }
-
-    fn build_history_menu(mut menu: ContextMenu, panel: &Entity<Self>, cx: &App) -> ContextMenu {
-        let this = panel.read(cx);
-        let weak = panel.downgrade();
-        if !this.threads.is_empty() {
-            menu = menu.header("Open Sessions");
-        }
-        for thread in this.threads.iter().rev() {
-            let view = thread.read(cx);
-            let is_shown = matches!(&this.view, View::Thread(shown) if shown == thread);
-            let mut label = view.title(cx).to_string();
-            if view.pending_permissions(cx) > 0 {
-                label.push_str(" (needs approval)");
-            } else if view.is_running(cx) {
-                label.push_str(" (working)");
-            } else if is_shown {
-                label.push_str(" (current)");
-            }
-            let show = {
-                let (weak, thread) = (weak.clone(), thread.clone());
-                move |window: &mut Window, cx: &mut App| {
-                    weak.update(cx, |this, cx| {
-                        this.focus_handle.focus(window, cx);
-                        this.show_thread(thread.clone(), window, cx)
-                    })
-                    .ok();
-                }
-            };
-            let close = {
-                let (weak, thread) = (weak.clone(), thread.clone());
-                move |window: &mut Window, cx: &mut App| {
-                    weak.update(cx, |this, cx| {
-                        this.history_menu.hide(cx);
-                        this.close_thread(thread.clone(), window, cx)
-                    })
-                    .ok();
-                }
-            };
-            menu = menu.entry_with_end_slot_on_hover(
-                label,
-                None,
-                show,
-                IconName::Close,
-                "Close Session".into(),
-                close,
-            );
-        }
-
-        let Some(agent) = &this.agent else {
-            return menu;
-        };
-        let now = chrono::Utc::now();
-        let past_sessions = this
-            .connections
-            .read(cx)
-            .past_sessions(agent)
-            .iter()
-            .filter(|session| {
-                !this
-                    .threads
-                    .iter()
-                    .any(|thread| thread.read(cx).session_id(cx) == session.session_id)
-            })
-            .take(MAX_PAST_SESSIONS)
-            .cloned()
-            .collect::<Vec<_>>();
-        if past_sessions.is_empty() {
-            return menu;
-        }
-        menu = menu.header("Earlier Sessions");
-        for session in past_sessions {
-            let title = session
-                .title
-                .clone()
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or_else(|| "Untitled Session".into());
-            let age = session
-                .updated_at
-                .map(|updated_at| short_age(now.signed_duration_since(updated_at)));
-            let weak = weak.clone();
-            menu =
-                menu.custom_entry(
-                    move |_, _| {
-                        h_flex()
-                            .w_full()
-                            .max_w(rems_from_px(320_f32))
-                            .gap_4()
-                            .justify_between()
-                            .child(div().min_w_0().child(Label::new(title.clone()).truncate()))
-                            .children(age.clone().map(|age| {
-                                Label::new(age).size(LabelSize::Small).color(Color::Muted)
-                            }))
-                            .into_any_element()
-                    },
-                    move |window, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.focus_handle.focus(window, cx);
-                            this.open_session(Some(session.clone()), window, cx)
-                        })
-                        .ok();
-                    },
-                );
-        }
-        menu
-    }
-
-    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let View::Thread(thread) = &self.view {
             return thread.clone().into_any_element();
         }
@@ -729,9 +907,7 @@ impl AgentPanel {
                 Button::new("open-registry", "Browse Agents")
                     .style(ButtonStyle::Tinted(TintColor::Accent))
                     .size(ButtonSize::Medium)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(flycode_actions::AcpRegistry), cx)
-                    }),
+                    .on_click(|_, window, cx| window.dispatch_action(manage_agents(), cx)),
             )
             .into_any_element();
         }
@@ -742,7 +918,7 @@ impl AgentPanel {
                 None,
             )
             .child(
-                Button::new("open-project", "Open Project")
+                Button::new("open-project", "Open Folder…")
                     .style(ButtonStyle::Tinted(TintColor::Accent))
                     .size(ButtonSize::Medium)
                     .on_click(|_, window, cx| {
@@ -757,39 +933,132 @@ impl AgentPanel {
             .into_any_element();
         }
         match &self.view {
+            View::Idle if self.agent.is_none() => self.render_agent_choice(cx),
             View::Idle | View::Thread(_) => div().flex_1().into_any_element(),
-            View::Starting(status) => v_flex()
-                .flex_1()
-                .p_4()
-                .gap_2()
-                .items_center()
-                .justify_center()
-                .child(
-                    Icon::new(IconName::LoadCircle)
-                        .color(Color::Muted)
-                        .with_rotate_animation(2),
-                )
-                .child(
-                    div()
-                        .text_align(TextAlign::Center)
-                        .child(Label::new(status.clone()).color(Color::Muted)),
-                )
-                .into_any_element(),
+            View::Starting { status, is_new } => {
+                self.render_starting(status.clone(), *is_new, window, cx)
+            }
             View::Failed(message) => message_view(
-                Icon::new(IconName::Warning).color(Color::Warning),
+                Icon::new(IconName::Warning),
                 "The agent could not start",
                 Some(message.clone()),
             )
             .child(
-                Button::new("retry-start", "Try Again")
-                    .style(ButtonStyle::Outlined)
-                    .size(ButtonSize::Medium)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_session(None, window, cx);
-                    })),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("retry-start", "Try Again")
+                            .style(ButtonStyle::Outlined)
+                            .size(ButtonSize::Medium)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_session(None, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("show-start-log", "Show Log")
+                            .size(ButtonSize::Medium)
+                            .color(Color::Muted)
+                            .tooltip(Tooltip::text("Messages Between Fly Code and the Agent"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(agent) = this.agent.clone() {
+                                    this.show_protocol_log(agent, window, cx);
+                                }
+                            })),
+                    ),
             )
             .into_any_element(),
             View::SignIn(sign_in) => self.render_sign_in(sign_in, cx).into_any_element(),
+        }
+    }
+
+    /// The panel while the agent starts. A message can already be written, and even sent.
+    fn render_starting(
+        &self,
+        status: SharedString,
+        is_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(composer) = self.draft.clone() else {
+            return div().flex_1().into_any_element();
+        };
+        let body = if is_new {
+            let this = cx.weak_entity();
+            let recent = self
+                .agent
+                .as_ref()
+                .map(|agent| self.connections.read(cx).past_sessions(agent).to_vec())
+                .unwrap_or_default();
+            welcome::render_welcome(
+                &composer,
+                &recent,
+                Rc::new(move |session, window, cx| {
+                    this.update(cx, |this, cx| this.open_session(Some(session), window, cx))
+                        .ok();
+                }),
+                self.can_use_worktree(cx).then(|| welcome::WorktreeOffer {
+                    other_session: None,
+                }),
+                cx,
+            )
+        } else {
+            div().flex_1().into_any_element()
+        };
+        let status = if self.sends_draft {
+            "Your message is sent once the agent has started".into()
+        } else {
+            status
+        };
+        let is_disabled = self.sends_draft || composer.read(cx).is_empty(cx);
+        let send = action_button("send", IconName::ArrowUp, "Send", is_disabled, true, cx)
+            .tooltip(Tooltip::for_action_title_in(
+                "Send",
+                &SendMessage,
+                &composer.focus_handle(cx),
+            ))
+            .when(!is_disabled, |this| {
+                this.on_click(cx.listener(|this, _, _, cx| this.send_when_started(cx)))
+            })
+            .into_any_element();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_action(cx.listener(|this, _: &SendMessage, _, cx| this.send_when_started(cx)))
+            .child(body)
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_none()
+                    .px_4()
+                    .pb_2()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::LoadCircle)
+                            .size(IconSize::Small)
+                            .color(Color::Muted)
+                            .with_rotate_animation(2),
+                    )
+                    .child(
+                        div().min_w_0().child(
+                            Label::new(status)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                    ),
+            )
+            .child(render_composer(&composer, [], [send], window, cx))
+            .into_any_element()
+    }
+
+    fn send_when_started(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = &self.draft else { return };
+        if draft.read(cx).is_choosing_mention(cx) {
+            cx.propagate();
+        } else if !draft.read(cx).is_empty(cx) {
+            self.sends_draft = true;
+            cx.notify();
         }
     }
 
@@ -872,33 +1141,23 @@ fn message_view(
         .items_center()
         .justify_center()
         .overflow_y_scroll()
-        .child(icon.size(IconSize::XLarge))
+        .child(
+            icon.size(IconSize::Custom(rems_from_px(28_f32)))
+                .color(Color::Muted),
+        )
         .child(
             v_flex()
                 .w_full()
                 .max_w(rems_from_px(360_f32))
                 .gap_1()
                 .text_align(TextAlign::Center)
-                .child(Label::new(title.into()))
+                .child(Label::new(title.into()).weight(gpui::FontWeight::SEMIBOLD))
                 .children(description.map(|description| {
                     Label::new(description)
                         .size(LabelSize::Small)
                         .color(Color::Muted)
                 })),
         )
-}
-
-/// A duration such as `5m`, `3h` or `12d`.
-fn short_age(age: chrono::TimeDelta) -> SharedString {
-    if age.num_minutes() < 1 {
-        "now".into()
-    } else if age.num_hours() < 1 {
-        format!("{}m", age.num_minutes()).into()
-    } else if age.num_days() < 1 {
-        format!("{}h", age.num_hours()).into()
-    } else {
-        format!("{}d", age.num_days()).into()
-    }
 }
 
 impl Focusable for AgentPanel {
@@ -921,6 +1180,8 @@ impl Panel for AgentPanel {
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.view {
             View::Thread(thread) => thread.focus_handle(cx),
+            View::Starting { .. } if let Some(draft) = &self.draft => draft.focus_handle(cx),
+            View::Idle if self.is_choosing_agent(cx) => self.choice_focus_handle.clone(),
             _ => self.focus_handle.clone(),
         }
     }
@@ -963,10 +1224,14 @@ impl Panel for AgentPanel {
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_active = active;
-        if active {
-            cx.defer_in(window, Self::start_if_idle);
-        }
+        self.is_active = false;
+        cx.defer_in(window, move |this, window, cx| {
+            this.is_active = active && this.is_in_open_dock(cx);
+            if this.is_active {
+                this.start_if_idle(window, cx);
+                this.mark_seen(window, cx);
+            }
+        });
     }
 
     fn activation_priority(&self) -> u32 {
@@ -982,17 +1247,37 @@ impl Panel for AgentPanel {
 
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("agent-panel")
+        self.accept_drops(v_flex().id("agent-panel"), cx)
             .key_context(PANEL_KEY)
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, cx| {
+                    cx.defer_in(window, |this, window, cx| {
+                        let focus = &this.focus_handle;
+                        if focus.is_focused(window) || !focus.contains_focused(window, cx) {
+                            this.focus_composer(window, cx);
+                        }
+                    });
+                }),
+            )
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().colors().panel_background)
             .on_action(cx.listener(|this, _: &NewSession, window, cx| this.new_session(window, cx)))
             .when(self.agent.is_some(), |this| {
-                this.child(self.render_header(window, cx))
+                this.child(self.render_header(cx))
             })
-            .child(self.render_body(cx))
+            .child(self.worktree_bar.clone())
+            .child(self.render_body(window, cx))
+            .children(self.render_early_question(cx))
+            .children(self.render_waiting_draft(window, cx))
     }
+}
+
+fn manage_agents() -> Box<dyn Action> {
+    use flycode_actions::agent_manager::{Open, Section};
+    Box::new(Open {
+        section: Some(Section::Agents),
+    })
 }

@@ -256,6 +256,7 @@ impl Item for Editor {
                         params.max_title_len.unwrap_or(MAX_TAB_TITLE_LEN),
                     )
                 })
+                .size(LabelSize::Small)
                 .single_line()
                 .color(label_color)
                 .when(params.truncate_title_middle, |this| {

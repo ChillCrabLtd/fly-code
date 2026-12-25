@@ -1,18 +1,24 @@
 //! The lower half of the git view: everything about the selected commit.
 
 use crate::{
+    agent_context,
     commit_tooltip::CommitAvatar,
     commit_view::{CommitView, CommitViewOptions},
     file_diff_pane::{FileDiffPane, FileDiffSource},
-    file_tree::{FileTreeRow, file_tree_rows},
+    file_tree::{FileTreeRow, file_tree_rows, row_depths},
+    filter_field::{filter_editor, render_filter_field, render_no_matches},
     git_graph,
     git_operations::GitContext,
-    git_status_icon,
+    renames::find_renames,
+    tree::{
+        Chevron, TreeRow, tree_detail, tree_guides, tree_icon, tree_label, tree_names, tree_status,
+    },
 };
 use anyhow::{Context as _, Result};
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
 use file_icons::FileIcons;
+use flycode_actions::agent_panel::AddToAgent;
 use git::{
     GitHostingProviderRegistry, GitRemote, Oid, parse_git_remote_url,
     repository::{CommitData, CommitDetails, CommitFileStatus, LogSource, RepoPath},
@@ -29,7 +35,7 @@ use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use menu::{SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use project::git_store::{CommitDataState, CommitFile, Repository};
 use std::{ops::Range, sync::Arc, time::Duration};
-use ui::{Chip, ContextMenu, DiffStat, Divider, ListItem, Tooltip, WithScrollbar, prelude::*};
+use ui::{ContextMenu, DiffStat, Divider, Tooltip, WithScrollbar, prelude::*};
 use util::ResultExt as _;
 
 /// How long to wait before a commit is loaded while another one is still loading. The user is
@@ -37,9 +43,6 @@ use util::ResultExt as _;
 const LOAD_DELAY: Duration = Duration::from_millis(80);
 const DEFAULT_LIST_RATIO: f32 = 0.3;
 const RESIZE_HANDLE_WIDTH: Pixels = px(8.);
-/// All rows have the same height, as `uniform_list` needs.
-const ROW_HEIGHT: Pixels = px(24.);
-const INDENT: Pixels = px(14.);
 
 pub(crate) enum CommitDetailsEvent {
     /// The user clicked a commit that the details mention, such as a parent.
@@ -71,7 +74,11 @@ impl Tab {
 struct LoadedCommit {
     details: CommitDetails,
     files: Vec<Arc<CommitFile>>,
+    old_paths: OldPaths,
 }
+
+/// What renamed files were called before, by what they are called now.
+type OldPaths = HashMap<RepoPath, RepoPath>;
 
 struct ShownCommit {
     commit: Oid,
@@ -81,6 +88,7 @@ struct ShownCommit {
     message: Entity<Markdown>,
     remote: Option<GitRemote>,
     files: Vec<Arc<CommitFile>>,
+    old_paths: OldPaths,
     /// How many lines were added and removed in each file. Empty until they are counted.
     line_counts: Vec<(usize, usize)>,
 }
@@ -241,7 +249,11 @@ impl CommitDetailsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let LoadedCommit { details, files } = loaded;
+        let LoadedCommit {
+            details,
+            files,
+            old_paths,
+        } = loaded;
         let languages = self
             .git
             .workspace
@@ -262,7 +274,11 @@ impl CommitDetailsPane {
             .preferred_path
             .as_ref()
             .and_then(|path| files.iter().position(|file| file.path.starts_with(path)));
-        let statuses = files.iter().map(|file| file_status(file)).collect();
+        let statuses = files
+            .iter()
+            .map(|file| file_status(file, &old_paths))
+            .collect();
+        let list_old_paths = old_paths.clone();
         self.error = None;
         self.shown = Some(ShownCommit {
             commit,
@@ -272,6 +288,7 @@ impl CommitDetailsPane {
             message,
             remote,
             files,
+            old_paths,
             line_counts: Vec::new(),
         });
         self.details_scroll_handle
@@ -280,6 +297,8 @@ impl CommitDetailsPane {
             .scroll_to_item(0, ScrollStrategy::Top);
         let has_selection = self.changes.update(cx, |list, cx| {
             list.collapsed.clear();
+            list.old_paths = list_old_paths;
+            list.commit = Some(commit);
             list.set_files(paths, statuses, cx);
             match preferred {
                 Some(index) => {
@@ -337,6 +356,9 @@ impl CommitDetailsPane {
         this.update(cx, |this, cx| {
             if let Some(shown) = &mut this.shown {
                 shown.parents = data.parents.to_vec();
+                if git.stash_at(commit, cx).is_some() {
+                    shown.parents.truncate(1);
+                }
                 cx.notify();
             }
         })
@@ -401,6 +423,7 @@ impl CommitDetailsPane {
             let selected = list.selected_path().cloned();
             directories.retain(|directory| !list.expanded.contains(directory));
             list.collapsed = directories;
+            list.commit = Some(commit);
             list.set_files(files, Vec::new(), cx);
             let index = selected.and_then(|path| list.paths.iter().position(|it| *it == path));
             list.selected = index;
@@ -528,6 +551,7 @@ impl CommitDetailsPane {
     ) -> AnyElement {
         let email = Some(shown.details.author_email.clone()).filter(|email| !email.is_empty());
         CommitAvatar::new(&shown.details.sha, email, shown.remote.as_ref())
+            .author_name(shown.details.author_name.clone())
             .size(size)
             .render(window, cx)
     }
@@ -602,6 +626,7 @@ impl CommitDetailsPane {
                     .h_full()
                     .flex_none()
                     .w(relative(self.list_ratio))
+                    .min_w(px(160.))
                     .overflow_hidden()
                     .child(list),
             )
@@ -850,7 +875,8 @@ impl CommitDetailsPane {
                         shown
                             .ref_names
                             .iter()
-                            .map(|name| Chip::new(ref_label(name)).label_size(LabelSize::Small)),
+                            .filter(|name| !name.ends_with("/HEAD"))
+                            .map(|name| git_graph::render_plain_ref_chip(name, cx)),
                     ),
                 ))
             })
@@ -858,6 +884,7 @@ impl CommitDetailsPane {
                 "Commit",
                 Button::new("commit-sha", sha.clone())
                     .label_size(LabelSize::Small)
+                    .truncate(true)
                     .tooltip(Tooltip::text("Copy Commit SHA"))
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(sha.clone()))
@@ -898,22 +925,32 @@ impl CommitDetailsPane {
             .filter_map(|index| {
                 let file = shown.files.get(index)?;
                 let line_counts = shown.line_counts.get(index).copied();
+                let icon = FileIcons::get_icon(file.path.as_std_path(), cx)
+                    .map_or_else(|| Icon::new(IconName::File), Icon::from);
+                let path = file.path.as_unix_str().to_string();
                 Some(
-                    ListItem::new(("commit-file", index))
-                        .height(ROW_HEIGHT)
-                        .start_slot(git_status_icon(file_status(file)))
+                    TreeRow::new(("commit-file", index), 0, Chevron::Omitted)
+                        .render(cx)
+                        .child(tree_icon(icon.color(Color::Muted)))
                         .child(
-                            Label::new(file.path.as_unix_str().to_string())
-                                .size(LabelSize::Small)
-                                .truncate_start(),
+                            tree_names()
+                                .child(tree_label(path).truncate_start().when(
+                                    file.status() == CommitFileStatus::Deleted,
+                                    Label::strikethrough,
+                                ))
+                                .children(shown.old_paths.get(&file.path).map(|path| {
+                                    tree_detail(format!("from {}", path.as_unix_str()))
+                                        .truncate_start()
+                                })),
                         )
-                        .end_slot::<DiffStat>(
+                        .children(
                             line_counts
                                 .filter(|(added, removed)| added + removed > 0)
                                 .map(|(added, removed)| {
                                     DiffStat::new(("file-lines", index), added, removed)
                                 }),
                         )
+                        .child(tree_status(file_status(file, &shown.old_paths)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_change(index, window, cx)
                         }))
@@ -956,16 +993,9 @@ fn render_field(name: &'static str, content: impl IntoElement) -> impl IntoEleme
         .child(div().flex_1().min_w_0().child(content))
 }
 
-/// Shortens a name such as `HEAD -> main` or `tag: v1.0`.
-fn ref_label(name: &SharedString) -> SharedString {
-    let label = name
-        .strip_prefix("HEAD -> ")
-        .or_else(|| name.strip_prefix("tag: "));
-    label.map_or_else(|| name.clone(), |label| label.to_string().into())
-}
-
-fn file_status(file: &CommitFile) -> FileStatus {
+fn file_status(file: &CommitFile, old_paths: &OldPaths) -> FileStatus {
     let index_status = match file.status() {
+        CommitFileStatus::Modified if old_paths.contains_key(&file.path) => StatusCode::Renamed,
         CommitFileStatus::Added => StatusCode::Added,
         CommitFileStatus::Deleted => StatusCode::Deleted,
         CommitFileStatus::Modified => StatusCode::Modified,
@@ -1023,10 +1053,49 @@ async fn load_commit(
         )
     })?;
     let (details, diff) = futures::try_join!(details, diff)?;
+    let (files, old_paths) = cx
+        .background_spawn(async move { join_renamed_files(diff.files) })
+        .await;
     Ok(LoadedCommit {
         details,
-        files: diff.files.into_iter().map(Arc::new).collect(),
+        files,
+        old_paths,
     })
+}
+
+/// Turns each deleted file that was added under another name into a change of the added one.
+fn join_renamed_files(mut files: Vec<CommitFile>) -> (Vec<Arc<CommitFile>>, OldPaths) {
+    let texts_of = |status: CommitFileStatus| {
+        let files = files.iter().enumerate();
+        files
+            .filter(|(_, file)| !file.is_binary && file.status() == status)
+            .filter_map(|(index, file)| {
+                let text = file.old_text.as_deref().or(file.new_text.as_deref())?;
+                Some((index, text))
+            })
+            .unzip::<usize, &str, Vec<_>, Vec<_>>()
+    };
+    let (deleted, old_texts) = texts_of(CommitFileStatus::Deleted);
+    let (added, new_texts) = texts_of(CommitFileStatus::Added);
+    let renames = find_renames(&old_texts, &new_texts);
+
+    let mut old_paths = OldPaths::default();
+    let mut joined = HashSet::default();
+    for (old, new) in renames {
+        let (old, new) = (deleted[old], added[new]);
+        let old_text = files[old].old_text.take();
+        let old_path = files[old].path.clone();
+        files[new].old_text = old_text;
+        old_paths.insert(files[new].path.clone(), old_path);
+        joined.insert(old);
+    }
+    let files = files
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !joined.contains(index))
+        .map(|(_, file)| Arc::new(file))
+        .collect();
+    (files, old_paths)
 }
 
 impl EventEmitter<CommitDetailsEvent> for CommitDetailsPane {}
@@ -1070,9 +1139,12 @@ enum FileListEvent {
 /// Lists files as a tree or by their paths.
 struct FileList {
     git: GitContext,
+    /// The commit that the files belong to.
+    commit: Option<Oid>,
     paths: Vec<RepoPath>,
     /// What happened to the files. Empty if nothing did.
     statuses: Vec<FileStatus>,
+    old_paths: OldPaths,
     is_tree: bool,
     collapsed: HashSet<SharedString>,
     /// The directories that the user has expanded.
@@ -1091,11 +1163,7 @@ impl EventEmitter<FileListEvent> for FileList {}
 
 impl FileList {
     fn new(git: GitContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Filter", window, cx);
-            editor
-        });
+        let filter = filter_editor(window, cx);
         let filter_subscription = cx.subscribe(&filter, |this, _, event: &EditorEvent, cx| {
             if matches!(event, EditorEvent::BufferEdited) {
                 this.update_rows(cx);
@@ -1103,8 +1171,10 @@ impl FileList {
         });
         Self {
             git,
+            commit: None,
             paths: Vec::new(),
             statuses: Vec::new(),
+            old_paths: OldPaths::default(),
             is_tree: true,
             collapsed: HashSet::default(),
             expanded: HashSet::default(),
@@ -1258,6 +1328,15 @@ impl FileList {
         self.select_neighbor(false, cx);
     }
 
+    fn add_to_agent(&mut self, _: &AddToAgent, window: &mut Window, cx: &mut Context<Self>) {
+        match (self.commit, self.selected_path().cloned()) {
+            (Some(commit), Some(path)) => {
+                agent_context::add_commit(commit, Some(path), &self.git, window, cx)
+            }
+            _ => cx.propagate(),
+        }
+    }
+
     fn deploy_context_menu(
         &mut self,
         path: RepoPath,
@@ -1266,8 +1345,9 @@ impl FileList {
         cx: &mut Context<Self>,
     ) {
         let git = self.git.clone();
+        let commit = self.commit;
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
-            add_file_entries(menu, path, git)
+            add_file_entries(menu, path, commit, git)
         });
         let focus_handle = menu.focus_handle(cx);
         window.focus(&focus_handle, cx);
@@ -1286,9 +1366,10 @@ impl FileList {
     fn render_rows(
         &mut self,
         range: Range<usize>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let is_focused = self.focus_handle.is_focused(window);
         range
             .filter_map(|row| {
                 Some(match self.rows.get(row)?.clone() {
@@ -1299,7 +1380,7 @@ impl FileList {
                         is_expanded,
                     } => Self::render_directory(row, path, name, depth, is_expanded, cx),
                     FileTreeRow::File { index, name, depth } => {
-                        self.render_file(row, index, name, depth, cx)
+                        self.render_file(row, index, name, depth, is_focused, cx)
                     }
                 })
             })
@@ -1314,28 +1395,12 @@ impl FileList {
         is_expanded: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chevron = if is_expanded {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        };
         let folder = FileIcons::get_folder_icon(is_expanded, std::path::Path::new(&*path), cx)
             .map_or_else(|| FileIcons::folder(is_expanded, cx), Icon::from);
-        ListItem::new(("directory", row))
-            .height(ROW_HEIGHT)
-            .indent_level(depth)
-            .indent_step_size(INDENT)
-            .start_slot(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Icon::new(chevron)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(folder.size(IconSize::Small).color(Color::Accent)),
-            )
-            .child(Label::new(name).size(LabelSize::Small).truncate())
+        TreeRow::new(("directory", row), depth, Chevron::new(is_expanded))
+            .render(cx)
+            .child(tree_icon(folder.color(Color::Accent)))
+            .child(tree_names().child(tree_label(name)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus_handle, cx);
                 this.toggle_directory(path.clone(), cx);
@@ -1349,6 +1414,7 @@ impl FileList {
         index: usize,
         name: SharedString,
         depth: usize,
+        is_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(path) = self.paths.get(index).cloned() else {
@@ -1361,10 +1427,36 @@ impl FileList {
             .parent()
             .filter(|_| !self.is_tree)
             .map(|directory| SharedString::from(directory.as_unix_str().to_string()));
-        let tooltip = SharedString::from(path.as_unix_str().to_string());
-        div()
-            .id(("file-row", row))
-            .h(ROW_HEIGHT)
+        let old_path = self.old_paths.get(&path);
+        let old_name = old_path.map(|old_path| {
+            let is_same_directory = old_path.parent() == path.parent();
+            let name = old_path.file_name().filter(|_| is_same_directory);
+            name.unwrap_or(old_path.as_unix_str()).to_string()
+        });
+        let tooltip = SharedString::from(match old_path {
+            Some(old_path) => format!("{}\nfrom {}", path.as_unix_str(), old_path.as_unix_str()),
+            None => path.as_unix_str().to_string(),
+        });
+        let chevron = if self.is_tree {
+            Chevron::Blank
+        } else {
+            Chevron::Omitted
+        };
+        let status = self.statuses.get(index).copied();
+        TreeRow::new(("file", row), depth, chevron)
+            .selection(self.selected == Some(index), is_focused)
+            .render(cx)
+            .child(tree_icon(icon.color(Color::Muted)))
+            .child(
+                tree_names()
+                    .child(tree_label(name).when(
+                        status.is_some_and(FileStatus::is_deleted),
+                        Label::strikethrough,
+                    ))
+                    .children(old_name.map(|name| tree_detail(format!("from {name}"))))
+                    .children(directory.map(tree_detail)),
+            )
+            .children(status.map(tree_status))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1372,36 +1464,11 @@ impl FileList {
                     this.deploy_context_menu(path.clone(), event.position, window, cx);
                 }),
             )
-            .child(
-                ListItem::new(("file", row))
-                    .height(ROW_HEIGHT)
-                    .indent_level(depth)
-                    .indent_step_size(INDENT)
-                    .toggle_state(self.selected == Some(index))
-                    .start_slot(
-                        h_flex()
-                            .gap_1()
-                            .children(self.statuses.get(index).copied().map(git_status_icon))
-                            .child(icon.size(IconSize::Small).color(Color::Muted)),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .gap_1p5()
-                            .child(Label::new(name).size(LabelSize::Small).truncate())
-                            .children(directory.map(|directory| {
-                                Label::new(directory)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .truncate_start()
-                            })),
-                    )
-                    .tooltip(Tooltip::text(tooltip))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus_handle, cx);
-                        this.select(index, cx);
-                    })),
-            )
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.select(index, cx);
+            }))
             .into_any_element()
     }
 
@@ -1413,12 +1480,7 @@ impl FileList {
             .gap_1p5()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
-            .child(
-                Icon::new(IconName::MagnifyingGlass)
-                    .size(IconSize::XSmall)
-                    .color(Color::Muted),
-            )
-            .child(div().flex_1().min_w_0().child(self.filter.clone()))
+            .child(render_filter_field(&self.filter, cx))
             .child(
                 IconButton::new("toggle-tree", IconName::ListTree)
                     .icon_size(IconSize::Small)
@@ -1436,7 +1498,12 @@ impl FileList {
     }
 }
 
-fn add_file_entries(menu: ContextMenu, path: RepoPath, git: GitContext) -> ContextMenu {
+fn add_file_entries(
+    menu: ContextMenu,
+    path: RepoPath,
+    commit: Option<Oid>,
+    git: GitContext,
+) -> ContextMenu {
     let relative_path = path.as_unix_str().to_string();
     let absolute_path = {
         let (git, path) = (git.clone(), path.clone());
@@ -1450,11 +1517,22 @@ fn add_file_entries(menu: ContextMenu, path: RepoPath, git: GitContext) -> Conte
         let (git, path) = (git.clone(), path.clone());
         move |window: &mut Window, cx: &mut App| open_file(&path, &git, window, cx)
     };
+    let (git_for_agent, path_for_agent) = (git.clone(), path.clone());
     menu.entry("Open File", None, open_file)
         .entry("File History", None, move |window, cx| {
             show_history(path.clone(), &git, window, cx)
         })
         .separator()
+        .when_some(commit, |menu, commit| {
+            menu.entry(
+                "Add to Agent",
+                Some(Box::new(AddToAgent)),
+                move |window, cx| {
+                    let path = Some(path_for_agent.clone());
+                    agent_context::add_commit(commit, path, &git_for_agent, window, cx)
+                },
+            )
+        })
         .entry("Copy Path", None, move |_, cx| {
             if let Some(path) = absolute_path(cx) {
                 cx.write_to_clipboard(ClipboardItem::new_string(path));
@@ -1517,12 +1595,14 @@ impl Render for FileList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .key_context("GitFileList")
+            .on_action(cx.listener(Self::add_to_agent))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_last))
             .size_full()
             .child(self.render_toolbar(cx))
+            .children(render_no_matches(&self.filter, self.rows.is_empty(), cx))
             .child(
                 div()
                     .debug_selector(|| "commit-file-list".into())
@@ -1532,6 +1612,15 @@ impl Render for FileList {
                     .w_full()
                     .child(
                         uniform_list("files", self.rows.len(), cx.processor(Self::render_rows))
+                            .with_decoration(tree_guides(
+                                cx.entity(),
+                                |this, range| row_depths(&this.rows, range),
+                                |this| {
+                                    let row = this.row_of(this.selected?)?;
+                                    Some((row, this.rows.get(row)?.depth()))
+                                },
+                                cx,
+                            ))
                             .track_scroll(&self.scroll_handle)
                             .size_full(),
                     )

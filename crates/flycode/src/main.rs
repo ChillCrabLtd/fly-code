@@ -247,6 +247,14 @@ fn main() {
         return;
     }
 
+    if let Some(selection) = &args.build_extensions {
+        if let Err(error) = build_extensions(selection) {
+            eprintln!("{error:#}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
         let directory = paths::set_custom_data_dir(directory);
         vec![
@@ -564,6 +572,7 @@ fn main() {
         dap_adapters::init(cx);
         reliability::init(app_state.workspace_store.clone(), cx);
         agent_panel::init(cx);
+        agent_manager::init(cx);
         theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
         language_extension::init_language_icons(&extension_host_proxy, ThemeRegistry::global(cx));
         extension_host::init(
@@ -1656,11 +1665,8 @@ pub(crate) async fn restore_or_create_workspace(
                     |workspace, window, cx| {
                         let restore_on_startup =
                             WorkspaceSettings::get_global(cx).restore_on_startup;
-                        match restore_on_startup {
-                            workspace::RestoreOnStartupBehavior::Launchpad => {}
-                            _ => {
-                                Editor::new_file(workspace, &Default::default(), window, cx);
-                            }
+                        if restore_on_startup == workspace::RestoreOnStartupBehavior::EmptyTab {
+                            Editor::new_file(workspace, &Default::default(), window, cx);
                         }
                     },
                 )
@@ -1675,11 +1681,8 @@ pub(crate) async fn restore_or_create_workspace(
                 cx,
                 |workspace, window, cx| {
                     let restore_on_startup = WorkspaceSettings::get_global(cx).restore_on_startup;
-                    match restore_on_startup {
-                        workspace::RestoreOnStartupBehavior::Launchpad => {}
-                        _ => {
-                            Editor::new_file(workspace, &Default::default(), window, cx);
-                        }
+                    if restore_on_startup == workspace::RestoreOnStartupBehavior::EmptyTab {
+                        Editor::new_file(workspace, &Default::default(), window, cx);
                     }
                 },
             )
@@ -1881,6 +1884,12 @@ struct Args {
     #[arg(long, hide = true)]
     dump_all_actions: bool,
 
+    /// Builds extensions into the archives that they are published as, and exits. Takes the ids
+    /// of official extensions or folders of other ones. Without any, it builds every official
+    /// extension that has changed.
+    #[arg(long, value_name = "ID_OR_FOLDER", num_args = 0..)]
+    build_extensions: Option<Vec<String>>,
+
     /// Output current environment variables as JSON to stdout
     #[arg(long, hide = true)]
     printenv: bool,
@@ -2010,6 +2019,22 @@ fn watch_languages(fs: Arc<dyn fs::Fs>, languages: Arc<LanguageRegistry>, cx: &m
         }
     })
     .detach();
+}
+
+fn build_extensions(selection: &[String]) -> Result<()> {
+    let http_client = Arc::new(ReqwestClient::user_agent(concat!(
+        "FlyCode/",
+        env!("CARGO_PKG_VERSION")
+    ))?);
+    let executor = gpui_platform::background_executor();
+    let fs = RealFs::new(None, executor.clone());
+    let root = std::env::current_dir()?;
+    futures::executor::block_on(extension_host::build_extensions(
+        selection,
+        &root,
+        http_client,
+        fs,
+    ))
 }
 
 fn dump_all_gpui_actions() {

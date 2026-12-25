@@ -148,6 +148,32 @@ impl TrustedWorktrees {
         cx.try_global::<Self>().map(|this| this.0.clone())
     }
 
+    /// Whether programs can run in the folder of a worktree, also those that the user has set up.
+    /// Many of them load configuration files, plugins or other programs from the folder.
+    pub fn can_run_programs_in(
+        worktree_store: &Entity<WorktreeStore>,
+        worktree_id: WorktreeId,
+        cx: &mut App,
+    ) -> bool {
+        Self::try_get_global(cx).is_none_or(|trusted| {
+            trusted.update(cx, |trusted, cx| {
+                trusted.require_trust(worktree_store, worktree_id, cx)
+            })
+        })
+    }
+
+    /// Whether programs can run in all folders of a project.
+    pub fn can_run_programs(worktree_store: &Entity<WorktreeStore>, cx: &mut App) -> bool {
+        let worktrees = worktree_store
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx).id())
+            .collect::<Vec<_>>();
+        worktrees
+            .into_iter()
+            .all(|worktree| Self::can_run_programs_in(worktree_store, worktree, cx))
+    }
+
     /// Whether the given project store has any restricted worktrees.
     pub fn has_restricted_worktrees(worktree_store: &Entity<WorktreeStore>, cx: &App) -> bool {
         Self::try_get_global(cx)

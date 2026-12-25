@@ -4,7 +4,6 @@ mod extension_events;
 mod extension_host_proxy;
 mod extension_manifest;
 mod extension_resources;
-pub mod registry;
 mod types;
 
 use std::path::{Path, PathBuf};

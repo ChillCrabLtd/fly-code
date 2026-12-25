@@ -211,12 +211,15 @@ where
 {
     let app = (*cx).borrow();
     let ui_font = theme::theme_settings(app).ui_font(app).clone();
+    if super::context_menu::is_context_menu_open(app) {
+        return div();
+    }
 
     div().pl_2().pt_2p5().child(
         v_flex()
             .elevation_2(app)
             .font(ui_font)
-            .text_ui(app)
+            .text_ui_sm(app)
             .text_color(app.theme().colors().text)
             .py_1()
             .px_2()

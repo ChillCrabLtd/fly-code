@@ -1,8 +1,9 @@
 use crate::{
-    commit_files,
+    agent_context, commit_files,
     commit_view::{CommitView, CommitViewOptions},
     git_operations::{GitContext, add_commit_entries, add_stash_entries},
 };
+use flycode_actions::agent_panel::AddToAgent;
 use git::Oid;
 use gpui::{
     Action, ClipboardItem, Entity, FocusHandle, KeyContext, SharedString, WeakEntity, Window,
@@ -33,15 +34,8 @@ pub(crate) struct CommitContextMenuData {
     pub(crate) tag_names: Vec<SharedString>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitContextMenuSource {
-    GitGraph,
-    GitPanel,
-}
-
 pub(crate) fn commit_context_menu(
     commit: CommitContextMenuData,
-    source: CommitContextMenuSource,
     ref_name: Option<SharedString>,
     focus_handle: FocusHandle,
     key_context: Option<KeyContext>,
@@ -101,6 +95,13 @@ pub(crate) fn commit_context_menu(
                     commit_files::browse(sha, &git, window, cx);
                 })
             })
+            .when_some(git.clone(), |menu, git| {
+                menu.entry(
+                    "Add to Agent",
+                    Some(AddToAgent.boxed_clone()),
+                    move |window, cx| agent_context::add_commit(sha, None, &git, window, cx),
+                )
+            })
             .entry(
                 "Copy SHA",
                 Some(CopyCommitSha.boxed_clone()),
@@ -147,16 +148,6 @@ pub(crate) fn commit_context_menu(
                             menu
                         }),
                     }
-                })
-            })
-            .when(source == CommitContextMenuSource::GitPanel, |menu| {
-                menu.entry("Show in Git Graph", None, move |window, cx| {
-                    window.dispatch_action(
-                        Box::new(crate::git_graph::OpenAtCommit {
-                            sha: sha.to_string(),
-                        }),
-                        cx,
-                    );
                 })
             })
             .when_some(git, |menu, git| match &stash {

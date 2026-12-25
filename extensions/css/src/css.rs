@@ -3,9 +3,9 @@ use std::{env, fs};
 use zed_extension_api::{self as zed, LanguageServerId, Result, settings::LspSettings};
 
 const SERVER_NAME: &str = "vscode-css-language-server";
-const PACKAGE_NAME: &str = "@zed-industries/vscode-langservers-extracted";
+const PACKAGE_NAME: &str = "vscode-langservers-extracted";
 const SERVER_PATH: &str =
-    "node_modules/@zed-industries/vscode-langservers-extracted/bin/vscode-css-language-server";
+    "node_modules/vscode-langservers-extracted/bin/vscode-css-language-server";
 const BINARY_NAME: &str = "vscode-css-language-server";
 
 struct CssExtension {
@@ -27,7 +27,11 @@ impl CssExtension {
             language_server_id,
             &zed::LanguageServerInstallationStatus::CheckingForUpdate,
         );
-        let version = zed::npm_package_latest_version(PACKAGE_NAME)?;
+        let version = match zed::npm_package_latest_version(PACKAGE_NAME) {
+            Ok(version) => version,
+            Err(_) if server_exists => return Ok(SERVER_PATH.to_string()),
+            Err(error) => return Err(error),
+        };
 
         if !server_exists
             || zed::npm_package_installed_version(PACKAGE_NAME)?.as_ref() != Some(&version)

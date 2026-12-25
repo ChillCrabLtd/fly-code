@@ -878,7 +878,9 @@ impl<D: PickerDelegate> Picker<D> {
             }
             self.update_preview(window, cx);
             if scroll_to_index {
-                self.scroll_to_item_index(ix);
+                let follows_others =
+                    (0..ix).any(|index| self.delegate.can_select(index, window, cx));
+                self.scroll_to_item_index(if follows_others { ix } else { 0 });
             }
         }
     }
@@ -1257,7 +1259,9 @@ impl<D: PickerDelegate> Picker<D> {
                 ScrollBehavior::RevealSelected => {
                     state.reset(match_count);
                     let index = self.delegate.selected_index();
-                    self.scroll_to_item_index(index);
+                    if (0..index).any(|index| self.delegate.can_select(index, window, cx)) {
+                        self.scroll_to_item_index(index);
+                    }
                 }
                 ScrollBehavior::PreserveOffset => {
                     let offset = state.logical_scroll_top();

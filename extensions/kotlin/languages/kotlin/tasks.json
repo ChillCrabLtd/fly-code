@@ -1,0 +1,21 @@
+[
+  {
+    "label": "gradlew test --tests $FLYCODE_SYMBOL",
+    "command": "./gradlew",
+    "args": ["test", "--tests", "*$FLYCODE_SYMBOL*"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT",
+    "tags": ["kotlin-test", "kotlin-test-class"]
+  },
+  {
+    "label": "gradlew test",
+    "command": "./gradlew",
+    "args": ["test"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT"
+  },
+  {
+    "label": "gradlew build",
+    "command": "./gradlew",
+    "args": ["build"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT"
+  }
+]

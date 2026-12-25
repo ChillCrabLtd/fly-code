@@ -1,7 +1,7 @@
 use crate::git_timestamp::format_git_timestamp;
 use fuzzy::StringMatchCandidate;
 
-use git::stash::StashEntry;
+use git::{Oid, stash::StashEntry};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement, Render,
@@ -15,11 +15,10 @@ use time::OffsetDateTime;
 use time_format;
 use ui::{HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*};
 use util::ResultExt;
-use workspace::notifications::DetachAndPromptErr;
 use workspace::{ModalView, Workspace};
 
 use crate::commit_view::{CommitView, CommitViewOptions};
-use crate::stash_picker;
+use crate::{git_operations::GitContext, stash_picker};
 
 actions!(
     stash_picker,
@@ -273,19 +272,14 @@ impl StashListDelegate {
         let Some(entry_match) = self.matches.get(ix) else {
             return;
         };
-        let stash_index = entry_match.entry.index;
-        let Some(repo) = self.repo.clone() else {
+        let Some(repository) = &self.repo else {
             return;
         };
-
-        cx.spawn(async move |_, cx| {
-            repo.update(cx, |repo, cx| repo.stash_drop(Some(stash_index), cx))
-                .await??;
-            Ok(())
-        })
-        .detach_and_prompt_err("Failed to drop stash", window, cx, |e, _, _| {
-            Some(e.to_string())
-        });
+        let git = GitContext {
+            repository: repository.downgrade(),
+            workspace: self.workspace.clone(),
+        };
+        git.drop_stash(entry_match.entry.clone(), window, cx);
     }
 
     fn show_stash_at(&self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -310,35 +304,14 @@ impl StashListDelegate {
         );
     }
 
-    fn pop_stash(&self, stash_index: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let Some(repo) = self.repo.clone() else {
-            return;
-        };
-
-        cx.spawn(async move |_, cx| {
-            repo.update(cx, |repo, cx| repo.stash_pop(Some(stash_index), cx))
-                .await?;
-            Ok(())
-        })
-        .detach_and_prompt_err("Failed to pop stash", window, cx, |e, _, _| {
-            Some(e.to_string())
-        });
-        cx.emit(DismissEvent);
-    }
-
-    fn apply_stash(&self, stash_index: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let Some(repo) = self.repo.clone() else {
-            return;
-        };
-
-        cx.spawn(async move |_, cx| {
-            repo.update(cx, |repo, cx| repo.stash_apply(Some(stash_index), cx))
-                .await?;
-            Ok(())
-        })
-        .detach_and_prompt_err("Failed to apply stash", window, cx, |e, _, _| {
-            Some(e.to_string())
-        });
+    fn take_stash(&self, stash: Oid, drops: bool, cx: &mut Context<Picker<Self>>) {
+        if let Some(repository) = &self.repo {
+            let git = GitContext {
+                repository: repository.downgrade(),
+                workspace: self.workspace.clone(),
+            };
+            git.take_stash(Some(stash), drops, cx);
+        }
         cx.emit(DismissEvent);
     }
 }
@@ -438,16 +411,11 @@ impl PickerDelegate for StashListDelegate {
         })
     }
 
-    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+    fn confirm(&mut self, secondary: bool, _: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some(entry_match) = self.matches.get(self.selected_index()) else {
             return;
         };
-        let stash_index = entry_match.entry.index;
-        if secondary {
-            self.pop_stash(stash_index, window, cx);
-        } else {
-            self.apply_stash(stash_index, window, cx);
-        }
+        self.take_stash(entry_match.entry.oid, secondary, cx);
     }
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -469,6 +437,7 @@ impl PickerDelegate for StashListDelegate {
             Self::format_message(entry_match.entry.index, &entry_match.entry.message);
         let positions = entry_match.positions.clone();
         let stash_label = HighlightedLabel::new(stash_message, positions)
+            .size(LabelSize::Small)
             .truncate()
             .into_any_element();
 
@@ -548,7 +517,7 @@ impl PickerDelegate for StashListDelegate {
                         .w_full()
                         .gap_2p5()
                         .child(
-                            Icon::new(IconName::BoxOpen)
+                            Icon::new(IconName::Archive)
                                 .size(IconSize::Small)
                                 .color(Color::Muted),
                         )
@@ -566,7 +535,10 @@ impl PickerDelegate for StashListDelegate {
                                     );
                                     Tooltip::element(move |_, cx| {
                                         v_flex()
-                                            .child(Label::new(stash_message.clone()))
+                                            .child(
+                                                Label::new(stash_message.clone())
+                                                    .size(LabelSize::Small),
+                                            )
                                             .child(
                                                 Label::new(format_git_timestamp(
                                                     timestamp,
@@ -614,6 +586,7 @@ impl PickerDelegate for StashListDelegate {
                 .border_color(cx.theme().colors().border_variant)
                 .child(
                     Button::new("drop-stash", "Drop")
+                        .label_size(LabelSize::Small)
                         .key_binding(
                             KeyBinding::for_action_in(
                                 &stash_picker::DropStashItem,
@@ -628,6 +601,7 @@ impl PickerDelegate for StashListDelegate {
                 )
                 .child(
                     Button::new("view-stash", "View")
+                        .label_size(LabelSize::Small)
                         .key_binding(
                             KeyBinding::for_action_in(
                                 &stash_picker::ShowStashItem,
@@ -644,6 +618,7 @@ impl PickerDelegate for StashListDelegate {
                 )
                 .child(
                     Button::new("pop-stash", "Pop")
+                        .label_size(LabelSize::Small)
                         .key_binding(
                             KeyBinding::for_action_in(&menu::SecondaryConfirm, &focus_handle, cx)
                                 .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -654,6 +629,7 @@ impl PickerDelegate for StashListDelegate {
                 )
                 .child(
                     Button::new("apply-stash", "Apply")
+                        .label_size(LabelSize::Small)
                         .key_binding(
                             KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
                                 .map(|kb| kb.size(rems_from_px(12_f32))),

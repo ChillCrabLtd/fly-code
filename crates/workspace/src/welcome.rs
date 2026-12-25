@@ -1,18 +1,17 @@
 use crate::{
     DeploySearch, NewFile, NewTerminal, Open, OpenMode, PathList, RecentWorkspace,
     SerializedWorkspaceLocation, ToggleFileFinder, Workspace, WorkspaceSettings,
-    item::{Item, ItemEvent},
     persistence::WorkspaceDb,
 };
 use git::Clone as GitClone;
 use gpui::WeakEntity;
 use gpui::{
-    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    ParentElement, Render, Styled, Task, TaskExt, Window,
+    Action, App, Context, FocusHandle, Focusable, InteractiveElement, ParentElement, Render,
+    Styled, TaskExt, Window,
 };
 use menu::{SelectNext, SelectPrevious};
 
-use flycode_actions::{Extensions, OpenKeymap, OpenSettings, command_palette};
+use flycode_actions::{Extensions, OpenKeymap, OpenSettings, agent_manager, command_palette};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
@@ -152,7 +151,7 @@ impl SectionEntry {
     }
 }
 
-const CONTENT: (Section<4>, Section<3>) = (
+const CONTENT: (Section<4>, Section<4>) = (
     Section {
         title: "Get Started",
         entries: [
@@ -163,37 +162,42 @@ const CONTENT: (Section<4>, Section<3>) = (
             },
             SectionEntry {
                 icon: IconName::FolderOpen,
-                title: "Open Project",
+                title: "Open Folder…",
                 action: &Open::DEFAULT,
             },
             SectionEntry {
                 icon: IconName::CloudDownload,
-                title: "Clone Repository",
+                title: "Clone Repository…",
                 action: &GitClone,
             },
             SectionEntry {
                 icon: IconName::ListCollapse,
-                title: "Open Command Palette",
+                title: "Command Palette",
                 action: &command_palette::Toggle,
             },
         ],
     },
     Section {
-        title: "Configure",
+        title: "Set Up",
         entries: [
             SectionEntry {
+                icon: IconName::Sparkle,
+                title: "Agents",
+                action: &agent_manager::Open { section: None },
+            },
+            SectionEntry {
                 icon: IconName::Settings,
-                title: "Open Settings",
+                title: "Settings",
                 action: &OpenSettings,
             },
             SectionEntry {
                 icon: IconName::Keyboard,
-                title: "Customize Keymaps",
+                title: "Keymap",
                 action: &OpenKeymap,
             },
             SectionEntry {
                 icon: IconName::Blocks,
-                title: "Explore Extensions",
+                title: "Extensions",
                 action: &Extensions { id: None },
             },
         ],
@@ -220,13 +224,28 @@ impl<const COLS: usize> Section<COLS> {
 }
 
 /// The shortcuts shown in an empty pane of an open project.
-pub(crate) fn shortcut_hints(cx: &mut App) -> impl IntoElement {
-    let hints: [(&'static str, Box<dyn Action>); 4] = [
-        ("Go to File", ToggleFileFinder::default().boxed_clone()),
-        ("Find in Project", DeploySearch::default().boxed_clone()),
-        ("Command Palette", command_palette::Toggle.boxed_clone()),
-        ("New Terminal", NewTerminal::default().boxed_clone()),
-    ];
+pub(crate) fn shortcut_hints(focus_handle: &FocusHandle, cx: &mut App) -> impl IntoElement {
+    let hints = [
+        (
+            "Go to File",
+            Some(ToggleFileFinder::default().boxed_clone()),
+        ),
+        (
+            "Find in Project",
+            Some(DeploySearch::default().boxed_clone()),
+        ),
+        (
+            "Agent Panel",
+            cx.build_action("agent_panel::ToggleFocus", None).log_err(),
+        ),
+        ("New Terminal", Some(NewTerminal::default().boxed_clone())),
+        (
+            "Command Palette",
+            Some(command_palette::Toggle.boxed_clone()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(label, action)| Some((label, action?)));
     v_flex()
         .w_64()
         .gap_2()
@@ -235,21 +254,22 @@ pub(crate) fn shortcut_hints(cx: &mut App) -> impl IntoElement {
             h_flex()
                 .justify_between()
                 .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-                .child(KeyBinding::for_action(&*action, cx).size(rems_from_px(12_f32)))
+                .child(
+                    KeyBinding::for_action_in(&*action, focus_handle, cx)
+                        .size(rems_from_px(12_f32)),
+                )
         }))
 }
 
 pub struct WelcomePage {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    fallback_to_recent_projects: bool,
     recent_workspaces: Option<Vec<RecentWorkspace>>,
 }
 
 impl WelcomePage {
     pub fn new(
         workspace: WeakEntity<Workspace>,
-        fallback_to_recent_projects: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -257,32 +277,29 @@ impl WelcomePage {
         cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
             .detach();
 
-        if fallback_to_recent_projects {
-            let fs = workspace
-                .upgrade()
-                .map(|ws| ws.read(cx).app_state().fs.clone());
-            let db = WorkspaceDb::global(cx);
-            cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-                let Some(fs) = fs else { return };
-                let workspaces = db
-                    .recent_project_workspaces(fs.as_ref())
-                    .await
-                    .log_err()
-                    .unwrap_or_default();
+        let fs = workspace
+            .upgrade()
+            .map(|ws| ws.read(cx).app_state().fs.clone());
+        let db = WorkspaceDb::global(cx);
+        cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
+            let Some(fs) = fs else { return };
+            let workspaces = db
+                .recent_project_workspaces(fs.as_ref())
+                .await
+                .log_err()
+                .unwrap_or_default();
 
-                this.update(cx, |this, cx| {
-                    this.recent_workspaces = Some(workspaces);
-                    cx.notify();
-                })
-                .ok();
+            this.update(cx, |this, cx| {
+                this.recent_workspaces = Some(workspaces);
+                cx.notify();
             })
-            .detach();
-        }
+            .ok();
+        })
+        .detach();
 
         WelcomePage {
             workspace,
             focus_handle,
-            fallback_to_recent_projects,
             recent_workspaces: None,
         }
     }
@@ -387,16 +404,7 @@ impl Render for WelcomePage {
             })
             .collect::<Vec<_>>();
 
-        let showing_recent_projects =
-            self.fallback_to_recent_projects && !recent_projects.is_empty();
-        let second_section = if showing_recent_projects {
-            self.render_recent_project_section(recent_projects)
-                .into_any_element()
-        } else {
-            second_section
-                .render(first_section_entries, &self.focus_handle)
-                .into_any_element()
-        };
+        let first_setup_entry = first_section_entries + recent_projects.len();
 
         h_flex()
             .key_context("Welcome")
@@ -413,149 +421,26 @@ impl Render for WelcomePage {
                     .p_8()
                     .max_w_128()
                     .size_full()
-                    .gap_6()
-                    .justify_center()
                     .overflow_y_scroll()
-                    .child(first_section.render(Default::default(), &self.focus_handle))
-                    .child(second_section),
+                    .child(
+                        v_flex()
+                            .my_auto()
+                            .flex_none()
+                            .w_full()
+                            .gap_6()
+                            .child(first_section.render(Default::default(), &self.focus_handle))
+                            .when(!recent_projects.is_empty(), |this| {
+                                this.child(self.render_recent_project_section(recent_projects))
+                            })
+                            .child(second_section.render(first_setup_entry, &self.focus_handle)),
+                    ),
             )
     }
 }
 
-impl EventEmitter<ItemEvent> for WelcomePage {}
-
 impl Focusable for WelcomePage {
     fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl Item for WelcomePage {
-    type Event = ItemEvent;
-
-    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "Welcome".into()
-    }
-
-    fn show_toolbar(&self) -> bool {
-        false
-    }
-
-    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(crate::item::ItemEvent)) {
-        f(*event)
-    }
-}
-
-impl crate::SerializableItem for WelcomePage {
-    fn serialized_item_kind() -> &'static str {
-        "WelcomePage"
-    }
-
-    fn cleanup(
-        workspace_id: crate::WorkspaceId,
-        alive_items: Vec<crate::ItemId>,
-        _window: &mut Window,
-        cx: &mut App,
-    ) -> Task<gpui::Result<()>> {
-        crate::delete_unloaded_items(
-            alive_items,
-            workspace_id,
-            "welcome_pages",
-            &persistence::WelcomePagesDb::global(cx),
-            cx,
-        )
-    }
-
-    fn deserialize(
-        _project: Entity<project::Project>,
-        workspace: gpui::WeakEntity<Workspace>,
-        workspace_id: crate::WorkspaceId,
-        item_id: crate::ItemId,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<gpui::Result<Entity<Self>>> {
-        if persistence::WelcomePagesDb::global(cx)
-            .get_welcome_page(item_id, workspace_id)
-            .ok()
-            .is_some_and(|is_open| is_open)
-        {
-            Task::ready(Ok(
-                cx.new(|cx| WelcomePage::new(workspace, false, window, cx))
-            ))
-        } else {
-            Task::ready(Err(anyhow::anyhow!("No welcome page to deserialize")))
-        }
-    }
-
-    fn serialize(
-        &mut self,
-        workspace: &mut Workspace,
-        item_id: crate::ItemId,
-        _closing: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Task<gpui::Result<()>>> {
-        let workspace_id = workspace.database_id()?;
-        let db = persistence::WelcomePagesDb::global(cx);
-        Some(cx.background_spawn(
-            async move { db.save_welcome_page(item_id, workspace_id, true).await },
-        ))
-    }
-
-    fn should_serialize(&self, event: &Self::Event) -> bool {
-        event == &ItemEvent::UpdateTab
-    }
-}
-
-mod persistence {
-    use crate::WorkspaceDb;
-    use db::{
-        query,
-        sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
-        sqlez_macros::sql,
-    };
-
-    pub struct WelcomePagesDb(ThreadSafeConnection);
-
-    impl Domain for WelcomePagesDb {
-        const NAME: &str = stringify!(WelcomePagesDb);
-
-        const MIGRATIONS: &[&str] = (&[sql!(
-                    CREATE TABLE welcome_pages (
-                        workspace_id INTEGER,
-                        item_id INTEGER UNIQUE,
-                        is_open INTEGER DEFAULT FALSE,
-
-                        PRIMARY KEY(workspace_id, item_id),
-                        FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
-                        ON DELETE CASCADE
-                    ) STRICT;
-        )]);
-    }
-
-    db::static_connection!(WelcomePagesDb, [WorkspaceDb]);
-
-    impl WelcomePagesDb {
-        query! {
-            pub async fn save_welcome_page(
-                item_id: crate::ItemId,
-                workspace_id: crate::WorkspaceId,
-                is_open: bool
-            ) -> Result<()> {
-                INSERT OR REPLACE INTO welcome_pages(item_id, workspace_id, is_open)
-                VALUES (?, ?, ?)
-            }
-        }
-
-        query! {
-            pub fn get_welcome_page(
-                item_id: crate::ItemId,
-                workspace_id: crate::WorkspaceId
-            ) -> Result<bool> {
-                SELECT is_open
-                FROM welcome_pages
-                WHERE item_id = ? AND workspace_id = ?
-            }
-        }
     }
 }
 

@@ -7,7 +7,6 @@ use ui::IntoElement;
 use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
-    pages::{render_external_agents_page, render_mcp_servers_page},
 };
 
 /// The pages of the settings window, in the order of the sidebar.
@@ -1767,46 +1766,48 @@ fn keymap_page() -> SettingsPage {
 fn agents_page() -> SettingsPage {
     SettingsPage {
         title: "Agents",
-        description: "Connect AI agents and MCP servers.",
+        description: "Agents and what they work with.",
         items: Box::new([
-            SettingsPageItem::SectionHeader("Agent Client Protocol"),
-            SettingsPageItem::SubPageLink(SubPageLink {
-                title: "External Agents".into(),
-                r#type: Default::default(),
-                json_path: Some("agent_servers"),
+            SettingsPageItem::SectionHeader("Agents"),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Agents, MCP Servers, Skills and Instructions".into(),
                 description: Some(
-                    "View, add, and remove agents connected through the Agent Client Protocol."
+                    "Install agents, and see and change what they use in every project and in \
+                     this one."
                         .into(),
                 ),
-                search_aliases: &[
-                    "acp",
-                    "agent client protocol",
-                    "amp",
-                    "claude agent",
-                    "claude code",
-                    "codex",
-                    "copilot cli",
-                    "cursor",
-                    "external agent",
-                    "factory droid",
-                    "github copilot",
-                    "grok build",
-                    "junie",
-                    "opencode",
-                ],
-                files: USER,
-                render: render_external_agents_page,
+                button_text: "Open Agent Manager".into(),
+                on_click: Arc::new(|settings_window, window, cx| {
+                    let Some(original_window) = settings_window.original_window else {
+                        return;
+                    };
+                    original_window
+                        .update(cx, |_workspace, original_window, cx| {
+                            original_window.dispatch_action(
+                                flycode_actions::agent_manager::Open::default().boxed_clone(),
+                                cx,
+                            );
+                            original_window.activate_window();
+                        })
+                        .ok();
+                    window.remove_window();
+                }),
+                files: USER | PROJECT,
             }),
-            SettingsPageItem::SubPageLink(SubPageLink {
-                title: "MCP Servers".into(),
-                r#type: Default::default(),
-                json_path: Some("context_servers"),
-                description: Some(
-                    "View, add, configure, and remove Model Context Protocol servers.".into(),
-                ),
-                search_aliases: &["context server", "mcp", "model context protocol"],
-                files: USER,
-                render: render_mcp_servers_page,
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "MCP Server Timeout",
+                description: "How many seconds Fly Code waits for an MCP server that has no timeout of its own.",
+                field: Box::new(SettingField {
+                    json_path: Some("context_server_timeout"),
+                    pick: |settings_content| {
+                        settings_content.project.context_server_timeout.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.project.context_server_timeout = value;
+                    },
+                }),
+                metadata: None,
+                files: USER | PROJECT,
             }),
         ]),
     }
@@ -2098,7 +2099,6 @@ mod tests {
     fn no_text_names_zed(cx: &mut App) {
         let pages = init(cx);
         let mut all_texts = texts(&language_settings_data());
-        all_texts.extend(texts(&[crate::pages::mcp_server_timeout_item()]));
         for page in &pages {
             all_texts.extend([page.title.to_string(), page.description.to_string()]);
             all_texts.extend(texts(&page.items));
@@ -2115,7 +2115,6 @@ mod tests {
             .map(|page| page.items)
             .collect::<Vec<_>>();
         item_lists.push(language_settings_data());
-        item_lists.push(Box::new([crate::pages::mcp_server_timeout_item()]));
 
         init_renderers(cx);
         let renderers = cx.default_global::<SettingFieldRenderer>().clone();

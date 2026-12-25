@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,10 +7,11 @@ use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
 use context_server::client::StdinPrefix;
 use context_server::oauth::{self, McpOAuthTokenProvider, OAuthDiscovery, OAuthSession};
+use context_server::secrets;
 use context_server::transport::HttpTransport;
 use context_server::{ContextServer, ContextServerCommand, ContextServerId};
 use credentials_provider::CredentialsProvider;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use gpui::{
     App, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, TaskExt, WeakEntity, actions,
 };
@@ -24,6 +26,7 @@ use util::{ResultExt as _, rel_path::RelPath};
 use crate::{
     Project,
     project_settings::{ContextServerSettings, OAuthClientSettings, ProjectSettings},
+    trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
 
@@ -174,6 +177,38 @@ impl ContextServerConfiguration {
         match self {
             ContextServerConfiguration::Custom { command, .. } => Some(command),
             ContextServerConfiguration::Http { .. } => None,
+        }
+    }
+
+    /// Hides the secrets of the configuration in a text such as an error of the server.
+    pub fn redact(&self, text: &str) -> String {
+        match self {
+            ContextServerConfiguration::Custom { command, .. } => {
+                let env = command
+                    .env
+                    .iter()
+                    .flatten()
+                    .filter(|(name, _)| secrets::is_secret_name(name))
+                    .map(|(_, value)| value.as_str());
+                secrets::redact(text, secrets::secret_args(&command.args).chain(env))
+            }
+            ContextServerConfiguration::Http {
+                url,
+                headers,
+                oauth,
+                ..
+            } => {
+                let client_secret = oauth
+                    .as_ref()
+                    .and_then(|oauth| oauth.client_secret.as_deref());
+                let values = headers
+                    .values()
+                    .map(String::as_str)
+                    .chain(url.query())
+                    .chain(url.password())
+                    .chain(client_secret);
+                secrets::redact(text, values)
+            }
         }
     }
 
@@ -408,6 +443,13 @@ impl ContextServerStore {
                     this.available_context_servers_changed(cx);
                 }
             }));
+            if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
+                subscriptions.push(cx.subscribe(&trusted_worktrees, |this, _, event, cx| {
+                    if matches!(event, TrustedWorktreesEvent::Trusted(..)) {
+                        this.available_context_servers_changed(cx);
+                    }
+                }));
+            }
         }
 
         let mut this = Self {
@@ -620,7 +662,8 @@ impl ContextServerStore {
     }
 
     /// Watches a running server's transport and initiates the OAuth flow if it
-    /// shuts down on an authentication challenge.
+    /// shuts down on an authentication challenge. A server that ends by itself is shown
+    /// as failed.
     ///
     /// MCP servers may accept `initialize` unauthenticated and only send a 401
     /// with a `WWW-Authenticate` challenge on a later request or notification.
@@ -634,21 +677,81 @@ impl ContextServerStore {
         server: Arc<ContextServer>,
         cx: &mut AsyncApp,
     ) -> Task<()> {
-        let Some(shutdown) = server
-            .client()
-            .and_then(|client| client.wait_for_shutdown())
-        else {
+        let Some(client) = server.client() else {
             return Task::ready(());
         };
+        let shutdown = client.wait_for_shutdown();
+        let exit = client.wait_for_exit();
+        drop(client);
         cx.spawn(async move |cx| {
-            let Some(www_authenticate) = shutdown.await else {
-                return;
+            let shutdown = async {
+                match shutdown {
+                    Some(shutdown) => shutdown.await,
+                    None => None,
+                }
             };
-            this.update(cx, |this, cx| {
-                this.handle_auth_challenge(server, www_authenticate, cx);
-            })
-            .log_err();
+            let exit = async {
+                match exit {
+                    Some(exit) => exit.await,
+                    None => None,
+                }
+            };
+            let mut shutdown = pin!(shutdown.fuse());
+            let mut exit = pin!(exit.fuse());
+            loop {
+                futures::select! {
+                    www_authenticate = shutdown => {
+                        if let Some(www_authenticate) = www_authenticate {
+                            this.update(cx, |this, cx| {
+                                this.handle_auth_challenge(server, www_authenticate, cx);
+                            })
+                            .log_err();
+                            return;
+                        }
+                    }
+                    message = exit => {
+                        if let Some(message) = message {
+                            this.update(cx, |this, cx| this.handle_exit(server, message, cx))
+                                .log_err();
+                            return;
+                        }
+                    }
+                    complete => return,
+                }
+            }
         })
+    }
+
+    /// Shows that a running server has ended by itself.
+    fn handle_exit(
+        &mut self,
+        server: Arc<ContextServer>,
+        message: Arc<str>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = server.id();
+        let Some(ContextServerState::Running {
+            server: running_server,
+            configuration,
+            ..
+        }) = self.servers.get(&id)
+        else {
+            return;
+        };
+        if !Arc::ptr_eq(running_server, &server) {
+            return;
+        }
+        let configuration = configuration.clone();
+        server.stop().log_err();
+        self.update_server_state(
+            id,
+            ContextServerState::Error {
+                server,
+                error: configuration.redact(&message).into(),
+                configuration,
+            },
+            cx,
+        );
     }
 
     fn handle_auth_challenge(
@@ -761,6 +864,17 @@ impl ContextServerStore {
         configuration: Arc<ContextServerConfiguration>,
         cx: &mut AsyncApp,
     ) -> Result<(Arc<ContextServer>, Arc<ContextServerConfiguration>)> {
+        if matches!(
+            configuration.as_ref(),
+            ContextServerConfiguration::Custom { .. }
+        ) {
+            anyhow::ensure!(
+                this.update(cx, |this, cx| {
+                    TrustedWorktrees::can_run_programs(&this.worktree_store, cx)
+                })?,
+                "It starts once you trust this project."
+            );
+        }
         let remote = configuration.remote();
         let needs_remote_command = match configuration.as_ref() {
             ContextServerConfiguration::Custom { .. } => remote,
@@ -1659,7 +1773,7 @@ impl ContextServerStore {
                     this.update(cx, |_this, cx| {
                         cx.emit(ServerStatusChangedEvent {
                             server_id: id,
-                            status: ContextServerStatus::Error(err.to_string().into()),
+                            status: ContextServerStatus::Error(format!("{err:#}").into()),
                         });
                         cx.notify();
                     })?;
@@ -1707,11 +1821,12 @@ async fn resolve_start_failure(
                 url.clone()
             }
             _ => {
-                log::error!("{id} context server failed to start: {err}");
+                let error = configuration.redact(&format!("{err:#}"));
+                log::error!("{id} context server failed to start: {error}");
                 return ContextServerState::Error {
                     configuration,
                     server,
-                    error: err.to_string().into(),
+                    error: error.into(),
                 };
             }
         };
@@ -1725,11 +1840,12 @@ async fn resolve_start_failure(
                     .log_err();
             }
             _ => {
-                log::error!("{id} context server failed to start: {err}");
+                let error = configuration.redact(&format!("{err:#}"));
+                log::error!("{id} context server failed to start: {error}");
                 return ContextServerState::Error {
                     configuration,
                     server,
-                    error: err.to_string().into(),
+                    error: error.into(),
                 };
             }
         }

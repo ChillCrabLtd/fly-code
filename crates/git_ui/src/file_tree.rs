@@ -2,6 +2,8 @@
 
 use collections::HashSet;
 use git::repository::RepoPath;
+use smallvec::SmallVec;
+use std::ops::Range;
 use ui::SharedString;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,12 +24,17 @@ pub(crate) enum FileTreeRow {
 }
 
 impl FileTreeRow {
-    #[cfg(test)]
     pub(crate) fn depth(&self) -> usize {
         match self {
             Self::Directory { depth, .. } | Self::File { depth, .. } => *depth,
         }
     }
+}
+
+/// Returns the depths of some rows, to draw the guides next to them.
+pub(crate) fn row_depths(rows: &[FileTreeRow], range: Range<usize>) -> SmallVec<[usize; 64]> {
+    let rows = rows.get(range.start.min(rows.len())..range.end.min(rows.len()));
+    rows.into_iter().flatten().map(FileTreeRow::depth).collect()
 }
 
 /// Lists the visible rows. Directories come before files, and everything is expanded unless its

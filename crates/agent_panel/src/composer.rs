@@ -1,554 +1,597 @@
-//! The message box below a session, with the files to send along and the session's options.
+//! The message box: the text being written and what is sent along with it.
+//!
+//! A composer does not need a session. The panel shows one while the agent still starts and hands
+//! it to the session afterwards, so nothing that was typed gets lost.
 
-use crate::{SendMessage, StopGeneration, thread_view::ThreadView};
-use acp_thread::TokenUsageRatio;
-use agent_client_protocol::v2::schema as acp_v2;
+use crate::{
+    attachments::{Attachment, AttachmentChip, ContextItem, file_name, image_format},
+    context::DROP_GROUP,
+    mentions::MentionProvider,
+    prose::MAX_CONTENT_WIDTH,
+};
+use editor::{Editor, EditorEvent, HighlightKey, actions::Paste};
 use gpui::{
-    Anchor, AnyElement, App, Context, Focusable as _, PathPromptOptions, SharedString, Window, px,
+    AnyElement, App, ClipboardEntry, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    HighlightStyle, Image, SharedString, Subscription, WeakEntity, Window,
 };
-use std::path::PathBuf;
-use ui::{
-    CircularProgress, ContextMenu, ContextMenuEntry, DocumentationSide, PopoverMenu, TintColor,
-    Tooltip, prelude::*,
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
 };
-use util::ResultExt as _;
+use ui::{Tooltip, prelude::*};
+use workspace::{DraggedSelection, DraggedTab, Workspace};
 
-/// A choice between several values that the session offers, such as its mode or its model.
-struct Selector {
-    id: SelectorId,
-    name: SharedString,
-    current: acp_v2::SessionConfigValueId,
-    groups: Vec<(Option<SharedString>, Vec<acp_v2::SessionConfigSelectOption>)>,
+/// The largest image that is sent. Agents refuse bigger ones.
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The height of the list of files and commands. It is more than fits below the box, so that the
+/// list opens above it.
+const MENTION_MENU_LINES: usize = 10;
+
+/// A message that was written but not sent yet.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Draft {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
 }
 
-#[derive(Clone)]
-enum SelectorId {
-    Mode,
-    Option(acp_v2::SessionConfigId),
-}
-
-impl Selector {
-    fn current_name(&self) -> SharedString {
-        self.groups
-            .iter()
-            .flat_map(|(_, options)| options)
-            .find(|option| option.value == self.current)
-            .map(|option| option.name.clone().into())
-            .unwrap_or_else(|| self.name.clone())
+impl Draft {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.attachments.is_empty()
     }
 }
 
-impl ThreadView {
-    pub(crate) fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            if !self.files.contains(&path) {
-                self.files.push(path);
-            }
+/// A command that the agent offers, such as `/review`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentCommand {
+    pub name: SharedString,
+    pub description: SharedString,
+}
+
+pub(crate) struct Composer {
+    pub(crate) editor: Entity<Editor>,
+    pub(crate) attachments: Vec<Attachment>,
+    pub(crate) commands: Vec<AgentCommand>,
+    agent_name: SharedString,
+    /// Whether the agent reads images, once it is known.
+    accepts_images: Option<bool>,
+    notice: Option<SharedString>,
+    placeholder: SharedString,
+    /// The earlier message that was brought back, counted from the latest one, and its text.
+    recalled: Option<(usize, String)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Composer {
+    pub(crate) fn new(
+        agent_name: SharedString,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let this = cx.weak_entity();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::auto_height(1, 12, window, cx);
+            editor.set_soft_wrap();
+            editor.set_show_indent_guides(false, cx);
+            editor.set_show_completions_on_input(Some(true));
+            editor.set_context_menu_entry_range(MENTION_MENU_LINES..=MENTION_MENU_LINES);
+            editor.set_completion_provider(Some(Rc::new(MentionProvider::new(this, workspace))));
+            editor
+        });
+        let subscriptions = vec![
+            cx.observe(&editor, |_, _, cx| cx.notify()),
+            cx.subscribe(&editor, |this, _, event, cx| {
+                if matches!(event, EditorEvent::BufferEdited) {
+                    this.text_changed(cx);
+                }
+            }),
+        ];
+        Self {
+            editor,
+            attachments: Vec::new(),
+            commands: Vec::new(),
+            agent_name,
+            accepts_images: None,
+            notice: None,
+            placeholder: SharedString::default(),
+            recalled: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(crate) fn text(&self, cx: &App) -> String {
+        self.editor.read(cx).text(cx)
+    }
+
+    pub(crate) fn is_empty(&self, cx: &App) -> bool {
+        self.attachments.is_empty() && self.text(cx).trim().is_empty()
+    }
+
+    pub(crate) fn is_choosing_mention(&self, cx: &App) -> bool {
+        self.editor.read(cx).has_visible_completions_menu()
+    }
+
+    pub(crate) fn set_agent_name(&mut self, agent_name: SharedString) {
+        self.agent_name = agent_name;
+    }
+
+    pub(crate) fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = placeholder.into();
+        if self.placeholder != placeholder {
+            self.editor.update(cx, |editor, cx| {
+                editor.set_placeholder_text(&placeholder, window, cx)
+            });
+            self.placeholder = placeholder;
+        }
+    }
+
+    pub(crate) fn set_accepts_images(&mut self, accepts_images: bool, cx: &mut Context<Self>) {
+        self.accepts_images = Some(accepts_images);
+        if !accepts_images && self.attachments.iter().any(Attachment::is_image) {
+            self.attachments.retain(|attachment| !attachment.is_image());
+            self.refuse_images();
         }
         cx.notify();
     }
 
-    fn current_file(&self, cx: &App) -> Option<PathBuf> {
-        let workspace = self.workspace.upgrade()?;
-        let workspace = workspace.read(cx);
-        let path = workspace.active_item(cx)?.project_path(cx)?;
-        workspace.project().read(cx).absolute_path(&path, cx)
+    fn refuse_images(&mut self) {
+        self.notice = Some(
+            format!(
+                "{} does not read images. Save the image and attach the file instead.",
+                self.agent_name
+            )
+            .into(),
+        );
     }
 
-    fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Attach".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            this.update(cx, |this, cx| this.add_files(paths, cx)).ok();
-        })
-        .detach();
+    /// Takes everything out of the box, to send it.
+    /// What is in the box now.
+    pub(crate) fn draft(&self, cx: &App) -> Draft {
+        Draft {
+            text: self.text(cx).trim().to_string(),
+            attachments: self.attachments.clone(),
+        }
     }
 
-    fn insert_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn take(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Draft {
+        let text = self.text(cx).trim().to_string();
+        let attachments = std::mem::take(&mut self.attachments);
+        self.notice = None;
+        self.recalled = None;
+        self.editor
+            .update(cx, |editor, cx| editor.clear(window, cx));
+        cx.notify();
+        Draft { text, attachments }
+    }
+
+    /// Puts a message in the box, replacing what is there.
+    pub(crate) fn set_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachments = draft.attachments;
+        self.set_text(draft.text, window, cx);
+    }
+
+    pub(crate) fn set_text(
+        &mut self,
+        text: impl Into<std::sync::Arc<str>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editor.update(cx, |editor, cx| {
-            let text = editor.text(cx);
-            editor.set_text(format!("/{name} {}", text.trim_start()), window, cx);
+            editor.set_text(text, window, cx);
             editor.move_to_end(&Default::default(), window, cx);
         });
-        self.editor.focus_handle(cx).focus(window, cx);
-    }
-
-    fn set_selector(
-        &mut self,
-        id: SelectorId,
-        value: acp_v2::SessionConfigValueId,
-        cx: &mut Context<Self>,
-    ) {
-        match id {
-            SelectorId::Mode => {
-                let session = self.session_id(cx);
-                let connection = self.thread.read(cx).connection().clone();
-                let Some(modes) = connection.session_modes(&session, cx) else {
-                    return;
-                };
-                let change = modes.set_mode(value, cx);
-                self.await_change(change, cx);
-            }
-            SelectorId::Option(option) => {
-                self.set_option(option, acp_v2::SessionConfigOptionValue::Id { value }, cx)
-            }
-        }
-    }
-
-    fn set_option(
-        &mut self,
-        id: acp_v2::SessionConfigId,
-        value: acp_v2::SessionConfigOptionValue,
-        cx: &mut Context<Self>,
-    ) {
-        let session = self.session_id(cx);
-        let connection = self.thread.read(cx).connection().clone();
-        let Some(options) = connection.session_config_options(&session, cx) else {
-            return;
-        };
-        let change = options.set_config_option(id, value, cx);
-        self.await_change(change, cx);
-    }
-
-    fn await_change<T: 'static>(
-        &mut self,
-        change: gpui::Task<anyhow::Result<T>>,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            let result = change.await;
-            this.update(cx, |this, cx| {
-                if let Err(error) = result {
-                    this.set_error(SharedString::from(format!("{error:#}")), cx);
-                }
-                cx.notify();
-            })
-            .log_err();
-        })
-        .detach();
         cx.notify();
     }
 
-    /// The session's options. Its modes are only used when it has no options, which replace them.
-    fn session_options(
-        &self,
-        cx: &App,
-    ) -> (
-        Vec<Selector>,
-        Vec<(acp_v2::SessionConfigId, SharedString, bool)>,
+    /// Brings back an earlier message, or the one after it. Returns whether that was possible,
+    /// which it is only while the box is empty or still holds an earlier message unchanged.
+    pub(crate) fn recall(
+        &mut self,
+        earlier: bool,
+        messages: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = self.text(cx);
+        let current = self
+            .recalled
+            .take()
+            .filter(|(_, recalled)| *recalled == text)
+            .map(|(index, _)| index);
+        if current.is_none() && (!earlier || !self.is_empty(cx)) {
+            return false;
+        }
+        let next = match (current, earlier) {
+            (None, _) => Some(0),
+            (Some(index), true) => Some(index + 1).filter(|index| *index < messages.len()),
+            (Some(0), false) => {
+                self.set_text("", window, cx);
+                return true;
+            }
+            (Some(index), false) => Some(index - 1),
+        };
+        let next = next.or(current);
+        let Some((index, message)) =
+            next.and_then(|index| Some((index, messages.iter().rev().nth(index)?.clone())))
+        else {
+            return false;
+        };
+        if current != Some(index) {
+            self.set_text(message.as_str(), window, cx);
+        }
+        self.recalled = Some((index, message));
+        true
+    }
+
+    pub(crate) fn add_context(
+        &mut self,
+        items: impl IntoIterator<Item = ContextItem>,
+        cx: &mut Context<Self>,
     ) {
-        let session = self.session_id(cx);
-        let connection = self.thread.read(cx).connection();
-        let options = connection
-            .session_config_options(&session, cx)
-            .map(|options| options.config_options())
-            .unwrap_or_default();
-        let mut selectors = Vec::new();
-        let mut switches = Vec::new();
-        for option in options {
-            match option.kind {
-                acp_v2::SessionConfigKind::Select(select) => {
-                    let groups = match select.options {
-                        acp_v2::SessionConfigSelectOptions::Ungrouped(options) => {
-                            vec![(None, options)]
-                        }
-                        acp_v2::SessionConfigSelectOptions::Grouped(groups) => groups
-                            .into_iter()
-                            .map(|group| (Some(group.name.into()), group.options))
-                            .collect(),
-                        _ => continue,
-                    };
-                    selectors.push(Selector {
-                        id: SelectorId::Option(option.config_id),
-                        name: option.name.into(),
-                        current: select.current_value,
-                        groups,
-                    });
+        for item in items {
+            match item {
+                ContextItem::Path(path) => self.add_paths(vec![path], cx),
+                item => self.attach(item.into()),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether another file or folder of that name is attached, so the name alone is not enough.
+    pub(crate) fn has_other_path_named(&self, name: &str, path: &Path) -> bool {
+        self.attachments.iter().any(|attachment| {
+            attachment
+                .path()
+                .is_some_and(|other| other != path && file_name(other) == name)
+        })
+    }
+
+    /// Adds a file that the user picked by its name inside the message.
+    pub(crate) fn add_mention(&mut self, path: PathBuf, text: String, cx: &mut Context<Self>) {
+        let mut attachment = Attachment::from(ContextItem::Path(path));
+        attachment.mention = Some(text);
+        self.attach(attachment);
+        cx.notify();
+    }
+
+    fn attach(&mut self, attachment: Attachment) {
+        self.notice = None;
+        if !self
+            .attachments
+            .iter()
+            .any(|existing| existing.kind == attachment.kind)
+        {
+            self.attachments.push(attachment);
+        }
+    }
+
+    /// Adds files. Images are sent as pictures if the agent can read them, and as files if not.
+    pub(crate) fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            let format = image_format(&path).filter(|_| self.accepts_images != Some(false));
+            let Some(format) = format else {
+                self.attach(ContextItem::Path(path).into());
+                continue;
+            };
+            let bytes = cx.background_spawn({
+                let path = path.clone();
+                async move {
+                    if std::fs::metadata(&path)?.len() > MAX_IMAGE_BYTES {
+                        anyhow::bail!("the image is too large");
+                    }
+                    Ok(std::fs::read(&path)?)
                 }
-                acp_v2::SessionConfigKind::Boolean(boolean) => {
-                    switches.push((option.config_id, option.name.into(), boolean.current_value));
+            });
+            cx.spawn(async move |this, cx| {
+                let bytes = bytes.await;
+                this.update(cx, |this, cx| {
+                    match bytes {
+                        Ok(bytes) => this.attach(Attachment::image(
+                            file_name(&path),
+                            Image::from_bytes(format, bytes),
+                        )),
+                        Err(_) => this.attach(ContextItem::Path(path).into()),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Attaches files and images from the clipboard. Returns whether there were any.
+    fn paste(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => {
+                    self.add_paths(paths.paths().to_vec(), cx);
+                    return true;
+                }
+                ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                    if self.accepts_images == Some(false) {
+                        self.refuse_images();
+                    } else if image.bytes.len() as u64 > MAX_IMAGE_BYTES {
+                        self.notice = Some("The image is larger than 10 MB.".into());
+                    } else {
+                        let count = self
+                            .attachments
+                            .iter()
+                            .filter(|attachment| attachment.is_image())
+                            .count();
+                        self.attach(Attachment::image(
+                            format!("Image {}", count + 1),
+                            image.clone(),
+                        ));
+                    }
+                    cx.notify();
+                    return true;
                 }
                 _ => {}
             }
         }
-        if selectors.is_empty()
-            && switches.is_empty()
-            && let Some(modes) = connection.session_modes(&session, cx)
-        {
-            let options = modes.all_modes();
-            if options.len() > 1 {
-                selectors.push(Selector {
-                    id: SelectorId::Mode,
-                    name: "Mode".into(),
-                    current: modes.current_mode(),
-                    groups: vec![(None, options)],
-                });
+        false
+    }
+
+    fn text_changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.text(cx);
+        self.attachments.retain(|attachment| {
+            attachment
+                .mention
+                .as_ref()
+                .is_none_or(|mention| text.contains(mention.as_str()))
+        });
+
+        let mut ranges = Vec::new();
+        for attachment in &self.attachments {
+            if let Some(mention) = &attachment.mention {
+                ranges.extend(
+                    text.match_indices(mention.as_str())
+                        .map(|(start, mention)| start..start + mention.len()),
+                );
             }
         }
-        (selectors, switches)
+        if let Some(command) = text.strip_prefix('/') {
+            let name = command.split_whitespace().next().unwrap_or_default();
+            if self.commands.iter().any(|command| command.name == name) {
+                ranges.push(0..name.len() + 1);
+            }
+        }
+        ranges.sort_by_key(|range| range.start);
+        let accent = cx.theme().colors().text_accent;
+        self.editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let ranges = ranges
+                .into_iter()
+                .map(|range| {
+                    let start = multi_buffer::MultiBufferOffset(range.start);
+                    let end = multi_buffer::MultiBufferOffset(range.end);
+                    snapshot.anchor_after(start)..snapshot.anchor_before(end)
+                })
+                .collect();
+            editor.highlight_text(
+                HighlightKey::Editor,
+                ranges,
+                HighlightStyle {
+                    color: Some(accent),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.notify();
     }
 
-    fn render_selector(
-        &self,
-        index: usize,
-        selector: Selector,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let this = cx.weak_entity();
-        let label = selector.current_name();
-        let name = selector.name.clone();
-        let selector = std::rc::Rc::new(selector);
-        PopoverMenu::new(("session-option", index))
-            .anchor(Anchor::BottomLeft)
-            .trigger_with_tooltip(
-                Button::new(("session-option-trigger", index), label)
-                    .label_size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .truncate(true)
-                    .disabled(self.is_disconnected())
-                    .end_icon(
-                        Icon::new(IconName::ChevronDown)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-                Tooltip::text(name),
-            )
-            .menu(move |window, cx| {
-                let selector = selector.clone();
-                let this = this.clone();
-                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    for (group, options) in &selector.groups {
-                        menu = menu.header(group.clone().unwrap_or_else(|| selector.name.clone()));
-                        for option in options {
-                            let this = this.clone();
-                            let id = selector.id.clone();
-                            let value = option.value.clone();
-                            menu = menu.item(
-                                ContextMenuEntry::new(option.name.clone())
-                                    .toggleable(IconPosition::End, option.value == selector.current)
-                                    .when_some(option.description.clone(), with_description)
-                                    .handler(move |window, cx| {
-                                        this.update(cx, |this, cx| {
-                                            this.set_selector(id.clone(), value.clone(), cx);
-                                            this.editor.focus_handle(cx).focus(window, cx);
-                                        })
-                                        .ok();
-                                    }),
-                            );
-                        }
-                    }
-                    menu
-                }))
-            })
-    }
-
-    fn render_attach_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let this = cx.weak_entity();
-        PopoverMenu::new("attach")
-            .anchor(Anchor::BottomLeft)
-            .trigger_with_tooltip(
-                IconButton::new("attach-trigger", IconName::Plus)
-                    .icon_size(IconSize::Small)
-                    .icon_color(Color::Muted)
-                    .disabled(self.is_disconnected())
-                    .aria_label("Attach Files and Commands"),
-                Tooltip::text("Attach Files and Commands"),
-            )
-            .menu(move |window, cx| {
-                let view = this.upgrade()?;
-                let current_file = view.read(cx).current_file(cx);
-                let commands = view
-                    .read(cx)
-                    .thread
-                    .read(cx)
-                    .available_commands()
-                    .iter()
-                    .map(|command| {
-                        (
-                            command.name().to_string(),
-                            command.description().to_string(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let this = this.clone();
-                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    menu = menu
-                        .item(
-                            ContextMenuEntry::new("Current File")
-                                .icon(IconName::File)
-                                .icon_color(Color::Muted)
-                                .disabled(current_file.is_none())
-                                .handler({
-                                    let this = this.clone();
-                                    move |window, cx| {
-                                        let paths = current_file.iter().cloned().collect();
-                                        this.update(cx, |this, cx| {
-                                            this.add_files(paths, cx);
-                                            this.editor.focus_handle(cx).focus(window, cx);
-                                        })
-                                        .ok();
-                                    }
-                                }),
-                        )
-                        .item(
-                            ContextMenuEntry::new("Choose Files…")
-                                .icon(IconName::Paperclip)
-                                .icon_color(Color::Muted)
-                                .handler({
-                                    let this = this.clone();
-                                    move |window, cx| {
-                                        this.update(cx, |this, cx| this.choose_files(window, cx))
-                                            .ok();
-                                    }
-                                }),
-                        );
-                    if !commands.is_empty() {
-                        menu = menu.separator().header("Commands");
-                    }
-                    for (name, description) in commands {
-                        let this = this.clone();
-                        menu = menu.item(
-                            ContextMenuEntry::new(format!("/{name}"))
-                                .when(!description.is_empty(), |entry| {
-                                    with_description(entry, description)
-                                })
-                                .handler(move |window, cx| {
-                                    this.update(cx, |this, cx| {
-                                        this.insert_command(&name, window, cx)
-                                    })
-                                    .ok();
-                                }),
-                        );
-                    }
-                    menu
-                }))
-            })
-    }
-
-    fn render_files(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.files.is_empty() {
+    fn render_attachments(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.attachments.is_empty() {
             return None;
         }
-        let colors = cx.theme().colors();
+        Some(
+            h_flex().w_full().flex_wrap().gap_1().px_1().children(
+                self.attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, attachment)| {
+                        AttachmentChip::new(("attachment", index), attachment, cx)
+                            .render(cx)
+                            .pr_0p5()
+                            .child(
+                                IconButton::new(("remove-attachment", index), IconName::Close)
+                                    .icon_size(IconSize::XSmall)
+                                    .size(ButtonSize::None)
+                                    .icon_color(Color::Muted)
+                                    .aria_label("Remove")
+                                    .tooltip(Tooltip::text("Remove"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if index < this.attachments.len() {
+                                            this.attachments.remove(index);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                    }),
+            ),
+        )
+    }
+
+    fn render_notice(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let notice = self.notice.clone()?;
         Some(
             h_flex()
                 .w_full()
-                .flex_wrap()
-                .gap_1()
-                .children(self.files.iter().enumerate().map(|(index, path)| {
-                    let name = path
-                        .file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned();
-                    h_flex()
-                        .id(("attached-file", index))
-                        .max_w_full()
-                        .min_w_0()
-                        .pl_1p5()
-                        .gap_1()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(colors.border_variant)
-                        .bg(colors.element_background)
-                        .tooltip(Tooltip::text(path.to_string_lossy().into_owned()))
-                        .child(
-                            Icon::new(IconName::File)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .child(Label::new(name).size(LabelSize::Small).truncate()),
-                        )
-                        .child(
-                            IconButton::new(("remove-file", index), IconName::Close)
-                                .icon_size(IconSize::XSmall)
-                                .icon_color(Color::Muted)
-                                .aria_label("Remove")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if index < this.files.len() {
-                                        this.files.remove(index);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                })),
-        )
-    }
-
-    fn render_usage(&self, cx: &App) -> Option<impl IntoElement + use<>> {
-        let thread = self.thread.read(cx);
-        let usage = thread.token_usage()?;
-        let used = usage.used_tokens?;
-        let max = usage.max_tokens.filter(|max| *max > 0)?;
-        let color = match usage.ratio() {
-            TokenUsageRatio::Normal => cx.theme().colors().icon_muted,
-            TokenUsageRatio::Warning => cx.theme().status().warning,
-            TokenUsageRatio::Exceeded => cx.theme().status().error,
-        };
-        let mut text = format!(
-            "Context: {} of {} tokens",
-            short_number(used),
-            short_number(max)
-        );
-        if let Some(cost) = thread.cost() {
-            text.push_str(&format!(" · {:.2} {}", cost.amount, cost.currency));
-        }
-        Some(
-            h_flex()
-                .id("token-usage")
-                .flex_none()
-                .size_5()
-                .justify_center()
-                .tooltip(Tooltip::text(text))
+                .px_1()
+                .gap_1p5()
+                .items_start()
                 .child(
-                    CircularProgress::new(used.min(max) as f32, max as f32, px(14.), cx)
-                        .stroke_width(px(2.))
-                        .progress_color(color),
+                    h_flex().h_5().flex_none().child(
+                        Icon::new(IconName::Info)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new(notice)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                )
+                .child(
+                    IconButton::new("dismiss-composer-notice", IconName::Close)
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(Color::Muted)
+                        .aria_label("Dismiss")
+                        .tooltip(Tooltip::text("Dismiss"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
                 ),
         )
     }
+}
 
-    pub(crate) fn render_composer(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let focus = self.editor.focus_handle(cx);
-        let colors = cx.theme().colors();
-        let border = if focus.contains_focused(window, cx) {
-            colors.border_focused
-        } else {
-            colors.border
-        };
-        let is_empty = self.files.is_empty() && self.editor.read(cx).text(cx).trim().is_empty();
-        let (selectors, switches) = self.session_options(cx);
-        let submit = if self.is_running(cx) {
-            IconButton::new("stop", IconName::Stop)
-                .icon_size(IconSize::Small)
-                .icon_color(Color::Error)
-                .style(ButtonStyle::Tinted(TintColor::Error))
-                .aria_label("Stop")
-                .tooltip(Tooltip::for_action_title_in(
-                    "Stop",
-                    &StopGeneration,
-                    &focus,
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.stop(&StopGeneration, window, cx);
-                }))
-        } else {
-            let is_disabled = is_empty || self.is_disconnected();
-            IconButton::new("send", IconName::Send)
-                .icon_size(IconSize::Small)
-                .icon_color(if is_disabled {
-                    Color::Disabled
-                } else {
-                    Color::Accent
-                })
-                .style(ButtonStyle::Filled)
-                .disabled(is_disabled)
-                .aria_label("Send")
-                .tooltip(Tooltip::for_action_title_in("Send", &SendMessage, &focus))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.send_message(&SendMessage, window, cx);
-                }))
-        };
-        div()
-            .w_full()
-            .flex_none()
-            .p_2()
-            .border_t_1()
-            .border_color(colors.border_variant)
-            .child(
-                v_flex()
-                    .key_context("AgentComposer")
-                    .w_full()
-                    .p_1p5()
-                    .gap_1p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(colors.editor_background)
-                    .children(self.render_files(cx))
-                    .child(
-                        div()
-                            .w_full()
-                            .px_1()
-                            .cursor_text()
-                            .child(self.editor.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .items_end()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .gap_0p5()
-                                    .child(self.render_attach_menu(cx))
-                                    .children(selectors.into_iter().enumerate().map(
-                                        |(index, selector)| {
-                                            self.render_selector(index, selector, cx)
-                                        },
-                                    ))
-                                    .children(switches.into_iter().enumerate().map(
-                                        |(index, (id, name, is_on))| {
-                                            Button::new(("session-switch", index), name)
-                                                .label_size(LabelSize::Small)
-                                                .color(Color::Muted)
-                                                .selected_label_color(Color::Accent)
-                                                .toggle_state(is_on)
-                                                .disabled(self.is_disconnected())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_option(
-                                                        id.clone(),
-                                                        acp_v2::SessionConfigOptionValue::Boolean {
-                                                            value: !is_on,
-                                                        },
-                                                        cx,
-                                                    );
-                                                }))
-                                        },
-                                    )),
-                            )
-                            .children(self.render_usage(cx))
-                            .child(submit),
-                    ),
-            )
-            .into_any_element()
+impl Focusable for Composer {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
     }
 }
 
-fn with_description(
-    entry: ContextMenuEntry,
-    description: impl Into<SharedString>,
-) -> ContextMenuEntry {
-    let description = description.into();
-    entry.documentation_aside(DocumentationSide::Left, move |_| {
-        Label::new(description.clone()).into_any_element()
-    })
+/// Draws the box. `options` go to the left of its lower row, and `actions` to the right.
+pub(crate) fn render_composer(
+    composer: &Entity<Composer>,
+    options: impl IntoIterator<Item = AnyElement>,
+    actions: impl IntoIterator<Item = AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let focus = composer.focus_handle(cx);
+    let colors = cx.theme().colors();
+    let border = if focus.contains_focused(window, cx) {
+        colors.border_focused.opacity(0.7)
+    } else {
+        colors.border
+    };
+    let background = colors.editor_background;
+    let drop_target = colors.drop_target_background;
+    let editor = composer.read(cx).editor.clone();
+    let (attachments, notice) = composer.update(cx, |composer, cx| {
+        (
+            composer
+                .render_attachments(cx)
+                .map(IntoElement::into_any_element),
+            composer
+                .render_notice(cx)
+                .map(IntoElement::into_any_element),
+        )
+    });
+    h_flex()
+        .w_full()
+        .flex_none()
+        .justify_center()
+        .px_2p5()
+        .pb_2p5()
+        .child(
+            v_flex()
+                .key_context("AgentComposer")
+                .group("agent-composer")
+                .w_full()
+                .max_w(MAX_CONTENT_WIDTH)
+                .min_w_0()
+                .p_2()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(border)
+                .bg(background)
+                .capture_action({
+                    let composer = composer.clone();
+                    move |_: &Paste, _, cx| {
+                        if composer.update(cx, |composer, cx| composer.paste(cx)) {
+                            cx.stop_propagation();
+                        }
+                    }
+                })
+                .group_drag_over::<ExternalPaths>(DROP_GROUP, move |style| style.bg(drop_target))
+                .group_drag_over::<DraggedSelection>(DROP_GROUP, move |style| style.bg(drop_target))
+                .group_drag_over::<DraggedTab>(DROP_GROUP, move |style| style.bg(drop_target))
+                .children(attachments)
+                .children(notice)
+                .child(
+                    div()
+                        .w_full()
+                        .px_1()
+                        .pt_0p5()
+                        .cursor_text()
+                        .child(editor)
+                        .on_mouse_down(gpui::MouseButton::Left, {
+                            let focus = focus.clone();
+                            move |_, window, cx| focus.focus(window, cx)
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .items_end()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
+                                .gap_0p5()
+                                .children(options),
+                        )
+                        .child(h_flex().flex_none().gap_1().children(actions)),
+                ),
+        )
 }
 
-/// A count such as `950`, `12.5k` or `1.2M`.
-fn short_number(number: u64) -> String {
-    let (value, unit) = match number {
-        0..1_000 => return number.to_string(),
-        1_000..1_000_000 => (number as f64 / 1e3, "k"),
-        _ => (number as f64 / 1e6, "M"),
+/// The square button at the lower right of the box.
+pub(crate) fn action_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    is_disabled: bool,
+    is_prominent: bool,
+    cx: &App,
+) -> gpui::Stateful<Div> {
+    let colors = cx.theme().colors();
+    let status = cx.theme().status();
+    let (background, icon_color) = match (is_disabled, is_prominent) {
+        (true, _) => (colors.element_background, Color::Disabled),
+        (false, true) => (colors.text_accent, Color::Custom(colors.editor_background)),
+        (false, false) => (colors.element_selected, Color::Default),
     };
-    let value = format!("{value:.1}");
-    format!("{}{unit}", value.trim_end_matches(".0"))
+    let focused = status.info;
+    h_flex()
+        .id(id)
+        .size(rems_from_px(24_f32))
+        .flex_none()
+        .justify_center()
+        .rounded_md()
+        .bg(background)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .when(!is_disabled, |this| {
+            this.cursor_pointer()
+                .tab_index(0)
+                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                    window.prevent_default()
+                })
+                .focus_visible(move |style| style.border_1().border_color(focused))
+                .hover(move |style| style.bg(background.opacity(0.85)))
+                .active(move |style| style.bg(background.opacity(0.7)))
+        })
+        .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
 }

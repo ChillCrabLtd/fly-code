@@ -1,24 +1,20 @@
+use crate::Workspace;
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
 use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
-use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
 use db::kvp::KeyValueStore;
 
 use gpui::{
     Action, Anchor, AnyView, App, Axis, Context, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div,
-    px,
+    Render, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore};
 use std::sync::Arc;
-use ui::{
-    ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
-    right_click_menu,
-};
+use ui::{ContextMenu, CountBadge, IconButton, Tab, Tooltip, prelude::*, right_click_menu};
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
@@ -271,6 +267,7 @@ pub struct Dock {
     restoration: DockRestoreState,
     zoom_layer_open: bool,
     modal_layer: Entity<ModalLayer>,
+    buttons: Entity<PanelButtons>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -357,8 +354,11 @@ struct PanelEntry {
     _subscriptions: [Subscription; 4],
 }
 
+/// The strip at the top of a dock that switches between its panels.
 pub struct PanelButtons {
-    dock: Entity<Dock>,
+    dock: WeakEntity<Dock>,
+    /// Views at the end of the strip that open something other than a panel.
+    actions: Vec<AnyView>,
     _settings_subscription: Subscription,
 }
 
@@ -402,6 +402,7 @@ impl Dock {
         let focus_handle = cx.focus_handle();
         let workspace = cx.entity();
         let dock = cx.new(|cx| {
+            let dock_entity = cx.entity();
             let focus_subscription =
                 cx.on_focus(&focus_handle, window, |dock: &mut Dock, window, cx| {
                     if let Some(active_entry) = dock.active_panel_entry() {
@@ -428,6 +429,7 @@ impl Dock {
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
                 modal_layer,
+                buttons: cx.new(|cx| PanelButtons::new(&dock_entity, cx)),
             }
         });
 
@@ -958,6 +960,14 @@ impl Dock {
 
     /// Panel buttons focus this before dispatching their action. A zoomed panel isn't rendered
     /// inside its dock, so the dock's own handle would be outside the frame and the action dropped.
+    /// Adds a view to the end of the strip that switches between the dock's panels.
+    pub fn add_action(&self, action: impl Into<AnyView>, cx: &mut Context<Self>) {
+        self.buttons.update(cx, |buttons, cx| {
+            buttons.actions.push(action.into());
+            cx.notify();
+        });
+    }
+
     pub(crate) fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
         self.zoomed_panel(window, cx)
             .map(|panel| panel.panel_focus_handle(cx))
@@ -1330,11 +1340,16 @@ impl Render for Dock {
                             Axis::Horizontal => this.w_full().h_full(),
                             Axis::Vertical => this.h_full().w_full(),
                         })
+                        .flex()
+                        .flex_col()
+                        .child(self.buttons.clone())
                         .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
+                            div().flex_1().min_h_0().w_full().child(
+                                entry
+                                    .panel
+                                    .to_any()
+                                    .cached(StyleRefinement::default().v_flex().size_full()),
+                            ),
                         ),
                 )
                 .when(self.resizable(cx), |this| {
@@ -1350,11 +1365,12 @@ impl Render for Dock {
 }
 
 impl PanelButtons {
-    pub fn new(dock: Entity<Dock>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&dock, |_, _, cx| cx.notify()).detach();
+    fn new(dock: &Entity<Dock>, cx: &mut Context<Self>) -> Self {
+        cx.observe(dock, |_, _, cx| cx.notify()).detach();
         let settings_subscription = cx.observe_global::<SettingsStore>(|_, cx| cx.notify());
         Self {
-            dock,
+            dock: dock.downgrade(),
+            actions: Vec::new(),
             _settings_subscription: settings_subscription,
         }
     }
@@ -1362,19 +1378,15 @@ impl PanelButtons {
 
 impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dock = self.dock.read(cx);
+        let Some(dock_entity) = self.dock.upgrade() else {
+            return gpui::Empty.into_any_element();
+        };
+        let dock = dock_entity.read(cx);
         let active_index = dock.active_panel_index;
-        let is_open = dock.is_open;
         let dock_position = dock.position;
 
-        let (menu_anchor, menu_attach) = match dock.position {
-            DockPosition::Left => (Anchor::BottomLeft, Anchor::TopLeft),
-            DockPosition::Bottom | DockPosition::Right => (Anchor::BottomRight, Anchor::TopRight),
-        };
-
-        let dock_entity = self.dock.clone();
         let workspace = dock.workspace.clone();
-        let mut buttons: Vec<_> = dock
+        let buttons: Vec<_> = dock
             .panel_entries
             .iter()
             .enumerate()
@@ -1394,19 +1406,9 @@ impl Render for PanelButtons {
                 let dock_for_menu = dock_entity.clone();
                 let workspace_for_menu = workspace.clone();
 
-                let is_active_button = Some(i) == active_index && is_open;
-                let (action, tooltip) = if is_active_button {
-                    let action = dock.toggle_action();
-
-                    let tooltip: SharedString =
-                        format!("Close {} Dock", dock.position.label()).into();
-
-                    (action, tooltip)
-                } else {
-                    let action = entry.panel.toggle_action(window, cx);
-
-                    (action, icon_tooltip.into())
-                };
+                let is_active_button = Some(i) == active_index;
+                let action = entry.panel.toggle_action(window, cx);
+                let panel_focus_handle = entry.panel.activation_focus_handle(cx);
 
                 let focus_handle = dock.panel_button_focus_handle(window, cx);
                 let icon_label = entry.panel.icon_label(window, cx);
@@ -1505,8 +1507,8 @@ impl Render for PanelButtons {
                                 menu
                             })
                         })
-                        .anchor(menu_anchor)
-                        .attach(menu_attach)
+                        .anchor(Anchor::TopLeft)
+                        .attach(Anchor::BottomLeft)
                         .trigger(move |is_active, _window, _cx| {
                             let button = IconButton::new((name, is_active_button as u64), icon)
                                 .icon_size(IconSize::Small)
@@ -1516,13 +1518,17 @@ impl Render for PanelButtons {
                                 .on_click({
                                     let action = action.boxed_clone();
                                     move |_, window, cx| {
+                                        if is_active_button {
+                                            window.focus(&panel_focus_handle, cx);
+                                            return;
+                                        }
                                         window.focus(&focus_handle, cx);
                                         window.dispatch_action(action.boxed_clone(), cx)
                                     }
                                 })
                                 .when(!is_active, |this| {
                                     this.tooltip(move |_window, cx| {
-                                        Tooltip::for_action(tooltip.clone(), &*action, cx)
+                                        Tooltip::for_action(icon_tooltip, &*action, cx)
                                     })
                                 });
 
@@ -1538,38 +1544,21 @@ impl Render for PanelButtons {
             })
             .collect();
 
-        if dock_position == DockPosition::Right {
-            buttons.reverse();
+        if buttons.is_empty() || (buttons.len() == 1 && self.actions.is_empty()) {
+            return gpui::Empty.into_any_element();
         }
 
-        let has_buttons = !buttons.is_empty();
-
         h_flex()
-            .gap_1()
-            .when(
-                has_buttons
-                    && (dock.position == DockPosition::Bottom
-                        || dock.position == DockPosition::Right),
-                |this| this.child(Divider::vertical().color(DividerColor::Border)),
-            )
-            .children(buttons)
-            .when(has_buttons && dock.position == DockPosition::Left, |this| {
-                this.child(Divider::vertical().color(DividerColor::Border))
-            })
-    }
-}
-
-impl StatusItemView for PanelButtons {
-    fn set_active_pane_item(
-        &mut self,
-        _active_pane_item: Option<&dyn crate::ItemHandle>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-    }
-
-    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
-        None
+            .flex_none()
+            .w_full()
+            .h(Tab::container_height(cx))
+            .px_1()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(h_flex().gap_1().children(buttons))
+            .child(h_flex().gap_1().children(self.actions.iter().cloned()))
+            .into_any_element()
     }
 }
 

@@ -1,4 +1,5 @@
 use agent_client_protocol::{Error, v1::schema::RequestId};
+use chrono::{DateTime, Utc};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -6,6 +7,10 @@ use std::{
 use util::ResultExt as _;
 
 const MAX_DEBUG_BACKLOG_MESSAGES: usize = 2000;
+/// How much of what was sent and received the backlog holds, measured by the length of the lines.
+const MAX_DEBUG_BACKLOG_BYTES: usize = 8 * 1024 * 1024;
+/// The content of a longer line, such as one with an image, is not kept.
+const MAX_DEBUG_LINE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcpDebugMessageDirection {
@@ -36,6 +41,7 @@ pub enum AcpDebugMessageContent {
 
 #[derive(Clone)]
 pub struct AcpDebugMessage {
+    pub time: DateTime<Utc>,
     pub direction: AcpDebugMessageDirection,
     pub message: AcpDebugMessageContent,
 }
@@ -51,6 +57,7 @@ impl AcpDebugMessage {
         if direction == AcpDebugMessageDirection::Stderr {
             return vec![ParsedDebugMessage {
                 message: Self {
+                    time: Utc::now(),
                     direction,
                     message: AcpDebugMessageContent::Stderr {
                         line: Arc::from(line),
@@ -146,15 +153,47 @@ impl AcpDebugMessage {
         };
 
         Some(ParsedDebugMessage {
-            message: Self { direction, message },
+            message: Self {
+                time: Utc::now(),
+                direction,
+                message,
+            },
             valid_envelope,
         })
+    }
+}
+
+impl AcpDebugMessage {
+    /// Replaces the content with a note about its length.
+    fn drop_content(&mut self, length: usize) {
+        let note = Some(serde_json::Value::String(format!(
+            "[{length} bytes are left out]"
+        )));
+        match &mut self.message {
+            AcpDebugMessageContent::Request { params, .. }
+            | AcpDebugMessageContent::Notification { params, .. } => *params = note,
+            AcpDebugMessageContent::Response { result, .. } => {
+                if let Ok(result) = result {
+                    *result = note;
+                }
+            }
+            AcpDebugMessageContent::Stderr { line } => {
+                *line = format!("[{length} bytes are left out]").into();
+            }
+        }
     }
 }
 
 #[derive(Default)]
 struct AcpDebugLogState {
     messages: VecDeque<AcpDebugMessage>,
+    /// The lengths of the lines that the messages come from.
+    lengths: VecDeque<usize>,
+    total_length: usize,
+    /// How many messages were dropped from the front.
+    dropped: u64,
+    /// Wakes up those who read the messages with [`AcpDebugLog::messages_since`].
+    listeners: Vec<async_channel::Sender<()>>,
     subscribers: Vec<async_channel::Sender<AcpDebugMessage>>,
     initialization: Option<InitializationExchange>,
 }
@@ -187,14 +226,51 @@ impl AcpDebugLog {
     }
 
     pub(super) fn record_line(&self, direction: AcpDebugMessageDirection, line: &str) {
-        let messages = AcpDebugMessage::parse_line(direction, line);
+        let mut messages = AcpDebugMessage::parse_line(direction, line);
         if messages.is_empty() {
             return;
         }
-        self.record_messages(messages);
+        let mut length = line.len();
+        if length > MAX_DEBUG_LINE_BYTES {
+            for parsed in &mut messages {
+                parsed.message.drop_content(length);
+            }
+            length = 0;
+        }
+        let length = length / messages.len();
+        self.record_messages(messages, length);
     }
 
-    fn record_messages(&self, messages: Vec<ParsedDebugMessage>) {
+    pub(super) fn is_same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// Returns a channel that gets something whenever messages were added. It holds one item at
+    /// most, so a reader that is slow misses nothing and nothing piles up.
+    pub(super) fn changes(&self) -> async_channel::Receiver<()> {
+        let (sender, receiver) = async_channel::bounded(1);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.listeners.push(sender);
+        receiver
+    }
+
+    /// Returns the messages from a number on that are still kept, with their numbers.
+    pub(super) fn messages_since(&self, number: u64) -> Vec<(u64, AcpDebugMessage)> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let skipped = number.saturating_sub(state.dropped) as usize;
+        (state.dropped..)
+            .zip(state.messages.iter().cloned())
+            .skip(skipped)
+            .collect()
+    }
+
+    fn record_messages(&self, messages: Vec<ParsedDebugMessage>, length: usize) {
         let mut state = self
             .state
             .lock()
@@ -229,14 +305,25 @@ impl AcpDebugLog {
                 }
                 _ => {}
             }
-            if state.messages.len() == MAX_DEBUG_BACKLOG_MESSAGES {
+            while state.messages.len() >= MAX_DEBUG_BACKLOG_MESSAGES
+                || (state.total_length + length > MAX_DEBUG_BACKLOG_BYTES
+                    && !state.messages.is_empty())
+            {
                 state.messages.pop_front();
+                state.total_length -= state.lengths.pop_front().unwrap_or_default();
+                state.dropped += 1;
             }
             state.messages.push_back(message.clone());
+            state.lengths.push_back(length);
+            state.total_length += length;
 
             for sender in &state.subscribers {
                 sender.try_send(message.clone()).log_err();
             }
+        }
+        state.listeners.retain(|listener| !listener.is_closed());
+        for listener in &state.listeners {
+            listener.try_send(()).ok();
         }
     }
 
@@ -518,6 +605,7 @@ mod tests {
             Some(AcpDebugMessage {
                 direction: AcpDebugMessageDirection::Incoming,
                 message: AcpDebugMessageContent::Notification { method, .. },
+                ..
             }) if method.as_ref() == "legacy/update"
         ));
         assert!(matches!(
@@ -525,6 +613,7 @@ mod tests {
             Some(AcpDebugMessage {
                 direction: AcpDebugMessageDirection::Incoming,
                 message: AcpDebugMessageContent::Notification { method, .. },
+                ..
             }) if method.as_ref() == "session/update"
         ));
         assert!(matches!(
@@ -532,6 +621,7 @@ mod tests {
             Some(AcpDebugMessage {
                 direction: AcpDebugMessageDirection::Incoming,
                 message: AcpDebugMessageContent::Request { id, method, .. },
+                ..
             }) if id == &RequestId::Number(1) && method.as_ref() == "session/one"
         ));
         assert!(matches!(
@@ -542,6 +632,7 @@ mod tests {
                     id,
                     result: Ok(Some(_)),
                 },
+                ..
             }) if id == &RequestId::Number(1)
         ));
         assert!(matches!(
@@ -552,6 +643,7 @@ mod tests {
                     id,
                     result: Err(_),
                 },
+                ..
             }) if id == &RequestId::Null
         ));
         assert!(messages.next().is_none());

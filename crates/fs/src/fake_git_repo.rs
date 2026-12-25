@@ -1151,6 +1151,14 @@ impl GitRepository for FakeGitRepository {
         })
     }
 
+    fn commits_only_on(&self, branch: String) -> BoxFuture<'_, Result<Option<Vec<String>>>> {
+        self.with_state_async(false, move |state| {
+            let has_lost_commits = state.branches_requiring_force_delete.contains(&branch);
+            let subjects = has_lost_commits.then(|| "Unmerged".to_string());
+            Ok(Some(subjects.into_iter().collect()))
+        })
+    }
+
     fn delete_branch(
         &self,
         _is_remote: bool,

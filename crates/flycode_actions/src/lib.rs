@@ -70,12 +70,6 @@ pub struct Extensions {
     pub id: Option<String>,
 }
 
-/// Opens the ACP registry.
-#[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
-#[action(namespace = flycode)]
-#[serde(deny_unknown_fields)]
-pub struct AcpRegistry;
-
 /// Decreases the font size in the editor buffer.
 #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
 #[action(namespace = flycode)]
@@ -303,18 +297,72 @@ pub mod git {
             CreateRemote,
             /// Opens the git branch selector.
             Branch,
-            /// Shows uncommitted changes across the project.
-            ViewUncommittedChanges,
-            /// Shows unstaged changes across the project.
-            ViewUnstagedChanges,
-            /// Shows staged changes across the project.
-            ViewStagedChanges,
             /// Opens the git stash selector.
             ViewStash,
             /// Opens the git worktree selector.
             Worktree,
             /// Creates a pull request for the current branch.
             CreatePullRequest
+        ]
+    );
+}
+
+pub mod agent_panel {
+    use gpui::actions;
+
+    actions!(
+        agent_panel,
+        [
+            /// Adds what is selected to the message to the agent: lines, files, a problem, the
+            /// output of a command or a commit.
+            AddToAgent,
+        ]
+    );
+}
+
+pub mod agent_manager {
+    use gpui::{Action, actions};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    /// A page of the agent manager.
+    #[derive(PartialEq, Eq, Hash, Clone, Copy, Default, Debug, Deserialize, JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Section {
+        #[default]
+        Agents,
+        McpServers,
+        Skills,
+        Instructions,
+    }
+
+    /// Opens the manager for agents and what they work with: MCP servers, skills and instructions.
+    #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent_manager, deprecated_aliases = ["flycode::AcpRegistry"])]
+    #[serde(deny_unknown_fields)]
+    pub struct Open {
+        /// The page to show.
+        ///
+        /// Default: the page that was shown last.
+        #[serde(default)]
+        pub section: Option<Section>,
+    }
+
+    actions!(
+        agent_manager,
+        [
+            /// Adds an agent, a server, a skill or an instruction file, depending on the page.
+            Add,
+            /// Edits the selected agent or server.
+            Edit,
+            /// Removes the selected agent, server or skill.
+            Remove,
+            /// Restarts the selected server.
+            Restart,
+            /// Turns the selected server on or off.
+            ToggleEnabled,
+            /// Moves the focus to the search field.
+            FocusSearch,
         ]
     );
 }
@@ -338,18 +386,6 @@ pub mod command_palette {
         command_palette,
         [
             /// Toggles the command palette.
-            Toggle,
-        ]
-    );
-}
-
-pub mod text_finder {
-    use gpui::actions;
-
-    actions!(
-        text_finder,
-        [
-            /// Opens the Project Search Picker.
             Toggle,
         ]
     );

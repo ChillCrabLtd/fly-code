@@ -1892,7 +1892,7 @@ impl Item for KeymapEditor {
     type Event = ();
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> ui::SharedString {
-        "Keymap Editor".into()
+        "Keymap".into()
     }
 }
 
@@ -3392,7 +3392,7 @@ impl Render for ActionArgumentsEditor {
 
         let text_style = {
             TextStyleRefinement {
-                font_size: Some(rems(0.875).into()),
+                font_size: Some(rems(0.8125).into()),
                 font_weight: Some(settings.buffer_font.weight),
                 line_height: Some(relative(1.2)),
                 color: self.is_loading.then_some(colors.text_disabled),

@@ -617,7 +617,7 @@ pub struct DebuggerSettingsContent {
     ///
     /// Default: line
     pub stepping_granularity: Option<SteppingGranularity>,
-    /// Whether to show the debug button in the status bar.
+    /// Whether to show the debug button above the docked panels.
     ///
     /// Default: true
     pub button: Option<bool>,
@@ -635,7 +635,7 @@ pub struct DebuggerSettingsContent {
     pub format_dap_log_messages: Option<bool>,
     /// Default height of the debug panel in pixels when docked to the bottom.
     ///
-    /// Default: 300
+    /// Default: 320
     pub default_height: Option<PixelSetting>,
 }
 
@@ -689,68 +689,24 @@ pub enum DockPosition {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct GitPanelSettingsContent {
-    /// Whether to show relative or absolute dates in commit history.
-    ///
-    /// Default: relative
-    pub date_style: Option<GitDateStyle>,
-    /// Whether to show the panel button in the status bar.
+    /// Whether to show the panel button above the docked panels.
     ///
     /// Default: true
     pub button: Option<bool>,
     /// Default width of the panel in pixels.
     ///
-    /// Default: 360
+    /// Default: 260
     pub default_width: Option<PixelSetting>,
-    /// How entry statuses are displayed.
-    ///
-    /// Default: icon
-    pub status_style: Option<StatusStyle>,
-
-    /// Whether to show file icons in the git panel.
-    ///
-    /// Default: false
-    pub file_icons: Option<bool>,
-
-    /// What to show for directories in the git panel.
-    ///
-    /// Default: icon
-    pub folder_indicator: Option<FolderIndicator>,
-
-    /// How and when the scrollbar should be displayed.
-    ///
-    /// Default: inherits editor scrollbar settings
-    pub scrollbar: Option<ScrollbarSettings>,
-
     /// What the default branch name should be when
     /// `init.defaultBranch` is not set in git
     ///
     /// Default: main
     pub fallback_branch_name: Option<String>,
 
-    /// How to sort entries in the git panel.
-    ///
-    /// Default: path
-    pub sort_by: Option<GitPanelSortBy>,
-
-    /// How to group entries in the git panel.
-    ///
-    /// Default: status
-    pub group_by: Option<GitPanelGroupBy>,
-
     /// Whether to collapse untracked files in the diff panel.
     ///
     /// Default: false
     pub collapse_untracked_diff: Option<bool>,
-
-    /// Whether to show entries with tree or flat view in the panel
-    ///
-    /// Default: false
-    pub tree_view: Option<bool>,
-
-    /// Whether to show the addition/deletion change count next to each file in the Git panel.
-    ///
-    /// Default: true
-    pub diff_stats: Option<bool>,
 
     /// Whether to show a badge on the git panel icon with the count of uncommitted changes.
     ///
@@ -767,16 +723,6 @@ pub struct GitPanelSettingsContent {
     ///
     /// Default: 0
     pub commit_title_max_length: Option<usize>,
-
-    /// Default action when clicking a changed file in the Git panel.
-    ///
-    /// Default: project_diff
-    pub entry_primary_click_action: Option<GitPanelClickBehavior>,
-
-    /// Whether the commit message editor is shown in the Git panel by default.
-    ///
-    /// Default: expanded
-    pub commit_editor: Option<GitPanelCommitEditor>,
 }
 
 #[with_fallible_options]
@@ -786,118 +732,6 @@ pub struct GitGraphSettingsContent {
     ///
     /// Default: absolute
     pub date_style: Option<GitDateStyle>,
-}
-
-#[derive(
-    Copy,
-    Clone,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    PartialEq,
-    Eq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum GitPanelCommitEditor {
-    /// Show the commit message editor.
-    #[default]
-    Expanded,
-    /// Hide the commit message editor, leaving only the commit button row.
-    Collapsed,
-}
-
-#[derive(
-    Default,
-    Copy,
-    Clone,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    PartialEq,
-    Eq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum GitPanelClickBehavior {
-    /// Open the project diff, showing all changed files.
-    #[default]
-    ProjectDiff,
-    /// Open a single-file diff view.
-    FileDiff,
-    /// Open the file in the editor without a diff view.
-    ViewFile,
-}
-
-#[derive(
-    Copy,
-    Clone,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    PartialEq,
-    Eq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum GitPanelSortBy {
-    #[default]
-    Path,
-    Name,
-}
-
-#[derive(
-    Copy,
-    Clone,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    PartialEq,
-    Eq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum GitPanelGroupBy {
-    None,
-    #[default]
-    Status,
-    Staging,
-}
-
-#[derive(
-    Default,
-    Copy,
-    Clone,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    PartialEq,
-    Eq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum StatusStyle {
-    #[default]
-    Icon,
-    LabelColor,
 }
 
 #[with_fallible_options]
@@ -1043,7 +877,7 @@ pub enum HourFormat {
 #[with_fallible_options]
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
 pub struct AgentPanelSettingsContent {
-    /// Whether to show the agent panel button in the status bar.
+    /// Whether to show the agent panel button above the docked panels.
     ///
     /// Default: true
     pub button: Option<bool>,
@@ -1056,13 +890,13 @@ pub struct AgentPanelSettingsContent {
 #[with_fallible_options]
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
 pub struct OutlinePanelSettingsContent {
-    /// Whether to show the outline panel button in the status bar.
+    /// Whether to show the outline panel button above the docked panels.
     ///
     /// Default: true
     pub button: Option<bool>,
     /// Customize default width (in pixels) taken by outline panel
     ///
-    /// Default: 240
+    /// Default: 260
     pub default_width: Option<PixelSetting>,
     /// Whether to show file icons in the outline panel.
     ///

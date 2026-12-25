@@ -276,7 +276,7 @@ impl LspAdapter for ExtensionLspAdapter {
             .manifest()
             .language_servers
             .get(&self.language_server_id)
-            .map(|server| server.language_ids.clone())
+            .map(|server| server.language_ids.clone().into_iter().collect())
             .unwrap_or_default()
     }
 

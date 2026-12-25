@@ -1060,6 +1060,20 @@ pub(super) fn find_from_terminal_point(
     hyperlinks::find_from_grid_point(term, point, regex_searches, path_style)
 }
 
+/// The text before the cursor, from the start of its line even if that wraps.
+pub(super) fn text_before_cursor(term: &Term<ZedListener>) -> String {
+    let grid = term.grid();
+    let cursor = grid.cursor.point;
+    let start = find_logical_line_start(grid, cursor.line.0, grid.topmost_line().0);
+    let mut text = String::new();
+    for row in start..cursor.line.0 {
+        text.push_str(&row_to_string(&grid[Line(row)]));
+    }
+    let row = row_to_string(&grid[cursor.line]);
+    text.extend(row.chars().take(cursor.column.0));
+    text
+}
+
 fn logical_line_for_row(grid: &Grid<AlacCell>, current: i32, topmost: i32) -> (i32, String) {
     let start = find_logical_line_start(grid, current, topmost);
     let mut line = String::new();

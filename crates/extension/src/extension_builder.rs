@@ -13,7 +13,9 @@ use http_client::{self, AsyncBody, HttpClient};
 use semver::Version;
 use serde::Deserialize;
 use std::{
-    env, fs, mem,
+    env,
+    ffi::OsString,
+    fs, mem,
     num::NonZeroUsize,
     ops::Not,
     path::{Path, PathBuf},
@@ -22,6 +24,9 @@ use std::{
 use util::{ResultExt, command::Stdio};
 use wasm_encoder::{ComponentSectionId, Encode as _, RawSection, Section as _};
 use wasmparser::Parser;
+
+/// Separates the flags in `CARGO_ENCODED_RUSTFLAGS`.
+const FLAG_SEPARATOR: &str = "\u{1f}";
 
 /// Currently, we compile with Rust's `wasm32-wasip2` target, which works with WASI `preview2` and the component model.
 const RUST_TARGET: &str = "wasm32-wasip2";
@@ -42,6 +47,26 @@ const WASI_SDK_PLATFORM: Option<&str> = cfg_select! {
     _ => None
 };
 
+/// Fly Code only offers a few C functions to grammars and refuses the ones that need others. Some
+/// print a message and exit when they are out of memory. Here, printing does nothing and exiting
+/// stops the parser. What a grammar does not use does not end up in it.
+const GRAMMAR_STUBS: &str = r#"#define STUB __attribute__((weak, visibility("hidden")))
+STUB void *const stderr = 0;
+STUB void *const stdout = 0;
+STUB int fflush(void *stream) { return 0; }
+STUB int fprintf(void *stream, const char *format, ...) { return 0; }
+STUB int fputc(int c, void *stream) { return c; }
+STUB int fputs(const char *text, void *stream) { return 0; }
+STUB __SIZE_TYPE__ fwrite(const void *data, __SIZE_TYPE__ size, __SIZE_TYPE__ count, void *stream) { return count; }
+STUB int printf(const char *format, ...) { return 0; }
+STUB int putchar(int c) { return c; }
+STUB int puts(const char *text) { return 0; }
+STUB void abort(void) { __builtin_trap(); }
+STUB void exit(int status) { __builtin_trap(); }
+"#;
+
+/// Compiles extensions. What they share is kept in one directory: the compiled dependencies of
+/// their crates and the WASI SDK.
 pub struct ExtensionBuilder {
     cache_dir: PathBuf,
     pub http: Arc<dyn HttpClient>,
@@ -211,12 +236,17 @@ impl ExtensionBuilder {
         let cargo_toml: CargoToml = toml::from_str(&cargo_toml_content)?;
 
         log::info!("compiling Rust crate for extension {extension_dir:?}");
-        let output = util::command::new_command("cargo")
+        let target_dir = self.cache_dir.join("target");
+        let mut command = util::command::new_command("cargo");
+        command
             .args(["build", "--target", RUST_TARGET])
-            .args(options.release.then_some("--release"))
             .arg("--target-dir")
-            .arg(extension_dir.join("target"))
-            .env("RUSTC_WRAPPER", "")
+            .arg(&target_dir)
+            .env("RUSTC_WRAPPER", "");
+        if options.release {
+            command.arg("--release").envs(release_environment().await?);
+        }
+        let output = command
             .current_dir(extension_dir)
             .output()
             .await
@@ -229,9 +259,8 @@ impl ExtensionBuilder {
 
         log::info!("compiled Rust crate for extension {extension_dir:?}");
 
-        let mut wasm_path = PathBuf::from(extension_dir);
+        let mut wasm_path = target_dir;
         wasm_path.extend([
-            "target",
             RUST_TARGET,
             if options.release { "release" } else { "debug" },
             &cargo_toml.package.name.replace('-', "_"),
@@ -293,7 +322,17 @@ impl ExtensionBuilder {
         let parser_path = src_path.join("parser.c");
         let scanner_path = src_path.join("scanner.c");
 
-        if file_newer_than_deps(&grammar_wasm_path, &[&parser_path, &scanner_path]).unwrap_or(false)
+        let stubs_path = self.cache_dir.join("grammar-stubs.c");
+        if fs::read_to_string(&stubs_path).ok().as_deref() != Some(GRAMMAR_STUBS) {
+            fs::write(&stubs_path, GRAMMAR_STUBS)
+                .with_context(|| format!("writing {stubs_path:?}"))?;
+        }
+
+        if file_newer_than_deps(
+            &grammar_wasm_path,
+            &[&parser_path, &scanner_path, &stubs_path],
+        )
+        .unwrap_or(false)
         {
             log::info!(
                 "skipping compilation of {grammar_name} parser because the existing compiled grammar is up to date"
@@ -302,6 +341,12 @@ impl ExtensionBuilder {
             log::info!("compiling {grammar_name} parser");
             let clang_output = util::command::new_command(&clang_path)
                 .args(["-fPIC", "-shared", "-Os"])
+                .arg({
+                    let mut flag = OsString::from("-ffile-prefix-map=");
+                    flag.push(extension_dir);
+                    flag.push("=.");
+                    flag
+                })
                 .arg(format!("-Wl,--export=tree_sitter_{grammar_name}"))
                 .arg("-Wl,--max-memory=4294967296")
                 .arg("-o")
@@ -310,6 +355,7 @@ impl ExtensionBuilder {
                 .arg(&src_path)
                 .arg(&parser_path)
                 .args(scanner_path.exists().then_some(scanner_path))
+                .arg(&stubs_path)
                 .output()
                 .await
                 .context("running clang")?;
@@ -325,6 +371,10 @@ impl ExtensionBuilder {
     }
 
     async fn checkout_repo(&self, directory: &Path, url: &str, rev: &str) -> Result<()> {
+        anyhow::ensure!(
+            !url.starts_with('-') && !rev.starts_with('-'),
+            "the repository {url:?} or its revision {rev:?} is not valid"
+        );
         let git_dir = directory.join(".git");
 
         if directory.exists() {
@@ -341,6 +391,17 @@ impl ExtensionBuilder {
                 has_remote,
                 "grammar directory {directory:?} already exists, but is not a git clone of '{url}'"
             );
+            let head_output = util::command::new_command("git")
+                .arg("--git-dir")
+                .arg(&git_dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .await?;
+            if head_output.status.success()
+                && String::from_utf8_lossy(&head_output.stdout).trim() == rev
+            {
+                return Ok(());
+            }
         } else {
             fs::create_dir_all(directory)
                 .with_context(|| format!("creating grammar directory {directory:?}"))?;
@@ -609,6 +670,53 @@ impl ExtensionBuilder {
 
         Ok(output)
     }
+}
+
+/// Makes release builds small, and independent of the folders and settings of this computer.
+async fn release_environment() -> Result<Vec<(&'static str, OsString)>> {
+    let print = async |arguments: &[&str]| {
+        let output = util::command::new_command("rustc")
+            .args(arguments)
+            .output()
+            .await
+            .context("running rustc")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let sysroot = print(&["--print", "sysroot"]).await?;
+    let version = print(&["--version", "--verbose"]).await?;
+    let commit = version
+        .lines()
+        .find_map(|line| line.strip_prefix("commit-hash: "))
+        .unwrap_or("unknown");
+    let cargo_home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| util::paths::home_dir().join(".cargo"));
+    let library = Path::new(sysroot.trim()).join("lib/rustlib/src/rust");
+
+    let mut flags = OsString::new();
+    for (path, replacement) in [
+        (cargo_home, "/cargo".to_string()),
+        (library, format!("/rustc/{commit}")),
+    ] {
+        if !flags.is_empty() {
+            flags.push(FLAG_SEPARATOR);
+        }
+        flags.push("--remap-path-prefix=");
+        flags.push(path);
+        flags.push("=");
+        flags.push(replacement);
+    }
+    Ok(vec![
+        ("CARGO_ENCODED_RUSTFLAGS", flags),
+        ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1".into()),
+        ("CARGO_PROFILE_RELEASE_LTO", "true".into()),
+        ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s".into()),
+    ])
 }
 
 /// Returns `true` if the target exists and its last modified time is greater than that

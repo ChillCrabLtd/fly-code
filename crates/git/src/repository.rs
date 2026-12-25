@@ -640,7 +640,98 @@ async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Git parses an argument that starts with `-` as an option, even where it expects a revision.
+/// What only exists in the folder of a linked worktree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeLosses {
+    /// Changed and new files. A repository inside of the worktree ends with a `/`.
+    pub uncommitted: Vec<String>,
+    /// What git ignores: first the files, then the folders, which end with a `/`.
+    pub ignored: Vec<String>,
+    /// The subjects of commits that were made without a branch.
+    pub detached_commits: Vec<String>,
+    /// Whether submodules are checked out. Their commits are stored with the worktree.
+    pub has_submodules: bool,
+}
+
+impl WorktreeLosses {
+    async fn find(git: &GitBinary) -> Result<Self> {
+        if !git.working_directory.is_dir() {
+            return Ok(Self::default());
+        }
+        let status = git
+            .run_raw(&[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ])
+            .await?;
+        let mut losses = Self::from_status(&status);
+        let git_dir = git.run(&["rev-parse", "--absolute-git-dir"]).await?;
+        losses.has_submodules = Path::new(&git_dir)
+            .join("modules")
+            .read_dir()
+            .is_ok_and(|mut modules| modules.next().is_some());
+        if git.run(&["symbolic-ref", "--quiet", "HEAD"]).await.is_err() {
+            let subjects = git
+                .run_raw(&[
+                    "log",
+                    "--format=%s",
+                    "HEAD",
+                    "--not",
+                    "--branches",
+                    "--tags",
+                    "--remotes",
+                    "--",
+                ])
+                .await?;
+            losses.detached_commits = subjects.lines().map(str::to_string).collect();
+        }
+        Ok(losses)
+    }
+
+    fn from_status(status: &str) -> Self {
+        let mut losses = Self::default();
+        for entry in status.split_terminator('\0') {
+            let Some((state, path)) = entry.split_at_checked(3) else {
+                continue;
+            };
+            if state == "!! " {
+                losses.ignored.push(path.to_string());
+            } else {
+                losses.uncommitted.push(path.to_string());
+            }
+        }
+        losses.ignored.sort_by_key(|path| path.ends_with('/'));
+        losses
+    }
+
+    /// Whether git only removes the worktree if it is forced to.
+    pub fn needs_force(&self) -> bool {
+        !self.uncommitted.is_empty() || self.has_submodules
+    }
+
+    /// Whether somebody who has agreed to these losses has also agreed to the others.
+    pub fn covers(&self, others: &Self) -> bool {
+        let covers = |agreed: &[String], lost: &[String]| lost.iter().all(|it| agreed.contains(it));
+        covers(&self.uncommitted, &others.uncommitted)
+            && covers(&self.ignored, &others.ignored)
+            && covers(&self.detached_commits, &others.detached_commits)
+            && self.has_submodules >= others.has_submodules
+    }
+}
+
+/// A commit from which two others have diverged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeBase {
+    pub commit: Oid,
+    pub subject: SharedString,
+}
+
+/// Git parses an argument that starts with `-` as an option, even where it expects a revision. A
+/// remote can have a branch with such a name, although git does not create one.
 fn ensure_revision_is_not_an_option(revision: &str) -> Result<()> {
     anyhow::ensure!(
         !revision.starts_with('-'),
@@ -895,6 +986,24 @@ pub trait GitRepository: Send + Sync {
 
     fn status(&self, path_prefixes: &[RepoPath]) -> Task<Result<GitStatus>>;
     fn diff_tree(&self, request: DiffTreeType) -> BoxFuture<'_, Result<TreeDiff>>;
+
+    /// Finds the best common ancestors of a revision and the checked out commit, the latest first.
+    /// There are several if both were merged into each other. The list is empty if the backend
+    /// cannot tell.
+    fn merge_bases(&self, _revision: SharedString) -> BoxFuture<'_, Result<Vec<MergeBase>>> {
+        async { Ok(Vec::new()) }.boxed()
+    }
+
+    /// Lists the subjects of the commits that no other branch or tag has, the latest first.
+    /// Is `None` if the backend cannot tell.
+    fn commits_only_on(&self, _branch: String) -> BoxFuture<'_, Result<Option<Vec<String>>>> {
+        async { Ok(None) }.boxed()
+    }
+
+    /// Finds what is gone if a linked worktree is removed. Is `None` if the backend cannot tell.
+    fn worktree_losses(&self, _path: PathBuf) -> BoxFuture<'_, Result<Option<WorktreeLosses>>> {
+        async { Ok(None) }.boxed()
+    }
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<GitStash>>;
 
@@ -2030,6 +2139,92 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn commits_only_on(&self, branch: String) -> BoxFuture<'_, Result<Option<Vec<String>>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let excluded = format!("--exclude={branch}");
+                let branch = format!("refs/heads/{branch}");
+                let output = git
+                    .build_command(&[
+                        "log",
+                        "--format=%s",
+                        &branch,
+                        "--not",
+                        &excluded,
+                        "--branches",
+                        "--tags",
+                        "--remotes",
+                        "--",
+                    ])
+                    .output()
+                    .await?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    anyhow::bail!("git log failed: {stderr}");
+                }
+                let subjects = String::from_utf8_lossy(&output.stdout);
+                Ok(Some(subjects.lines().map(str::to_string).collect()))
+            })
+            .boxed()
+    }
+
+    fn worktree_losses(&self, path: PathBuf) -> BoxFuture<'_, Result<Option<WorktreeLosses>>> {
+        let git = GitBinary::new(
+            self.any_git_binary_path.clone(),
+            path,
+            self.path(),
+            self.executor.clone(),
+            self.is_trusted(),
+        );
+        self.executor
+            .spawn(async move { Ok(Some(WorktreeLosses::find(&git).await?)) })
+            .boxed()
+    }
+
+    fn merge_bases(&self, revision: SharedString) -> BoxFuture<'_, Result<Vec<MergeBase>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                ensure_revision_is_not_an_option(&revision)?;
+                let git = git?;
+                let output = git
+                    .build_command(&["merge-base", "--all", revision.as_ref(), "HEAD"])
+                    .output()
+                    .await?;
+                let commits = String::from_utf8_lossy(&output.stdout);
+                let commits = commits.split_whitespace().collect::<Vec<_>>();
+                if commits.is_empty() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stderr = stderr.trim();
+                    if stderr.is_empty() {
+                        anyhow::bail!("They have no commit in common");
+                    }
+                    anyhow::bail!("{}", stderr.trim_start_matches("fatal: ").to_string());
+                }
+                let mut args = vec!["log", "--no-walk=sorted", "--format=%H %s"];
+                args.extend(commits);
+                args.push("--");
+                let output = git.build_command(&args).output().await?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    anyhow::bail!("git log failed: {stderr}");
+                }
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(|line| {
+                        let (commit, subject) = line.split_once(' ').unwrap_or((line, ""));
+                        Ok(MergeBase {
+                            commit: commit.parse()?,
+                            subject: subject.to_string().into(),
+                        })
+                    })
+                    .collect()
+            })
+            .boxed()
+    }
+
     fn diff_tree(&self, request: DiffTreeType) -> BoxFuture<'_, Result<TreeDiff>> {
         let git = self.git_binary_in_worktree();
         let working_directory = self.working_directory.clone();
@@ -2484,6 +2679,7 @@ impl GitRepository for RealGitRepository {
 
         self.executor
             .spawn(async move {
+                ensure_revision_is_not_an_option(&branch_name)?;
                 if create {
                     git_binary.run(&["checkout", "-b", &branch_name]).await?;
                 } else {
@@ -2499,6 +2695,7 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git_binary = git_binary?;
+                ensure_revision_is_not_an_option(&name)?;
                 let local_ref = format!("refs/heads/{name}");
                 if git_binary
                     .run(&["show-ref", "--verify", "--quiet", &local_ref])
@@ -2524,6 +2721,7 @@ impl GitRepository for RealGitRepository {
                     };
                     let (_, branch_name) =
                         name.split_once('/').context("Unexpected branch format")?;
+                    ensure_revision_is_not_an_option(branch_name)?;
                     let local_branch_ref = format!("refs/heads/{branch_name}");
                     if git_binary
                         .run(&["show-ref", "--verify", "--quiet", &local_branch_ref])
@@ -2558,6 +2756,9 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git_binary = git_binary?;
+                for name in std::iter::once(&name).chain(&base_branch) {
+                    ensure_revision_is_not_an_option(name)?;
+                }
                 let mut args = vec!["switch", "-c", &name];
                 let base_branch_str;
                 if let Some(ref base) = base_branch {
@@ -2577,8 +2778,9 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git_binary = git_binary?;
+                ensure_revision_is_not_an_option(&new_name)?;
                 git_binary
-                    .run(&["branch", "-m", &branch, &new_name])
+                    .run(&["branch", "-m", "--", &branch, &new_name])
                     .await?;
                 anyhow::Ok(())
             })
@@ -2597,7 +2799,7 @@ impl GitRepository for RealGitRepository {
             .spawn(async move {
                 let git_binary = git_binary?;
                 let flag = delete_branch_flag(is_remote, force);
-                git_binary.run(&["branch", flag, &name]).await?;
+                git_binary.run(&["branch", flag, "--", &name]).await?;
                 anyhow::Ok(())
             })
             .boxed()
@@ -2824,7 +3026,8 @@ impl GitRepository for RealGitRepository {
 
                 anyhow::ensure!(
                     output.status.success(),
-                    "Failed to stash pop:\n{}",
+                    "Failed to stash pop:\n{}{}",
+                    String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
                 Ok(())
@@ -2849,7 +3052,8 @@ impl GitRepository for RealGitRepository {
 
                 anyhow::ensure!(
                     output.status.success(),
-                    "Failed to apply stash:\n{}",
+                    "Failed to apply stash:\n{}{}",
+                    String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
                 Ok(())
@@ -3098,6 +3302,9 @@ impl GitRepository for RealGitRepository {
                 executor,
                 is_trusted,
             );
+            for name in std::iter::once(&remote_name).chain(&branch_name) {
+                ensure_revision_is_not_an_option(name)?;
+            }
             git.run_remote_command(Some(askpass), &env, &["pull"], |command| {
                 if rebase {
                     command.arg("--rebase");
@@ -3531,6 +3738,9 @@ impl GitRepository for RealGitRepository {
             let log_source_args = log_source.get_args()?;
             let grep_argument = format!("--grep={}", search_args.query);
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
+            if !matches!(log_source, LogSource::Path(_)) {
+                args.push(LogOrder::TopoOrder.as_arg());
+            }
             let hash_query = commit_hash_search_query(search_args.query.as_str())
                 .map(|query| query.to_ascii_lowercase());
 
@@ -3897,6 +4107,10 @@ impl GitBinary {
         }
     }
 
+    pub(crate) fn is_trusted(&self) -> bool {
+        self.is_trusted
+    }
+
     fn envs(mut self, envs: HashMap<String, String>) -> Self {
         self.envs = envs;
         self
@@ -3991,22 +4205,21 @@ impl GitBinary {
         command.arg("--no-optional-locks");
         command.arg("--no-pager");
 
-        if !self.is_trusted {
-            command.args(["-c", "core.hooksPath=/dev/null"]);
-            command.args(["-c", "core.sshCommand=ssh"]);
-            command.args(["-c", "credential.helper="]);
-            command.args(["-c", "protocol.ext.allow=never"]);
-            command.args(["-c", "diff.external="]);
-        }
         for (key, value) in config {
             command.args(["-c", &format!("{key}={value}")]);
         }
         let mut args = args.iter();
         if let Some(subcommand) = args.next() {
-            let is_diff = subcommand.as_ref() == "diff";
-            command.arg(subcommand);
-            if !self.is_trusted && is_diff {
-                command.arg("--no-ext-diff");
+            if self.is_trusted {
+                command.arg(subcommand);
+            } else {
+                crate::restricted::add_subcommand(&mut command, subcommand.as_ref(), |arguments| {
+                    crate::restricted::read_config(
+                        &self.git_binary_path,
+                        &self.working_directory,
+                        arguments,
+                    )
+                });
             }
             command.args(args);
         }
@@ -4497,6 +4710,25 @@ fn git_bool_is_false(value: &[u8]) -> bool {
         .or_else(|| digits.strip_prefix(b"0X"))
         .unwrap_or(digits);
     !digits.is_empty() && digits.iter().all(|byte| *byte == b'0')
+}
+
+#[cfg(test)]
+mod worktree_losses_tests {
+    use super::WorktreeLosses;
+
+    #[test]
+    fn test_status_is_sorted_into_losses() {
+        let losses =
+            WorktreeLosses::from_status(" M a b.txt\0?? new/\0!! target/\0!! .env\0R  c.txt\0");
+        assert_eq!(losses.uncommitted, ["a b.txt", "new/", "c.txt"]);
+        assert_eq!(losses.ignored, [".env", "target/"]);
+        assert!(losses.needs_force());
+        let mut more = losses.clone();
+        more.ignored.push("local.db".into());
+        assert!(more.covers(&losses));
+        assert!(!losses.covers(&more));
+        assert!(!WorktreeLosses::from_status("!! .env\0").needs_force());
+    }
 }
 
 #[cfg(test)]

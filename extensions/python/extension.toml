@@ -1,10 +1,10 @@
 id = "python"
 name = "Python"
-description = "Python support for Fly Code, with the basedpyright language server."
+description = "Python, with basedpyright."
 version = "0.1.0"
 schema_version = 1
 authors = ["Fly Code contributors"]
-repository = "https://github.com/fly-code/fly-code"
+repository = "https://github.com/ChillCrabLtd/fly-code"
 
 [language_servers.basedpyright]
 name = "basedpyright"

@@ -4,8 +4,8 @@ mod title_bar_settings;
 
 use gpui::{
     Action, AnyElement, App, Context, Decorations, Entity, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window,
-    WindowButtonLayout, WindowControlArea, div, px,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, WindowButtonLayout,
+    WindowControlArea, div, px,
 };
 use smallvec::SmallVec;
 use std::mem;
@@ -13,7 +13,6 @@ use ui::{
     prelude::*,
     utils::{TRAFFIC_LIGHT_PADDING, platform_title_bar_height},
 };
-use workspace::{MultiWorkspace, SidebarRenderState, SidebarSide};
 
 use crate::platforms::{platform_linux, platform_windows};
 
@@ -46,28 +45,6 @@ pub fn apply_title_bar_insets<E: Styled + FluentBuilder>(
         .when(right_window_controls, |header| header.pr(inset))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SidebarWindowControls {
-    pub traffic_lights: bool,
-    pub left: bool,
-    pub right: bool,
-}
-
-impl SidebarWindowControls {
-    pub fn new(sidebar_side: SidebarSide, window: &Window, cx: &App) -> Self {
-        let visible = !window.is_fullscreen()
-            && !window.is_simple_fullscreen()
-            && TitleBarSettings::is_title_bar_visible(window, cx);
-        let is_macos = cfg!(target_os = "macos");
-        let on_left = sidebar_side == SidebarSide::Left;
-        Self {
-            traffic_lights: visible && is_macos && on_left,
-            left: visible && !is_macos && on_left,
-            right: visible && !is_macos && !on_left,
-        }
-    }
-}
-
 pub struct PlatformTitleBar {
     id: ElementId,
     platform_style: PlatformStyle,
@@ -75,7 +52,6 @@ pub struct PlatformTitleBar {
     should_move: bool,
     system_window_tabs: Option<Entity<SystemWindowTabs>>,
     button_layout: Option<WindowButtonLayout>,
-    multi_workspace: Option<WeakEntity<MultiWorkspace>>,
 }
 
 impl PlatformTitleBar {
@@ -90,22 +66,12 @@ impl PlatformTitleBar {
             should_move: false,
             system_window_tabs,
             button_layout: None,
-            multi_workspace: None,
         }
     }
 
     pub fn without_system_window_tabs(mut self) -> Self {
         self.system_window_tabs = None;
         self
-    }
-
-    pub fn with_multi_workspace(mut self, multi_workspace: WeakEntity<MultiWorkspace>) -> Self {
-        self.multi_workspace = Some(multi_workspace);
-        self
-    }
-
-    pub fn set_multi_workspace(&mut self, multi_workspace: WeakEntity<MultiWorkspace>) {
-        self.multi_workspace = Some(multi_workspace);
     }
 
     pub fn title_bar_color(&self, window: &mut Window, cx: &mut Context<Self>) -> Hsla {
@@ -147,14 +113,6 @@ impl PlatformTitleBar {
 
     pub fn init(cx: &mut App) {
         SystemWindowTabs::init(cx);
-    }
-
-    fn sidebar_render_state(&self, cx: &App) -> SidebarRenderState {
-        self.multi_workspace
-            .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).sidebar_render_state(cx))
-            .unwrap_or_default()
     }
 }
 
@@ -234,7 +192,6 @@ impl Render for PlatformTitleBar {
         let children = mem::take(&mut self.children);
 
         let button_layout = self.effective_button_layout(&decorations, cx);
-        let sidebar = self.sidebar_render_state(cx);
 
         let title_bar = h_flex()
             .window_control_area(WindowControlArea::Drag)
@@ -286,22 +243,15 @@ impl Render for PlatformTitleBar {
                     )
             })
             .map(|this| {
-                let show_left_controls = !(sidebar.open && sidebar.side == SidebarSide::Left);
-
                 if window.is_fullscreen() || window.is_simple_fullscreen() {
                     this.pl_2()
-                } else if self.platform_style == PlatformStyle::Mac && show_left_controls {
+                } else if self.platform_style == PlatformStyle::Mac {
                     this.pl(px(TRAFFIC_LIGHT_PADDING))
-                } else if let Some(controls) = show_left_controls
-                    .then(|| {
-                        render_left_window_controls(
-                            button_layout,
-                            close_action.as_ref().boxed_clone(),
-                            window,
-                        )
-                    })
-                    .flatten()
-                {
+                } else if let Some(controls) = render_left_window_controls(
+                    button_layout,
+                    close_action.as_ref().boxed_clone(),
+                    window,
+                ) {
                     this.child(controls)
                 } else {
                     this.pl_2()
@@ -310,16 +260,12 @@ impl Render for PlatformTitleBar {
             .map(|el| match decorations {
                 Decorations::Server => el,
                 Decorations::Client { tiling, .. } => el
-                    .when(
-                        !(tiling.top || tiling.right)
-                            && !(sidebar.open && sidebar.side == SidebarSide::Right),
-                        |el| el.rounded_tr(theme::CLIENT_SIDE_DECORATION_ROUNDING),
-                    )
-                    .when(
-                        !(tiling.top || tiling.left)
-                            && !(sidebar.open && sidebar.side == SidebarSide::Left),
-                        |el| el.rounded_tl(theme::CLIENT_SIDE_DECORATION_ROUNDING),
-                    )
+                    .when(!(tiling.top || tiling.right), |el| {
+                        el.rounded_tr(theme::CLIENT_SIDE_DECORATION_ROUNDING)
+                    })
+                    .when(!(tiling.top || tiling.left), |el| {
+                        el.rounded_tl(theme::CLIENT_SIDE_DECORATION_ROUNDING)
+                    })
                     .mt(-theme::CLIENT_SIDE_DECORATION_BORDER)
                     .mb(-theme::CLIENT_SIDE_DECORATION_BORDER)
                     .border(theme::CLIENT_SIDE_DECORATION_BORDER)
@@ -341,19 +287,11 @@ impl Render for PlatformTitleBar {
             .when(
                 !window.is_fullscreen() && !window.is_simple_fullscreen(),
                 |title_bar| {
-                    let show_right_controls = !(sidebar.open && sidebar.side == SidebarSide::Right);
-
-                    let title_bar = title_bar.children(
-                        show_right_controls
-                            .then(|| {
-                                render_right_window_controls(
-                                    button_layout,
-                                    close_action.as_ref().boxed_clone(),
-                                    window,
-                                )
-                            })
-                            .flatten(),
-                    );
+                    let title_bar = title_bar.children(render_right_window_controls(
+                        button_layout,
+                        close_action.as_ref().boxed_clone(),
+                        window,
+                    ));
 
                     if self.platform_style == PlatformStyle::Linux
                         && matches!(decorations, Decorations::Client { .. })

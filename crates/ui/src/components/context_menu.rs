@@ -6,15 +6,15 @@ use crate::{
 };
 use gpui::{
     Action, Anchor, AnchoredPositionMode, AnyElement, AnyView, App, Bounds, DismissEvent, Entity,
-    EventEmitter, FocusHandle, Focusable, HoverListenerMode, KeyContext, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt, WeakEntity,
-    anchored, canvas, deferred, point, prelude::*, px, relative,
+    EntityId, EventEmitter, FocusHandle, Focusable, Global, HoverListenerMode, KeyContext,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt,
+    WeakEntity, anchored, canvas, deferred, point, prelude::*, px, relative,
 };
 use gpui_util::ResultExt as _;
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::Duration,
 };
@@ -23,6 +23,8 @@ use web_time::Instant;
 
 mod preview;
 
+/// The height of the content of a row, without the padding of the list item around it.
+const MENU_ROW_HEIGHT: gpui::Rems = gpui::rems(1.375);
 const CONTEXT_MENU_MIN_WIDTH: Pixels = px(200.);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -340,6 +342,23 @@ impl Focusable for ContextMenu {
 }
 
 impl EventEmitter<DismissEvent> for ContextMenu {}
+
+/// The context menus that are drawn in any window. Some menus exist long before they are opened.
+#[derive(Default)]
+struct OpenMenus(HashSet<EntityId>);
+
+impl Global for OpenMenus {}
+
+fn is_context_menu_listed(menu_id: EntityId, cx: &App) -> bool {
+    cx.try_global::<OpenMenus>()
+        .is_some_and(|menus| menus.0.contains(&menu_id))
+}
+
+/// Whether a context menu is open. Tooltips stay hidden meanwhile, because they would cover it.
+pub(crate) fn is_context_menu_open(cx: &App) -> bool {
+    cx.try_global::<OpenMenus>()
+        .is_some_and(|menus| !menus.0.is_empty())
+}
 
 impl FluentBuilder for ContextMenu {}
 
@@ -1555,7 +1574,7 @@ impl ContextMenu {
                 .inset(true)
                 .spacing(self.spacing)
                 .disabled(true)
-                .child(Label::new(label.clone()))
+                .child(Label::new(label.clone()).size(LabelSize::Small))
                 .into_any_element(),
             ContextMenuItem::Entry(entry) => self
                 .render_menu_entry(ix, entry, is_active_descendant(true), window, cx)
@@ -1783,6 +1802,7 @@ impl ContextMenu {
                         Some(trigger_render) => trigger_render(window, cx),
                         None => h_flex()
                             .w_full()
+                            .min_h(MENU_ROW_HEIGHT)
                             .gap_2()
                             .justify_between()
                             .child(
@@ -1799,11 +1819,13 @@ impl ContextMenu {
                                             ),
                                         )
                                     })
-                                    .child(Label::new(label.clone()).color(if disabled {
-                                        Color::Disabled
-                                    } else {
-                                        Color::Default
-                                    })),
+                                    .child(Label::new(label.clone()).size(LabelSize::Small).color(
+                                        if disabled {
+                                            Color::Disabled
+                                        } else {
+                                            Color::Default
+                                        },
+                                    )),
                             )
                             .child(
                                 Icon::new(IconName::ChevronRight)
@@ -1952,7 +1974,12 @@ impl ContextMenu {
                         )
                     },
                 )
-                .child(Label::new(label.clone()).color(label_color).truncate())
+                .child(
+                    Label::new(label.clone())
+                        .size(LabelSize::Small)
+                        .color(label_color)
+                        .truncate(),
+                )
                 .when(*icon_position == IconPosition::End, |flex| {
                     flex.child(
                         Icon::from_path(custom_path.clone())
@@ -1974,7 +2001,12 @@ impl ContextMenu {
                         )
                     },
                 )
-                .child(Label::new(label.clone()).color(label_color).truncate())
+                .child(
+                    Label::new(label.clone())
+                        .size(LabelSize::Small)
+                        .color(label_color)
+                        .truncate(),
+                )
                 .when(*icon_position == IconPosition::End, |flex| {
                     flex.child(
                         Icon::from_external_svg(custom_icon_svg.clone())
@@ -1990,13 +2022,19 @@ impl ContextMenu {
                     *icon_position == IconPosition::Start && toggle.is_none(),
                     |flex| flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color)),
                 )
-                .child(Label::new(label.clone()).color(label_color).truncate())
+                .child(
+                    Label::new(label.clone())
+                        .size(LabelSize::Small)
+                        .color(label_color)
+                        .truncate(),
+                )
                 .when(*icon_position == IconPosition::End, |flex| {
                     flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color))
                 })
                 .into_any_element()
         } else {
             Label::new(label.clone())
+                .size(LabelSize::Small)
                 .color(label_color)
                 .truncate()
                 .into_any_element()
@@ -2139,6 +2177,7 @@ impl ContextMenu {
                     .child(
                         h_flex()
                             .w_full()
+                            .min_h(MENU_ROW_HEIGHT)
                             .justify_between()
                             .child(label_element)
                             .debug_selector(|| format!("MENU_ITEM-{}", label))
@@ -2151,7 +2190,9 @@ impl ContextMenu {
 
                                 div()
                                     .ml_4()
-                                    .child(binding.disabled(*disabled))
+                                    .child(
+                                        binding.size(TextSize::Small.rems(cx)).disabled(*disabled),
+                                    )
                                     .when(*disabled && documentation_aside.is_some(), |parent| {
                                         parent.invisible()
                                     })
@@ -2261,6 +2302,16 @@ impl ContextMenu {
         );
         window.refresh();
 
+        let menu_id = cx.entity_id();
+        cx.subscribe_self(move |_, _: &DismissEvent, cx| {
+            cx.default_global::<OpenMenus>().0.remove(&menu_id);
+        })
+        .detach();
+        cx.on_release(move |_, cx| {
+            cx.default_global::<OpenMenus>().0.remove(&menu_id);
+        })
+        .detach();
+
         if window.is_a11y_enabled() {
             cx.on_focus_in(&focus_handle, window, |context_menu, window, cx| {
                 if context_menu.selected_index.is_none() && !context_menu.suppress_focus_selection {
@@ -2321,6 +2372,10 @@ impl ContextMenuItem {
 
 impl Render for ContextMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let menu_id = cx.entity_id();
+        if !is_context_menu_listed(menu_id, cx) {
+            cx.default_global::<OpenMenus>().0.insert(menu_id);
+        }
         let theme_settings = theme::theme_settings(cx);
         let ui_font_size = theme_settings.ui_font_size(cx);
         let ui_font_family = theme_settings.ui_font(cx).family.clone();

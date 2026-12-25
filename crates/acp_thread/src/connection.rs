@@ -226,6 +226,19 @@ pub trait AgentConnection {
         Task::ready(Err(anyhow::Error::msg("Forking sessions is not supported")))
     }
 
+    /// Makes the agent forget what happened after a cursor. Files are not restored. The agent
+    /// reports what it removed with a session update before the task finishes.
+    fn rewind_session(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _cursor_id: acp_v2::CursorId,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::Error::msg(
+            "Rewinding sessions is not supported",
+        )))
+    }
+
     /// Whether this agent supports showing session history.
     fn supports_session_history(&self) -> bool {
         self.supports_load_session() || self.supports_resume_session()
@@ -349,6 +362,11 @@ pub trait AgentConnection {
         _cx: &App,
     ) -> Option<Rc<dyn AgentSessionTruncate>> {
         None
+    }
+
+    /// Whether the agent keeps a title that the user gives to a session.
+    fn supports_set_title(&self) -> bool {
+        false
     }
 
     /// Returns the title the agent persisted, since it may normalize the supplied title.
@@ -1635,6 +1653,10 @@ mod test_support {
             Ok(())
         }
 
+        fn supports_set_title(&self) -> bool {
+            self.supports_set_title
+        }
+
         fn set_title(
             &self,
             session_id: &acp_v2::SessionId,
@@ -1747,7 +1769,7 @@ mod test_support {
                     id: AgentModelId::new("visual-test-model"),
                     name: "Visual Test Model".into(),
                     description: Some("A stub model for visual testing".into()),
-                    icon: Some(AgentModelIcon::Named(ui::IconName::ZedAssistant)),
+                    icon: Some(AgentModelIcon::Named(ui::IconName::Sparkle)),
                     is_latest: false,
                     cost: None,
                 })),

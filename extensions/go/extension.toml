@@ -1,10 +1,10 @@
 id = "go"
 name = "Go"
-description = "Go, go.mod and go.work support for Fly Code, with gopls."
+description = "Go, go.mod and go.work, with gopls."
 version = "0.1.0"
 schema_version = 1
 authors = ["Fly Code contributors"]
-repository = "https://github.com/fly-code/fly-code"
+repository = "https://github.com/ChillCrabLtd/fly-code"
 
 [language_servers.gopls]
 name = "gopls"

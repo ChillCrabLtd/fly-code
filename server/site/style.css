@@ -1,0 +1,346 @@
+@import "@fontsource/ibm-plex-sans/latin-400.css";
+@import "@fontsource/ibm-plex-sans/latin-600.css";
+@import "@fontsource/lilex/latin-400.css";
+
+:root {
+	color-scheme: light dark;
+	--page: light-dark(#ffffff, #0d0d0e);
+	--ink: light-dark(#19191b, #ececee);
+	--quiet: light-dark(#5f5f66, #a2a2aa);
+	--line: light-dark(#d6d6db, #2f2f32);
+	--raised: light-dark(#f4f4f6, #18181a);
+	--main-lane: light-dark(#0a6fe0, #4aa3ff);
+	--agent-lane: light-dark(#c8650a, #ff9f43);
+	--on-main-lane: light-dark(#ffffff, #06182b);
+
+	--gutter: clamp(2.75rem, 8vw, 6.5rem);
+	--main-x: clamp(0.8rem, 2.4vw, 2rem);
+	--fork: clamp(1rem, 2.6vw, 2.25rem);
+	--stroke: 2.5px;
+	--node: 13px;
+	--node-top: 0.62em;
+}
+
+*,
+::before,
+::after {
+	box-sizing: border-box;
+	margin: 0;
+}
+
+html {
+	scroll-behavior: smooth;
+}
+
+body {
+	background: var(--page);
+	color: var(--ink);
+	font:
+		400 1.0625rem/1.6 "IBM Plex Sans",
+		system-ui,
+		sans-serif;
+	-webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+	font-weight: 600;
+	text-wrap: balance;
+}
+
+h1 {
+	max-width: 15ch;
+	font-size: clamp(2.5rem, 6.6vw, 5.25rem);
+	letter-spacing: -0.035em;
+	line-height: 1.02;
+}
+
+h2 {
+	font-size: clamp(1.6rem, 3.2vw, 2.4rem);
+	letter-spacing: -0.022em;
+	line-height: 1.15;
+}
+
+h3 {
+	font-size: 1.1875rem;
+	line-height: 1.35;
+}
+
+p {
+	max-width: 60ch;
+	text-wrap: pretty;
+}
+
+a {
+	color: var(--main-lane);
+	text-underline-offset: 0.2em;
+	text-decoration-thickness: 1px;
+}
+
+:focus-visible {
+	border-radius: 4px;
+	outline: 2px solid var(--main-lane);
+	outline-offset: 4px;
+}
+
+.graph {
+	max-width: 82rem;
+	margin-inline: auto;
+	padding: clamp(1.5rem, 4vw, 3rem) clamp(1rem, 4vw, 3rem) 0 0;
+}
+
+.commit {
+	position: relative;
+	padding-bottom: clamp(4rem, 9vw, 7.5rem);
+	padding-left: var(--gutter);
+}
+
+/* The lane that everything on the page hangs on. */
+.commit::before {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: calc(var(--main-x) - var(--stroke) / 2);
+	width: var(--stroke);
+	background: var(--main-lane);
+	content: "";
+}
+
+.commit::after {
+	position: absolute;
+	top: calc(var(--node-top) - var(--node) / 2 + 0.35em);
+	left: calc(var(--main-x) - var(--node) / 2);
+	width: var(--node);
+	height: var(--node);
+	border-radius: 50%;
+	background: var(--main-lane);
+	content: "";
+}
+
+.commit > h2 + p,
+.commit > h3 + p {
+	margin-top: 0.75rem;
+	color: var(--quiet);
+}
+
+.head::before {
+	top: 14px;
+}
+
+.head::after {
+	--node: 20px;
+	top: 4px;
+	border: 4px solid var(--main-lane);
+	background: var(--page);
+}
+
+.head h1 {
+	margin-top: clamp(2rem, 6vw, 4.5rem);
+}
+
+.head.root h1 {
+	margin-top: 0;
+}
+
+.root::before {
+	bottom: auto;
+	height: 1.2em;
+}
+
+.brand {
+	display: flex;
+	align-items: center;
+	gap: 0.6rem;
+	font-size: 1.125rem;
+	font-weight: 600;
+	line-height: 28px;
+}
+
+.lead {
+	max-width: 42ch;
+	margin-top: 1.5rem;
+	color: var(--quiet);
+	font-size: clamp(1.125rem, 1.8vw, 1.375rem);
+	line-height: 1.5;
+}
+
+.actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 1rem 1.75rem;
+	margin-top: 2rem;
+}
+
+.button {
+	padding: 0.65rem 1.15rem;
+	border-radius: 8px;
+	background: var(--main-lane);
+	color: var(--on-main-lane);
+	font-weight: 600;
+	text-decoration: none;
+}
+
+.button:hover {
+	background: color-mix(in oklab, var(--main-lane), var(--ink) 14%);
+}
+
+.window {
+	display: block;
+	width: 100%;
+	height: auto;
+	margin-top: clamp(2.5rem, 6vw, 4.5rem);
+	border: 1px solid var(--line);
+	border-radius: 12px;
+}
+
+/* A phone shows the side of the window where the agent asks. */
+@media (max-width: 40rem) {
+	.window {
+		aspect-ratio: 4 / 5;
+		object-fit: cover;
+		object-position: right bottom;
+	}
+}
+
+/* A merge, which folds the commits of its branch like the graph in the editor. */
+.merge > summary {
+	padding-bottom: clamp(2rem, 4vw, 3rem);
+	cursor: pointer;
+	list-style: none;
+}
+
+.merge > summary::-webkit-details-marker {
+	display: none;
+}
+
+.merge > summary::after {
+	--node: 26px;
+	top: calc(clamp(1.6rem, 3.2vw, 2.4rem) * 0.575 - var(--node) / 2);
+	border: 3px solid var(--main-lane);
+	background: var(--page)
+		url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%232f8cff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 8 4 4 4-4'/%3E%3C/svg%3E")
+		center / 100% no-repeat;
+	transition: rotate 0.15s;
+}
+
+.merge:not([open]) > summary::after {
+	rotate: -90deg;
+}
+
+.merge:not([open]) > summary {
+	padding-bottom: clamp(4rem, 9vw, 7.5rem);
+}
+
+.merge > summary:focus-visible {
+	outline-offset: 0;
+}
+
+.branch {
+	position: relative;
+	padding-left: var(--fork);
+	padding-bottom: clamp(2.5rem, 5vw, 4rem);
+}
+
+/* The main lane goes on next to the branch. */
+.branch::before {
+	position: absolute;
+	inset: 0 auto 0 calc(var(--main-x) - var(--stroke) / 2);
+	width: var(--stroke);
+	background: var(--main-lane);
+	content: "";
+}
+
+/* The lane of the agent leaves the merge and comes back below its last commit. */
+.branch::after {
+	position: absolute;
+	top: calc(-1 * clamp(2rem, 4vw, 3rem) - 0.6rem);
+	bottom: 1.5rem;
+	left: var(--main-x);
+	width: var(--fork);
+	border: solid var(--agent-lane);
+	border-width: var(--stroke) var(--stroke) var(--stroke) 0;
+	border-radius: 0 var(--fork) var(--fork) 0;
+	content: "";
+}
+
+.branch .commit {
+	padding-bottom: 2.25rem;
+}
+
+.branch .commit:last-child {
+	padding-bottom: 0;
+}
+
+.branch .commit::before {
+	display: none;
+}
+
+.branch .commit::after {
+	z-index: 1;
+	top: calc(1.1875rem * 0.675 - var(--node) / 2);
+	margin-left: calc(var(--stroke) / -2);
+	background: var(--agent-lane);
+}
+
+.languages {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+	margin-top: 1.5rem;
+	padding: 0;
+	list-style: none;
+}
+
+.languages[hidden] {
+	display: none;
+}
+
+.languages li {
+	padding: 0.3rem 0.75rem;
+	border: 1px solid var(--line);
+	border-radius: 6px;
+	font-size: 1rem;
+}
+
+pre {
+	max-width: 44rem;
+	margin-top: 1.5rem;
+	padding: 1.1rem 1.25rem;
+	overflow-x: auto;
+	border-radius: 10px;
+	background: var(--raised);
+	font:
+		400 0.9375rem/1.7 Lilex,
+		ui-monospace,
+		monospace;
+	font-feature-settings: "calt" 0;
+}
+
+.quiet {
+	margin-top: 1rem;
+	color: var(--quiet);
+}
+
+footer {
+	max-width: 82rem;
+	margin-inline: auto;
+	padding: 0 clamp(1rem, 4vw, 3rem) 3rem var(--gutter);
+	color: var(--quiet);
+	font-size: 0.9375rem;
+}
+
+footer a {
+	color: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	html {
+		scroll-behavior: auto;
+	}
+
+	.merge > summary::after {
+		transition: none;
+	}
+}

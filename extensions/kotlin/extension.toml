@@ -1,0 +1,18 @@
+id = "kotlin"
+name = "Kotlin"
+description = "Kotlin, with Kotlin LSP."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/ChillCrabLtd/fly-code"
+
+[language_servers.kotlin-lsp]
+name = "kotlin-lsp"
+languages = ["Kotlin"]
+
+[language_servers.kotlin-lsp.language_ids]
+"Kotlin" = "kotlin"
+
+[grammars.kotlin]
+repository = "https://github.com/fwcd/tree-sitter-kotlin"
+commit = "e1a2d5ad1f61f5740677183cd4125bb071cd2f30"

@@ -1,6 +1,7 @@
 use crate::{
-    git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon,
-    staged_diff::StagedDiffHunkRenderer, unstaged_diff::UnstagedDiffHunkRenderer,
+    git_panel::GitStatusEntry,
+    git_status_icon,
+    hunk_renderers::{StagedDiffHunkRenderer, UnstagedDiffHunkRenderer},
 };
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
@@ -8,7 +9,6 @@ use editor::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
     EditorSettings, SplittableEditor, ToggleSplitDiff,
     actions::{GoToHunk, GoToPreviousHunk},
-    file_status_label_color,
 };
 use git::{
     Commit, Restore, StageAndNext, StageFile, ToggleStaged, UnstageAndNext, UnstageFile,
@@ -16,7 +16,7 @@ use git::{
 };
 use gpui::{
     Action, App, AppContext as _, AsyncApp, Context, Empty, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
+    Focusable, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
 use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
@@ -27,7 +27,7 @@ use project::{
         diff_buffer_list::{DiffBase, LoadedDiffBuffer},
     },
 };
-use settings::{Settings, SettingsStore, StatusStyle};
+use settings::{Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     ops::Range,
@@ -781,22 +781,11 @@ impl Item for SoloDiffView {
             .into_owned()
             .into();
 
-        let mut highlights = Vec::new();
-        if GitPanelSettings::get_global(cx).status_style == StatusStyle::LabelColor
-            && let Some(status) = self
-                .repository
-                .read(cx)
-                .status_for_path(&self.repo_path)
-                .map(|entry| entry.status)
-        {
-            highlights.push((
-                0..text.len(),
-                HighlightStyle::color(file_status_label_color(Some(status)).color(cx)),
-            ));
-        }
-
         Some((
-            vec![HighlightedText { text, highlights }],
+            vec![HighlightedText {
+                text,
+                highlights: Vec::new(),
+            }],
             Some(
                 theme_settings::ThemeSettings::get_global(cx)
                     .buffer_font
@@ -904,9 +893,6 @@ impl Render for SoloDiffStyleToolbar {
             )
         };
 
-        let show_status_icon =
-            GitPanelSettings::get_global(cx).status_style != StatusStyle::LabelColor;
-
         let (expand_icon, expand_tooltip) = if showing_full_file {
             (IconName::ChevronDownUp, "Show Changes Only")
         } else {
@@ -926,10 +912,7 @@ impl Render for SoloDiffStyleToolbar {
             )
             .child(DiffStyleControls::new(editor_entity))
             .child(Divider::vertical().mr_1())
-            .when_some(
-                show_status_icon.then_some(status).flatten(),
-                |this, status| this.child(git_status_icon(status)),
-            )
+            .when_some(status, |this, status| this.child(git_status_icon(status)))
             .into_any_element()
     }
 }

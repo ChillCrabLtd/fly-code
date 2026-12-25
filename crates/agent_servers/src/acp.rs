@@ -1,11 +1,13 @@
 mod auth_status;
 mod debug_log;
+mod protocol_log;
 mod runtime;
 mod transport;
 mod v1;
 
 use debug_log::AcpDebugLog;
 pub use debug_log::{AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection};
+pub use protocol_log::{AgentRun, LogEntry, LogEntryKind, LogReader, agent_runs};
 #[cfg(any(test, feature = "test-support"))]
 pub use v1::test_support;
 pub use v1::{AcpConnection, AcpSessionList, GEMINI_TERMINAL_AUTH_METHOD_ID};
@@ -27,7 +29,7 @@ use project::agent_server_store::{
     AgentServerCommand, AgentServerStore, ResolvedAgentServerCommand,
 };
 use project::context_server_store::ContextServerConfiguration;
-use project::{AgentId, Project};
+use project::{AgentId, Project, trusted_worktrees::TrustedWorktrees};
 use std::{cell::RefCell, path::PathBuf, process::ExitStatus, rc::Rc, sync::Arc};
 use task::SpawnInTerminal;
 use thiserror::Error;
@@ -36,23 +38,41 @@ use util::path_list::PathList;
 
 const EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// The enabled MCP servers that an agent of this project can start or reach, ordered by name.
+///
+/// They come from the settings, so that an agent also gets the servers that Fly Code has not
+/// started yet or could not start itself. Only commands for the host of a remote project come
+/// from the running servers, because the host resolves them. In a project that is not trusted,
+/// there are no commands, as they run in its folder.
 fn mcp_configurations_for_project(
     project: &Entity<Project>,
     cx: &App,
 ) -> Vec<(String, Arc<ContextServerConfiguration>)> {
     let store = project.read(cx).context_server_store().read(cx);
     let is_local = project.read(cx).is_local();
-    store
+    let is_restricted =
+        TrustedWorktrees::has_restricted_worktrees(&project.read(cx).worktree_store(), cx);
+    let mut configurations = store
         .configured_server_ids()
         .iter()
         .filter_map(|id| {
-            let configuration = store.configuration_for_server(id)?;
-            match &*configuration {
-                ContextServerConfiguration::Custom { remote, .. } if !is_local && !remote => None,
-                _ => Some((id.0.to_string(), configuration)),
-            }
+            let settings = store.settings_for_server(id)?.clone();
+            let configuration = Arc::new(ContextServerConfiguration::from_settings(settings)?);
+            let configuration = match &*configuration {
+                ContextServerConfiguration::Custom { .. } if is_restricted => return None,
+                ContextServerConfiguration::Custom { remote, .. } if !is_local => {
+                    if !remote {
+                        return None;
+                    }
+                    store.configuration_for_server(id)?
+                }
+                _ => configuration,
+            };
+            Some((id.0.to_string(), configuration))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    configurations.sort_by(|(a, _), (b, _)| a.cmp(b));
+    configurations
 }
 
 fn work_dirs_from_session_info(cwd: PathBuf, additional_directories: Vec<PathBuf>) -> PathList {

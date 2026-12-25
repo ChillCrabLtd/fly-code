@@ -263,31 +263,84 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_manager"
+version = "0.1.0"
+dependencies = [
+ "agent_servers",
+ "anyhow",
+ "collections",
+ "context_server",
+ "editor",
+ "flycode_actions",
+ "fs",
+ "futures",
+ "gpui",
+ "menu",
+ "notifications",
+ "paths",
+ "project",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "settings",
+ "shlex",
+ "ui",
+ "url",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "agent_panel"
 version = "0.1.0"
 dependencies = [
  "acp_thread",
+ "action_log",
  "agent-client-protocol",
+ "agent_manager",
  "agent_servers",
  "anyhow",
+ "async-channel 2.5.0",
+ "base64 0.22.1",
+ "buffer_diff",
  "chrono",
+ "clock",
  "collections",
  "db",
  "editor",
+ "fancy-regex",
+ "file_icons",
  "flycode_actions",
  "futures",
+ "fuzzy_nucleo",
+ "git",
+ "git_ui",
+ "git_ui_core",
  "gpui",
  "language",
+ "libc",
+ "log",
  "markdown",
+ "menu",
  "multi_buffer",
+ "path",
+ "paths",
+ "picker",
  "project",
+ "serde_json",
  "settings",
+ "smol",
+ "tempfile",
  "theme",
+ "theme_settings",
+ "time",
+ "time_format",
  "ui",
  "url",
  "util",
  "watch",
  "workspace",
+ "worktree",
 ]
 
 [[package]]
@@ -302,6 +355,7 @@ dependencies = [
  "chrono",
  "client",
  "collections",
+ "context_server",
  "env_logger",
  "env_var",
  "fs",
@@ -312,6 +366,7 @@ dependencies = [
  "indoc",
  "log",
  "project",
+ "regex",
  "release_channel",
  "remote",
  "reqwest_client",
@@ -1597,7 +1652,7 @@ version = "0.29.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ecb53484c9c167ba674026b656d8a27d7657a58e6066aa902bfb1a4aa00ae20"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "indexmap 2.14.2",
  "log",
  "proc-macro2",
@@ -1762,7 +1817,7 @@ version = "4.5.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a0b5487afeab2deb2ff4e03a807ad1a03ac532ff5a2cee5d86884440c7f7671"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -2357,7 +2412,7 @@ dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
  "cranelift-srcgen",
- "heck 0.5.0",
+ "heck",
  "pulley-interpreter",
 ]
 
@@ -3636,13 +3691,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "chrono",
  "collections",
  "fs",
  "futures",
  "gpui",
  "gpui_http_client",
- "heck 0.5.0",
+ "heck",
  "indoc",
  "language",
  "log",
@@ -3653,7 +3707,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "strum",
  "tempfile",
  "toml",
  "tracing",
@@ -3663,33 +3716,6 @@ dependencies = [
  "wasmparser 0.254.2",
  "which",
  "ztracing",
-]
-
-[[package]]
-name = "extension_cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "env_logger",
- "extension",
- "fs",
- "futures",
- "gpui",
- "gpui_http_client",
- "gpui_platform",
- "language",
- "log",
- "reqwest_client",
- "serde_json",
- "serde_json_lenient",
- "settings_content",
- "task",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "tree-sitter",
- "wasmtime",
 ]
 
 [[package]]
@@ -3722,6 +3748,7 @@ dependencies = [
  "parking_lot",
  "paths",
  "project",
+ "regex",
  "release_channel",
  "remote",
  "reqwest_client",
@@ -3730,11 +3757,14 @@ dependencies = [
  "serde_json",
  "serde_json_lenient",
  "settings",
+ "sha2 0.10.9",
  "task",
  "tempfile",
  "theme",
+ "thiserror 2.0.21",
  "toml",
  "tracing",
+ "tree-sitter",
  "url",
  "util",
  "wasmparser 0.254.2",
@@ -3748,34 +3778,19 @@ dependencies = [
 name = "extensions_ui"
 version = "0.1.0"
 dependencies = [
- "agent_servers",
  "anyhow",
- "command_palette_hooks",
- "component",
+ "collections",
  "db",
  "editor",
- "extension",
  "extension_host",
+ "file_icons",
  "flycode_actions",
- "fs",
- "fuzzy",
- "git",
  "gpui",
- "gpui_http_client",
- "language",
  "log",
- "markdown",
- "paths",
- "picker",
+ "menu",
  "project",
- "release_channel",
  "schemars 1.0.4",
- "semver",
  "serde",
- "serde_json",
- "settings",
- "theme",
- "theme_settings",
  "ui",
  "util",
  "workspace",
@@ -4034,6 +4049,7 @@ name = "flycode"
 version = "1.35.0"
 dependencies = [
  "activity_indicator",
+ "agent_manager",
  "agent_panel",
  "anyhow",
  "ashpd 0.13.5",
@@ -4188,6 +4204,7 @@ dependencies = [
  "paths",
  "release_channel",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -5020,7 +5037,7 @@ name = "gpui-macros"
 version = "0.3.0"
 source = "git+https://github.com/zed-industries/gpui?rev=ae352876787d0f3ec39592b7ba8fc6186eb4700e#ae352876787d0f3ec39592b7ba8fc6186eb4700e"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -5584,15 +5601,6 @@ checksum = "2af2455f757db2b292a9b1768c4b70186d443bcb3b316252d6b540aec1cd89ed"
 dependencies = [
  "hash32",
  "stable_deref_trait",
-]
-
-[[package]]
-name = "heck"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
-dependencies = [
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -7060,12 +7068,6 @@ name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
-
-[[package]]
-name = "leb128"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "884e2677b40cc8c339eaefcb701c32ef1fd2493d71118dc0ca4b6a736c93bd67"
 
 [[package]]
 name = "leb128fmt"
@@ -10264,7 +10266,7 @@ version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "itertools 0.14.0",
  "log",
  "multimap",
@@ -12034,7 +12036,6 @@ dependencies = [
  "anyhow",
  "collections",
  "component",
- "context_server",
  "credentials_provider",
  "editor",
  "flycode_actions",
@@ -12044,7 +12045,7 @@ dependencies = [
  "fuzzy",
  "gpui",
  "gpui_http_client",
- "heck 0.5.0",
+ "heck",
  "http_proxy",
  "itertools 0.14.0",
  "language",
@@ -12068,7 +12069,6 @@ dependencies = [
  "theme_settings",
  "ui",
  "ui_input",
- "url",
  "util",
  "workspace",
 ]
@@ -12567,7 +12567,7 @@ version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -14482,15 +14482,6 @@ dependencies = [
 
 [[package]]
 name = "wasm-encoder"
-version = "0.201.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9c7d2731df60006819b013f64ccc2019691deccf6e11a1804bc850cd6748f1a"
-dependencies = [
- "leb128",
-]
-
-[[package]]
-name = "wasm-encoder"
 version = "0.227.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80bb72f02e7fbf07183443b27b0f3d4144abf8c114189f2e088ed95b696a7822"
@@ -14517,22 +14508,6 @@ checksum = "ebaca0b540bdb15d195ff34fb23074255948708b8916a11a339ba4513dc61906"
 dependencies = [
  "leb128fmt",
  "wasmparser 0.254.2",
-]
-
-[[package]]
-name = "wasm-metadata"
-version = "0.201.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fd83062c17b9f4985d438603cde0a5e8c5c8198201a6937f778b607924c7da2"
-dependencies = [
- "anyhow",
- "indexmap 2.14.2",
- "serde",
- "serde_derive",
- "serde_json",
- "spdx",
- "wasm-encoder 0.201.0",
- "wasmparser 0.201.0",
 ]
 
 [[package]]
@@ -14589,17 +14564,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "wasmparser"
-version = "0.201.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84e5df6dba6c0d7fafc63a450f1738451ed7a0b52295d83e868218fa286bf708"
-dependencies = [
- "bitflags 2.13.2",
- "indexmap 2.14.2",
- "semver",
 ]
 
 [[package]]
@@ -14870,7 +14834,7 @@ checksum = "f8791ea51c28020e9379ddafe35d694a419a8af137eb7c9c097770275fcb25f5"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
- "heck 0.5.0",
+ "heck",
  "indexmap 2.14.2",
  "wit-component 0.254.2",
  "wit-parser 0.254.2",
@@ -15957,22 +15921,11 @@ dependencies = [
 
 [[package]]
 name = "wit-bindgen"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "288f992ea30e6b5c531b52cdd5f3be81c148554b09ea416f058d16556ba92c27"
-dependencies = [
- "bitflags 2.13.2",
- "wit-bindgen-rt 0.22.0",
- "wit-bindgen-rust-macro 0.22.0",
-]
-
-[[package]]
-name = "wit-bindgen"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10fb6648689b3929d56bbc7eb1acf70c9a42a29eb5358c67c10f54dbd5d695de"
 dependencies = [
- "wit-bindgen-rt 0.41.0",
+ "wit-bindgen-rt",
  "wit-bindgen-rust-macro 0.41.0",
 ]
 
@@ -15993,22 +15946,12 @@ dependencies = [
 
 [[package]]
 name = "wit-bindgen-core"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e85e72719ffbccf279359ad071497e47eb0675fe22106dea4ed2d8a7fcb60ba4"
-dependencies = [
- "anyhow",
- "wit-parser 0.201.0",
-]
-
-[[package]]
-name = "wit-bindgen-core"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92fa781d4f2ff6d3f27f3cc9b74a73327b31ca0dc4a3ef25a0ce2983e0e5af9b"
 dependencies = [
  "anyhow",
- "heck 0.5.0",
+ "heck",
  "wit-parser 0.227.1",
 ]
 
@@ -16019,15 +15962,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea61de684c3ea68cb082b7a88508a8b27fcc8b797d738bfc99a82facf1d752dc"
 dependencies = [
  "anyhow",
- "heck 0.5.0",
+ "heck",
  "wit-parser 0.244.0",
 ]
-
-[[package]]
-name = "wit-bindgen-rt"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcb8738270f32a2d6739973cbbb7c1b6dd8959ce515578a6e19165853272ee64"
 
 [[package]]
 name = "wit-bindgen-rt"
@@ -16042,26 +15979,12 @@ dependencies = [
 
 [[package]]
 name = "wit-bindgen-rust"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8a39a15d1ae2077688213611209849cad40e9e5cccf6e61951a425850677ff3"
-dependencies = [
- "anyhow",
- "heck 0.4.1",
- "indexmap 2.14.2",
- "wasm-metadata 0.201.0",
- "wit-bindgen-core 0.22.0",
- "wit-component 0.201.0",
-]
-
-[[package]]
-name = "wit-bindgen-rust"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d0809dc5ba19e2e98661bf32fc0addc5a3ca5bf3a6a7083aa6ba484085ff3ce"
 dependencies = [
  "anyhow",
- "heck 0.5.0",
+ "heck",
  "indexmap 2.14.2",
  "prettyplease",
  "syn 2.0.117",
@@ -16077,27 +16000,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7c566e0f4b284dd6561c786d9cb0142da491f46a9fbed79ea69cdad5db17f21"
 dependencies = [
  "anyhow",
- "heck 0.5.0",
+ "heck",
  "indexmap 2.14.2",
  "prettyplease",
  "syn 2.0.117",
  "wasm-metadata 0.244.0",
  "wit-bindgen-core 0.51.0",
  "wit-component 0.244.0",
-]
-
-[[package]]
-name = "wit-bindgen-rust-macro"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d376d3ae5850526dfd00d937faea0d81a06fa18f7ac1e26f386d760f241a8f4b"
-dependencies = [
- "anyhow",
- "proc-macro2",
- "quote",
- "syn 2.0.117",
- "wit-bindgen-core 0.22.0",
- "wit-bindgen-rust 0.22.0",
 ]
 
 [[package]]
@@ -16128,25 +16037,6 @@ dependencies = [
  "syn 2.0.117",
  "wit-bindgen-core 0.51.0",
  "wit-bindgen-rust 0.51.0",
-]
-
-[[package]]
-name = "wit-component"
-version = "0.201.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "421c0c848a0660a8c22e2fd217929a0191f14476b68962afd2af89fd22e39825"
-dependencies = [
- "anyhow",
- "bitflags 2.13.2",
- "indexmap 2.14.2",
- "log",
- "serde",
- "serde_derive",
- "serde_json",
- "wasm-encoder 0.201.0",
- "wasm-metadata 0.201.0",
- "wasmparser 0.201.0",
- "wit-parser 0.201.0",
 ]
 
 [[package]]
@@ -16204,24 +16094,6 @@ dependencies = [
  "wasm-metadata 0.254.2",
  "wasmparser 0.254.2",
  "wit-parser 0.254.2",
-]
-
-[[package]]
-name = "wit-parser"
-version = "0.201.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "196d3ecfc4b759a8573bf86a9b3f8996b304b3732e4c7de81655f875f6efdca6"
-dependencies = [
- "anyhow",
- "id-arena",
- "indexmap 2.14.2",
- "log",
- "semver",
- "serde",
- "serde_derive",
- "serde_json",
- "unicode-xid",
- "wasmparser 0.201.0",
 ]
 
 [[package]]
@@ -16808,28 +16680,6 @@ dependencies = [
 
 [[package]]
 name = "zed_extension_api"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "594fd10dd0f2f853eb243e2425e7c95938cef49adb81d9602921d002c5e6d9d9"
-dependencies = [
- "serde",
- "serde_json",
- "wit-bindgen 0.22.0",
-]
-
-[[package]]
-name = "zed_extension_api"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0729d50b4ca0a7e28e590bbe32e3ca0194d97ef654961451a424c661a366fca0"
-dependencies = [
- "serde",
- "serde_json",
- "wit-bindgen 0.41.0",
-]
-
-[[package]]
-name = "zed_extension_api"
 version = "0.8.0"
 dependencies = [
  "serde",
@@ -16838,31 +16688,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "zed_glsl"
-version = "0.2.5"
-dependencies = [
- "zed_extension_api 0.1.0",
-]
-
-[[package]]
-name = "zed_html"
-version = "0.3.2"
-dependencies = [
- "zed_extension_api 0.7.0",
-]
-
-[[package]]
-name = "zed_proto"
-version = "0.3.4"
-dependencies = [
- "zed_extension_api 0.7.0",
-]
-
-[[package]]
 name = "zed_test_extension"
 version = "0.1.0"
 dependencies = [
- "zed_extension_api 0.8.0",
+ "zed_extension_api",
 ]
 
 [[package]]

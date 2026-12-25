@@ -32,7 +32,11 @@ impl GlslExtension {
                 require_assets: true,
                 pre_release: false,
             },
-        )?;
+        );
+        let release = match release {
+            Ok(release) => release,
+            Err(error) => return installed_binary_path().ok_or(error),
+        };
 
         let (platform, arch) = zed::current_platform();
         let asset_name = format!(
@@ -91,6 +95,19 @@ impl GlslExtension {
         self.cached_binary_path = Some(binary_path.clone());
         Ok(binary_path)
     }
+}
+
+/// A server that was downloaded before, for when the latest version cannot be looked up.
+fn installed_binary_path() -> Option<String> {
+    fs::read_dir(".")
+        .ok()?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter_map(|directory| {
+            let _version = directory.strip_prefix("glsl_analyzer-")?;
+            Some(format!("{directory}/bin/glsl_analyzer"))
+        })
+        .find(|path| fs::metadata(path).is_ok_and(|stat| stat.is_file()))
 }
 
 impl zed::Extension for GlslExtension {

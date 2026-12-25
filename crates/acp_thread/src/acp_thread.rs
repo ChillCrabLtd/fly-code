@@ -4,6 +4,7 @@ pub mod compaction;
 pub mod config_options;
 mod connection;
 pub mod content;
+mod cursors;
 mod diff;
 pub mod elicitation;
 mod mention;
@@ -18,6 +19,7 @@ use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::sc
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashSet, IndexMap};
 pub use connection::*;
+pub use cursors::CursorUse;
 pub use diff::*;
 #[cfg(any(test, feature = "test-support"))]
 use futures::future::BoxFuture;
@@ -3885,6 +3887,7 @@ pub struct AcpThread {
     notices: Vec<(usize, acp_v2::Notice)>,
     next_notice_id: usize,
     elicitations: ElicitationStore,
+    cursors: cursors::SessionCursors,
     permission_requests: IndexMap<PermissionRequestId, PermissionRequest>,
     plans: HashMap<PlanIdentity, Plan>,
     visible_plan: Option<PlanIdentity>,
@@ -4095,6 +4098,8 @@ pub enum AcpThreadEvent {
     ModeUpdated(acp_v2::SessionConfigValueId),
     ConfigOptionsUpdated(Vec<acp_v2::SessionConfigOption>),
     WorkingDirectoriesUpdated,
+    /// The agent reads or edits another place in the project.
+    LocationChanged(AgentLocation),
 }
 
 impl EventEmitter<AcpThreadEvent> for AcpThread {}
@@ -4229,7 +4234,8 @@ impl AcpThread {
                 | AcpThreadEvent::AvailableCommandsUpdated(_)
                 | AcpThreadEvent::ModeUpdated(_)
                 | AcpThreadEvent::ConfigOptionsUpdated(_)
-                | AcpThreadEvent::WorkingDirectoriesUpdated => {}
+                | AcpThreadEvent::WorkingDirectoriesUpdated
+                | AcpThreadEvent::LocationChanged(_) => {}
             });
         cx.on_release(|this, cx| {
             for (_, image) in this.image_claims.drain() {
@@ -4255,6 +4261,7 @@ impl AcpThread {
             notices: Vec::new(),
             next_notice_id: 0,
             elicitations: ElicitationStore::default(),
+            cursors: cursors::SessionCursors::default(),
             permission_requests: IndexMap::default(),
             subagents: IndexMap::default(),
             subagent_association: None,
@@ -5391,6 +5398,11 @@ impl AcpThread {
                     cx,
                 )
                 .map_err(acp_v1::Error::from)?;
+            }
+            acp_v1::SessionUpdate::CursorUpdate(update) => self.update_cursor(update, cx),
+            acp_v1::SessionUpdate::SessionRewound(update) => {
+                self.session_rewound(update, cx)
+                    .map_err(acp_v1::Error::from)?;
             }
             _ => {}
         }
@@ -6855,7 +6867,7 @@ impl AcpThread {
                 };
 
                 if let Some(Some(location)) = resolved_locations.last() {
-                    project.update(cx, |project, cx| {
+                    let has_moved = project.update(cx, |project, cx| {
                         let should_ignore = if let Some(agent_location) = project
                             .agent_location()
                             .filter(|agent_location| agent_location.buffer == location.buffer)
@@ -6869,10 +6881,15 @@ impl AcpThread {
                         } else {
                             false
                         };
-                        if !should_ignore && should_update_agent_location {
+                        let has_moved = !should_ignore && should_update_agent_location;
+                        if has_moved {
                             project.set_agent_location(Some(location.into()), cx);
                         }
+                        has_moved
                     });
+                    if has_moved {
+                        cx.emit(AcpThreadEvent::LocationChanged(location.into()));
+                    }
                 }
 
                 let resolved_locations = resolved_locations
@@ -7551,6 +7568,24 @@ impl AcpThread {
         self.submit(message, true, cx)
     }
 
+    /// Shows the message at once, but sends it to the agent only after `ready` has finished. Nothing
+    /// is sent if the turn is cancelled before that.
+    pub fn send_after(
+        &mut self,
+        ready: Task<()>,
+        message: Vec<acp_v2::ContentBlock>,
+        cx: &mut Context<Self>,
+    ) -> Submission {
+        if !matches!(
+            self.submissions.transport(),
+            SubmissionTransport::Completion
+        ) {
+            return self.submit(message, true, cx);
+        }
+        let id = self.register_submission(message.clone().into(), cx);
+        self.send_inner(id, message, true, ready, cx)
+    }
+
     /// Sends a prompt without displaying a user-message bubble for it.
     /// This is used for native slash commands (e.g. `/compact`) that run a turn
     /// which produces its own thread entry (like the compaction summary). The
@@ -7575,7 +7610,9 @@ impl AcpThread {
                 let request = submissions.submit(message, cx);
                 self.track_receipt_submission(id, request, cx)
             }
-            SubmissionTransport::Completion => self.send_inner(id, message, push_user_message, cx),
+            SubmissionTransport::Completion => {
+                self.send_inner(id, message, push_user_message, Task::ready(()), cx)
+            }
             SubmissionTransport::AgentOwned => self.reject_agent_owned_submission(id, cx),
         }
     }
@@ -7653,6 +7690,7 @@ impl AcpThread {
         id: SubmissionId,
         message: Vec<acp_v2::ContentBlock>,
         push_user_message: bool,
+        ready: Task<()>,
         cx: &mut Context<Self>,
     ) -> Submission {
         let request = acp_v2::PromptRequest::new(self.session_id().clone(), message);
@@ -7670,6 +7708,7 @@ impl AcpThread {
             .as_ref()
             .map(|client_user_message_ids| client_user_message_ids.new_id());
 
+        let turn_id = self.turn_id + 1;
         self.run_turn(id, cx, async move |this, cx| {
             if push_user_message {
                 this.update(cx, |this, cx| {
@@ -7688,8 +7727,18 @@ impl AcpThread {
                 .ok();
             }
 
+            ready.await;
             this.update(cx, |this, cx| {
-                if let (Some(prompt), Some(client_id)) = (client_user_message_ids, client_id) {
+                let is_running = this
+                    .running_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.id == turn_id);
+                if !is_running {
+                    Task::ready(Ok(acp_v1::PromptResponse::new(
+                        acp_v1::StopReason::Cancelled,
+                    )))
+                } else if let (Some(prompt), Some(client_id)) = (client_user_message_ids, client_id)
+                {
                     prompt.prompt(client_id, request, cx)
                 } else {
                     this.connection.prompt(request, cx)
@@ -8334,15 +8383,16 @@ impl AcpThread {
             let end = snapshot.anchor_before(Point::new(line.saturating_add(limit), 0));
 
             if should_update_agent_location {
+                let location = AgentLocation {
+                    buffer: buffer.downgrade(),
+                    position: start,
+                };
                 project.update(cx, |project, cx| {
-                    project.set_agent_location(
-                        Some(AgentLocation {
-                            buffer: buffer.downgrade(),
-                            position: start,
-                        }),
-                        cx,
-                    );
+                    project.set_agent_location(Some(location.clone()), cx);
                 });
+                this.update(cx, |_, cx| {
+                    cx.emit(AcpThreadEvent::LocationChanged(location));
+                })?;
             }
 
             Ok(snapshot.text_for_range(start..end).collect::<String>())
@@ -8366,11 +8416,20 @@ impl AcpThread {
                 anyhow::Ok(project.open_buffer(path, cx))
             });
             let buffer = load?.await?;
+            anyhow::ensure!(
+                !buffer.read_with(cx, |buffer, _| buffer.has_conflict()),
+                "the file has changed on disk while the user has unsaved edits in it"
+            );
             let snapshot = this.update(cx, |this, cx| {
-                this.shared_buffers
-                    .get(&buffer)
-                    .cloned()
-                    .unwrap_or_else(|| buffer.read(cx).snapshot())
+                let Some(shared) = this.shared_buffers.get(&buffer) else {
+                    return buffer.read(cx).snapshot();
+                };
+                this.action_log
+                    .read(cx)
+                    .disk_snapshot(&buffer)
+                    .filter(|disk| disk.version().changed_since(shared.version()))
+                    .unwrap_or(shared)
+                    .clone()
             })?;
             let edits = cx
                 .background_executor()
@@ -8386,23 +8445,33 @@ impl AcpThread {
                 .await;
 
             if should_update_agent_location {
-                project.update(cx, |project, cx| {
-                    project.set_agent_location(
-                        Some(AgentLocation {
-                            buffer: buffer.downgrade(),
-                            position: edits
-                                .last()
-                                .map(|(range, _)| range.end)
-                                .unwrap_or(Anchor::min_for_buffer(buffer.read(cx).remote_id())),
-                        }),
-                        cx,
-                    );
+                let location = project.update(cx, |project, cx| {
+                    let location = AgentLocation {
+                        buffer: buffer.downgrade(),
+                        position: edits
+                            .last()
+                            .map(|(range, _)| range.end)
+                            .unwrap_or(Anchor::min_for_buffer(buffer.read(cx).remote_id())),
+                    };
+                    project.set_agent_location(Some(location.clone()), cx);
+                    location
                 });
+                this.update(cx, |_, cx| {
+                    cx.emit(AcpThreadEvent::LocationChanged(location));
+                })?;
             }
 
             let format_on_save = cx.update(|cx| {
+                let exists = buffer
+                    .read(cx)
+                    .file()
+                    .is_none_or(|file| file.disk_state().exists());
                 action_log.update(cx, |action_log, cx| {
-                    action_log.buffer_read(buffer.clone(), cx);
+                    if exists || action_log.is_tracked(&buffer) {
+                        action_log.buffer_read(buffer.clone(), cx);
+                    } else {
+                        action_log.buffer_created(buffer.clone(), cx);
+                    }
                 });
 
                 let format_on_save = buffer.update(cx, |buffer, cx| {
@@ -8417,6 +8486,9 @@ impl AcpThread {
                 });
                 action_log.update(cx, |action_log, cx| {
                     action_log.buffer_edited(buffer.clone(), cx);
+                    if format_on_save {
+                        action_log.start_agent_write(&buffer);
+                    }
                 });
                 format_on_save
             });
@@ -8434,6 +8506,7 @@ impl AcpThread {
                 format_task.await.log_err();
 
                 action_log.update(cx, |action_log, cx| {
+                    action_log.finish_agent_write(&buffer);
                     action_log.buffer_edited(buffer.clone(), cx);
                 });
             }

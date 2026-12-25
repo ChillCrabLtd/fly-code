@@ -2496,6 +2496,7 @@ impl OutlinePanel {
 
         let label = self.excerpt_label(&excerpt, cx)?;
         let label_element = Label::new(label)
+            .size(LabelSize::Small)
             .single_line()
             .color(color)
             .into_any_element();
@@ -2516,7 +2517,7 @@ impl OutlinePanel {
         let buffer_snapshot = self.buffer_snapshot_for_id(range.context.start.buffer_id, cx)?;
         let excerpt_range = range.context.to_point(&buffer_snapshot);
         Some(format!(
-            "Lines {}- {}",
+            "Lines {}–{}",
             excerpt_range.start.row + 1,
             excerpt_range.end.row + 1,
         ))
@@ -2623,6 +2624,7 @@ impl OutlinePanel {
                             .map(|string_match| string_match.positions.clone())
                             .unwrap_or_default(),
                     )
+                    .size(LabelSize::Small)
                     .color(color)
                     .into_any_element(),
                     self.file_expand_collapse_icon(
@@ -2668,6 +2670,7 @@ impl OutlinePanel {
                             .map(|string_match| string_match.positions.clone())
                             .unwrap_or_default(),
                     )
+                    .size(LabelSize::Small)
                     .color(color)
                     .into_any_element(),
                     icon,
@@ -2700,6 +2703,7 @@ impl OutlinePanel {
                             .map(|string_match| string_match.positions.clone())
                             .unwrap_or_default(),
                     )
+                    .size(LabelSize::Small)
                     .color(color)
                     .into_any_element(),
                     self.file_expand_collapse_icon(
@@ -2783,6 +2787,7 @@ impl OutlinePanel {
                         .map(|string_match| string_match.positions.clone())
                         .unwrap_or_default(),
                 )
+                .size(LabelSize::Small)
                 .color(color)
                 .into_any_element(),
                 icon,
@@ -3036,7 +3041,7 @@ impl OutlinePanel {
             _ => false,
         };
         div()
-            .text_ui(cx)
+            .text_ui_sm(cx)
             .id(item_id.clone())
             .on_click({
                 let clicked_entry = rendered_entry.clone();
@@ -3092,9 +3097,11 @@ impl OutlinePanel {
                         },
                     )),
             )
+            .mx_1()
             .border_1()
-            .border_r_2()
-            .rounded_none()
+            .border_color(gpui::transparent_black())
+            .rounded_md()
+            .overflow_hidden()
             .hover(|style| {
                 if is_active {
                     style

@@ -773,7 +773,7 @@ pub(crate) fn open_options_for_behavior(
             cli::OpenBehavior::Add => workspace::WorkspaceMatching::MatchSubdirectory,
             _ => workspace::WorkspaceMatching::MatchExact,
         },
-        add_dirs_to_sidebar: match open_behavior {
+        add_dirs_to_existing_window: match open_behavior {
             cli::OpenBehavior::ExistingWindow => true,
             _ => false,
         },
@@ -1459,7 +1459,7 @@ mod tests {
             options.workspace_matching,
             workspace::WorkspaceMatching::None
         );
-        assert!(!options.add_dirs_to_sidebar);
+        assert!(!options.add_dirs_to_existing_window);
         assert!(options.requesting_window.is_none());
     }
 
@@ -1483,7 +1483,7 @@ mod tests {
             options.workspace_matching,
             workspace::WorkspaceMatching::MatchSubpaths
         );
-        assert!(!options.add_dirs_to_sidebar);
+        assert!(!options.add_dirs_to_existing_window);
 
         cx.update(|cx| {
             settings::SettingsStore::update_global(cx, |store, cx| {
@@ -1499,7 +1499,7 @@ mod tests {
             options.workspace_matching,
             workspace::WorkspaceMatching::MatchExact
         );
-        assert!(options.add_dirs_to_sidebar);
+        assert!(options.add_dirs_to_existing_window);
     }
 
     #[gpui::test]

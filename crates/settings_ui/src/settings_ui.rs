@@ -1,6 +1,5 @@
 mod components;
 mod page_data;
-pub mod pages;
 
 use anyhow::{Context as _, Result};
 use editor::{Editor, EditorEvent};
@@ -38,6 +37,7 @@ use ui::{
 
 use flycode_actions::{
     OpenProjectSettings, OpenSettings, OpenSettingsAt, OpenSettingsAtTarget, OpenSettingsPage,
+    agent_manager,
 };
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::{
@@ -49,7 +49,6 @@ use crate::components::{
     EnumVariantDropdown, NumberField, NumberFieldMode, NumberFieldType, SettingsInputField,
     SettingsSectionHeader, font_picker, text_field_a11y_state,
 };
-use crate::pages::{CustomAgentForm, McpServerForm};
 
 const NAVBAR_CONTAINER_TAB_INDEX: isize = 0;
 const NAVBAR_GROUP_TAB_INDEX: isize = 1;
@@ -411,6 +410,13 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace
             .register_action(|_, action: &OpenSettingsAt, window, cx| {
+                if let Some(section) = managed_elsewhere(&action.path) {
+                    let action = agent_manager::Open {
+                        section: Some(section),
+                    };
+                    window.dispatch_action(Box::new(action), cx);
+                    return;
+                }
                 let window_handle = window.window_handle().downcast::<MultiWorkspace>();
                 open_settings_editor_at_target(
                     Some(&action.path),
@@ -526,6 +532,15 @@ impl From<&OpenSettingsAtTarget> for SettingsFileTarget {
                 Self::Project(WorktreeId::from_usize(*worktree_id))
             }
         }
+    }
+}
+
+/// The page of the agent manager for settings that this window does not show.
+fn managed_elsewhere(path: &str) -> Option<agent_manager::Section> {
+    match path.split('.').next()? {
+        "agent_servers" => Some(agent_manager::Section::Agents),
+        "context_servers" => Some(agent_manager::Section::McpServers),
+        _ => None,
     }
 }
 
@@ -838,18 +853,6 @@ pub struct SettingsWindow {
     list_state: ListState,
     bottom_spacer_height: Pixels,
     last_copied_link_path: Option<&'static str>,
-    /// State for the active "add/edit custom MCP server" form sub-page, if open.
-    pub(crate) mcp_server_form: Option<McpServerForm>,
-    /// Stable focus handle for the MCP "Add Server" button, so it can show a
-    /// focus ring when the page auto-focuses it on open (which happens via mouse,
-    /// where `focus_visible` styling would otherwise be suppressed).
-    pub(crate) mcp_add_server_focus_handle: FocusHandle,
-    /// State for the active "add/edit custom external agent" form sub-page, if open.
-    pub(crate) custom_agent_form: Option<CustomAgentForm>,
-    /// Stable focus handle for the external agents "Add Agent" button, so it can
-    /// show a focus ring when the page auto-focuses it on open (which happens via
-    /// mouse, where `focus_visible` styling would otherwise be suppressed).
-    pub(crate) external_agent_add_focus_handle: FocusHandle,
 }
 
 struct SearchDocument {
@@ -1519,7 +1522,12 @@ fn all_language_names(cx: &App) -> Vec<SharedString> {
         .languages
         .language_names()
         .into_iter()
-        .filter(|name| name.as_ref() != "Zed Keybind Context")
+        .filter(|name| {
+            state
+                .languages
+                .available_language_for_name(name.as_ref())
+                .is_some_and(|language| !language.hidden())
+        })
         .map(Into::into)
         .collect()
 }
@@ -1766,10 +1774,6 @@ impl SettingsWindow {
             list_state,
             bottom_spacer_height: px(0.),
             last_copied_link_path: None,
-            mcp_server_form: None,
-            mcp_add_server_focus_handle: cx.focus_handle(),
-            custom_agent_form: None,
-            external_agent_add_focus_handle: cx.focus_handle(),
         };
 
         this.fetch_files(window, cx);
@@ -3427,9 +3431,6 @@ impl SettingsWindow {
         let page_content;
 
         if let Some(current_sub_page) = self.sub_page_stack.last() {
-            let is_external_agents_page = current_sub_page.link.json_path == Some("agent_servers");
-            let is_mcp_servers_page = current_sub_page.link.json_path == Some("context_servers");
-
             page_header = h_flex()
                 .w_full()
                 .min_w_0()
@@ -3449,32 +3450,24 @@ impl SettingsWindow {
                         )
                         .child(self.render_sub_page_breadcrumbs(window, cx)),
                 )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .when(self.sub_page_stack.len() == 1, |this| {
-                            this.child(
-                                Button::new("open-in-settings-file", "Edit in settings.json")
-                                    .tab_index(0_isize)
-                                    .style(ButtonStyle::Outlined)
-                                    .tooltip(Tooltip::for_action_title_in(
-                                        "Edit in settings.json",
-                                        &OpenCurrentFile,
-                                        &self.focus_handle,
-                                    ))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_current_settings_file(window, cx);
-                                    })),
-                            )
-                        })
-                        .when(is_external_agents_page, |this| {
-                            this.child(pages::render_add_agent_popover(self, window, cx))
-                        })
-                        .when(is_mcp_servers_page, |this| {
-                            this.child(pages::render_add_server_popover(self, window, cx))
-                        }),
-                )
+                .child(h_flex().flex_shrink_0().gap_1().when(
+                    self.sub_page_stack.len() == 1,
+                    |this| {
+                        this.child(
+                            Button::new("open-in-settings-file", "Edit in settings.json")
+                                .tab_index(0_isize)
+                                .style(ButtonStyle::Outlined)
+                                .tooltip(Tooltip::for_action_title_in(
+                                    "Edit in settings.json",
+                                    &OpenCurrentFile,
+                                    &self.focus_handle,
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_current_settings_file(window, cx);
+                                })),
+                        )
+                    },
+                ))
                 .into_any_element();
 
             let active_page_render_fn = &current_sub_page.link.render;
@@ -3888,44 +3881,10 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Push a dynamically-created sub-page with a custom render function.
-    /// This is useful for nested sub-pages that aren't defined in the main pages list.
-    pub fn push_dynamic_sub_page(
-        &mut self,
-        title: impl Into<SharedString>,
-        section_header: impl Into<SharedString>,
-        json_path: Option<&'static str>,
-        render: fn(
-            &SettingsWindow,
-            &ScrollHandle,
-            &mut Window,
-            &mut Context<SettingsWindow>,
-        ) -> AnyElement,
-        window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
-    ) {
-        let sub_page_link = SubPageLink {
-            title: title.into(),
-            r#type: SubPageType::default(),
-            description: None,
-            search_aliases: &[],
-            json_path,
-            files: USER,
-            render,
-        };
-        self.push_sub_page(sub_page_link, section_header.into(), window, cx);
-    }
-
     pub(crate) fn pop_sub_page(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.sub_page_stack.pop();
         self.content_focus_handle.focus_handle(cx).focus(window, cx);
         cx.notify();
-    }
-
-    pub(crate) fn active_project(&self, cx: &App) -> Option<Entity<Project>> {
-        let original_window = self.original_window.as_ref()?;
-        let multi_workspace = original_window.read(cx).ok()?;
-        Some(multi_workspace.workspace().read(cx).project().clone())
     }
 
     fn focus_file_at_index(&mut self, index: usize, window: &mut Window, cx: &mut App) {
@@ -4627,10 +4586,6 @@ pub mod test {
                 list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
                 bottom_spacer_height: px(0.),
                 last_copied_link_path: None,
-                mcp_server_form: None,
-                mcp_add_server_focus_handle: cx.focus_handle(),
-                custom_agent_form: None,
-                external_agent_add_focus_handle: cx.focus_handle(),
             }
         }
     }
@@ -4756,10 +4711,6 @@ pub mod test {
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
             bottom_spacer_height: px(0.),
             last_copied_link_path: None,
-            mcp_server_form: None,
-            mcp_add_server_focus_handle: cx.focus_handle(),
-            custom_agent_form: None,
-            external_agent_add_focus_handle: cx.focus_handle(),
         };
 
         settings_window.build_filter_table();

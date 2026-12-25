@@ -2319,8 +2319,12 @@ impl RemoteServerProjects {
             cx.update(|_, cx| {
                 ExtensionStore::global(cx).update(cx, |this, cx| {
                     for extension in &dev_container_connection.extension_ids {
+                        if this.installed_extensions().contains_key(extension.as_str()) {
+                            continue;
+                        }
                         log::info!("Installing extension {extension} from devcontainer");
-                        this.install_latest_extension(Arc::from(extension.clone()), cx);
+                        this.install_official_extension(Arc::from(extension.clone()), cx)
+                            .detach_and_log_err(cx);
                     }
                 })
             })

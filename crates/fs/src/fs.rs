@@ -1360,7 +1360,7 @@ impl Fs for RealFs {
         let job_tracker = JobTracker::new(job_info, self.job_event_subscribers.clone());
         let mut child = new_command("git")
             .current_dir(abs_work_directory)
-            .args(["clone", "--progress", repo_url])
+            .args(["clone", "--progress", "--", repo_url])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)

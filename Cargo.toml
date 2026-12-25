@@ -4,6 +4,7 @@ members = [
     "crates/acp_thread",
     "crates/action_log",
     "crates/activity_indicator",
+    "crates/agent_manager",
     "crates/agent_panel",
     "crates/agent_servers",
     "crates/askpass",
@@ -38,7 +39,6 @@ members = [
     "crates/explorer_command",
     "crates/extension",
     "crates/extension_api",
-    "crates/extension_cli",
     "crates/extension_host",
     "crates/extensions_ui",
     "crates/file_content",
@@ -167,9 +167,6 @@ members = [
     "crates/ztracing",
     "crates/ztracing_macro",
 
-    "extensions/glsl",
-    "extensions/html",
-    "extensions/proto",
     "extensions/test-extension",
 
     "tooling/perf",
@@ -185,6 +182,7 @@ edition = "2024"
 acp_thread = { path = "crates/acp_thread" }
 action_log = { path = "crates/action_log" }
 activity_indicator = { path = "crates/activity_indicator" }
+agent_manager = { path = "crates/agent_manager" }
 agent_panel = { path = "crates/agent_panel" }
 agent_servers = { path = "crates/agent_servers" }
 askpass = { path = "crates/askpass" }

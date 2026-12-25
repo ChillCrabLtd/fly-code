@@ -7,8 +7,8 @@ use git::{GitHostingProviderRegistry, normalize_branch_name, parse_git_remote_ur
 use gpui::http_client::Url;
 use gpui::{
     Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement, PromptLevel,
-    Render, SharedString, Styled, Subscription, Task, WeakEntity, Window, actions, rems,
+    InteractiveElement, IntoElement, ParentElement, PromptLevel, Render, SharedString, Styled,
+    Subscription, Task, WeakEntity, Window, actions, rems,
 };
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
 use project::git_store::{Repository, RepositoryEvent};
@@ -26,7 +26,7 @@ use util::{ResultExt, maybe};
 use workspace::notifications::DetachAndPromptErr;
 use workspace::{ModalView, Workspace};
 
-use crate::branch_picker;
+use crate::{branch_picker, git_operations::lost_commits};
 use git_ui_core::notifications::show_error_toast;
 
 actions!(
@@ -34,8 +34,6 @@ actions!(
     [
         /// Deletes the selected git branch. For a remote-tracking branch, this only removes the local tracking ref.
         DeleteBranch,
-        /// Force deletes the selected git branch. For a remote-tracking branch, this only removes the local tracking ref.
-        ForceDeleteBranch,
         /// Show all branches.
         ShowAllBranches,
         /// Show only local branches.
@@ -114,35 +112,6 @@ pub fn select_modal(
         cx,
     );
     list.focus_handle(cx).focus(window, cx);
-    list
-}
-
-/// A branch selector for hosts that draw their own surface and handle
-/// dismissal, such as a context menu's submenu.
-pub fn select_embedded(
-    workspace: WeakEntity<Workspace>,
-    repository: Option<Entity<Repository>>,
-    selected_branch: Option<SharedString>,
-    on_select: SelectBranchCallback,
-    window: &mut Window,
-    cx: &mut Context<BranchList>,
-) -> BranchList {
-    let list = BranchList::new_select(
-        workspace,
-        repository,
-        BranchListStyle::Popover,
-        rems(20.),
-        true,
-        selected_branch,
-        on_select,
-        window,
-        cx,
-    );
-    list.picker.update(cx, |picker, cx| {
-        picker.delegate.has_filter_menu = false;
-        picker.delegate.branch_filter = BranchFilter::All;
-        picker.refresh(window, cx);
-    });
     list
 }
 
@@ -403,18 +372,6 @@ impl BranchList {
         this
     }
 
-    pub fn handle_modifiers_changed(
-        &mut self,
-        ev: &ModifiersChangedEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.picker.update(cx, |picker, cx| {
-            picker.delegate.modifiers = ev.modifiers;
-            cx.notify();
-        })
-    }
-
     pub fn handle_delete(
         &mut self,
         _: &branch_picker::DeleteBranch,
@@ -427,23 +384,7 @@ impl BranchList {
             }
             picker
                 .delegate
-                .delete_at(picker.delegate.selected_index, false, window, cx)
-        })
-    }
-
-    pub fn handle_force_delete(
-        &mut self,
-        _: &branch_picker::ForceDeleteBranch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.picker.update(cx, |picker, cx| {
-            if picker.delegate.is_select_only() {
-                return;
-            }
-            picker
-                .delegate
-                .delete_at(picker.delegate.selected_index, true, window, cx)
+                .delete_at(picker.delegate.selected_index, window, cx)
         })
     }
 
@@ -490,9 +431,7 @@ impl Render for BranchList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .key_context("GitBranchSelector")
-            .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_action(cx.listener(Self::handle_delete))
-            .on_action(cx.listener(Self::handle_force_delete))
             .on_action(
                 cx.listener(|this, _: &branch_picker::ShowAllBranches, window, cx| {
                     this.set_branch_filter(BranchFilter::All, window, cx);
@@ -660,7 +599,6 @@ pub struct BranchListDelegate {
     style: BranchListStyle,
     selected_index: usize,
     last_query: String,
-    modifiers: Modifiers,
     branch_filter: BranchFilter,
     branch_filter_menu_handle: PopoverMenuHandle<ContextMenu>,
     has_filter_menu: bool,
@@ -669,7 +607,6 @@ pub struct BranchListDelegate {
     focus_handle: FocusHandle,
     restore_selected_branch: Option<SharedString>,
     show_footer: bool,
-    hovered_delete_index: Option<usize>,
     remote_provider_icons: HashMap<String, IconName>,
 }
 
@@ -796,111 +733,6 @@ fn delete_branch_command(is_remote: bool, branch_name: &str, force: bool) -> Str
     )
 }
 
-struct BranchDeleteForceDeletePrompt {
-    required_error_substrings: &'static [&'static str],
-    message: fn(&str) -> String,
-}
-
-impl BranchDeleteForceDeletePrompt {
-    fn matches(&self, normalized_error_message: &str) -> bool {
-        self.required_error_substrings
-            .iter()
-            .all(|substring| normalized_error_message.contains(substring))
-    }
-}
-
-const BRANCH_DELETE_FORCE_DELETE_PROMPTS: &[BranchDeleteForceDeletePrompt] =
-    &[BranchDeleteForceDeletePrompt {
-        required_error_substrings: &["not fully merged"],
-        message: unmerged_branch_force_delete_prompt,
-    }];
-
-fn unmerged_branch_force_delete_prompt(branch_name: &str) -> String {
-    format!("Branch \"{branch_name}\" is not fully merged. Force delete it?")
-}
-
-/// Git only reports these cases via localized stderr, so this best-effort check
-/// may miss some locales and fall back to the raw error toast.
-fn force_delete_prompt_for_branch_delete_error(
-    error: &anyhow::Error,
-    branch_name: &str,
-) -> Option<String> {
-    let normalized_error_message = error.to_string().to_lowercase();
-    BRANCH_DELETE_FORCE_DELETE_PROMPTS
-        .iter()
-        .find(|prompt| prompt.matches(&normalized_error_message))
-        .map(|prompt| (prompt.message)(branch_name))
-}
-
-struct DeleteBranchTooltip {
-    picker: WeakEntity<Picker<BranchListDelegate>>,
-    focus_handle: FocusHandle,
-    delete_index: usize,
-    is_remote: bool,
-    _subscription: Subscription,
-}
-
-impl DeleteBranchTooltip {
-    fn new(
-        picker: Entity<Picker<BranchListDelegate>>,
-        focus_handle: FocusHandle,
-        delete_index: usize,
-        is_remote: bool,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let subscription = cx.observe(&picker, |_, _, cx| cx.notify());
-        Self {
-            picker: picker.downgrade(),
-            focus_handle,
-            delete_index,
-            is_remote,
-            _subscription: subscription,
-        }
-    }
-}
-
-impl Render for DeleteBranchTooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.is_remote {
-            return Tooltip::with_meta_in(
-                "Delete Local Tracking Branch",
-                Some(&branch_picker::DeleteBranch),
-                "Does not delete the branch on the remote",
-                &self.focus_handle,
-                cx,
-            )
-            .into_any_element();
-        }
-
-        let force_delete = self
-            .picker
-            .read_with(cx, |picker, _| {
-                picker
-                    .delegate
-                    .is_force_delete_hovering_index(self.delete_index)
-            })
-            .unwrap_or(false);
-        if force_delete {
-            Tooltip::for_action_in(
-                "Force Delete Branch",
-                &branch_picker::ForceDeleteBranch,
-                &self.focus_handle,
-                cx,
-            )
-            .into_any_element()
-        } else {
-            Tooltip::with_meta_in(
-                "Delete Branch",
-                Some(&branch_picker::DeleteBranch),
-                concat!("Hold ", ui::alt_key_name!(), " to force delete"),
-                &self.focus_handle,
-                cx,
-            )
-            .into_any_element()
-        }
-    }
-}
-
 fn branch_matches_ref(branch: &Branch, branch_ref: &SharedString) -> bool {
     branch.ref_name.as_ref() == branch_ref.as_ref() || branch.name() == branch_ref.as_ref()
 }
@@ -1006,7 +838,6 @@ impl BranchListDelegate {
             default_branch: None,
             selected_index: 0,
             last_query: Default::default(),
-            modifiers: Default::default(),
             branch_filter,
             branch_filter_menu_handle: PopoverMenuHandle::default(),
             has_filter_menu: true,
@@ -1015,7 +846,6 @@ impl BranchListDelegate {
             focus_handle: cx.focus_handle(),
             restore_selected_branch,
             show_footer: false,
-            hovered_delete_index: None,
             remote_provider_icons: HashMap::default(),
         }
     }
@@ -1043,10 +873,6 @@ impl BranchListDelegate {
                 cx,
             )
         }
-    }
-
-    fn is_force_delete_hovering_index(&self, index: usize) -> bool {
-        self.modifiers.alt && self.hovered_delete_index == Some(index)
     }
 
     fn create_branch(
@@ -1095,13 +921,7 @@ impl BranchListDelegate {
         cx.emit(DismissEvent);
     }
 
-    fn delete_at(
-        &self,
-        idx: usize,
-        force: bool,
-        window: &mut Window,
-        cx: &mut Context<Picker<Self>>,
-    ) {
+    fn delete_at(&self, idx: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some(entry) = self.matches.get(idx).cloned() else {
             return;
         };
@@ -1123,62 +943,35 @@ impl BranchListDelegate {
 
             let is_remote = branch.is_remote();
             let branch_name = branch.name().to_string();
-            let initial_result = repo
-                .update(cx, |repo, _| {
-                    repo.delete_branch(is_remote, branch_name.clone(), force)
-                })
-                .await?;
-
-            let (result, attempted_force) = match initial_result {
-                Ok(()) => (Ok(()), force),
-                Err(error) => {
-                    if is_remote {
-                        log::error!("Failed to delete remote branch: {error}");
-                    } else {
-                        log::error!("Failed to delete branch: {error}");
-                    }
-
-                    let force_delete_prompt = (!force)
-                        .then(|| force_delete_prompt_for_branch_delete_error(&error, entry.name()))
-                        .flatten();
-
-                    if let Some(prompt_message) = force_delete_prompt {
-                        let answer = cx.update(|window, cx| {
-                            window.prompt(
-                                PromptLevel::Warning,
-                                &prompt_message,
-                                None,
-                                &["Force Delete", "Cancel"],
-                                cx,
-                            )
-                        })?;
-
-                        if answer.await != Ok(0) {
-                            return Ok(());
-                        }
-
-                        let retry = repo
-                            .update(cx, |repo, _| {
-                                repo.delete_branch(is_remote, branch_name, true)
-                            })
-                            .await?;
-
-                        if let Err(error) = &retry {
-                            log::error!("Failed to force delete branch: {error}");
-                        }
-                        (retry, true)
-                    } else {
-                        (Err(error), force)
+            if !is_remote {
+                let lost = cx.update(|_, cx| lost_commits(&repo, branch_name.clone(), cx))?;
+                if let Some(detail) = lost.await {
+                    let answer = cx.update(|window, cx| {
+                        window.prompt(
+                            PromptLevel::Critical,
+                            &format!("Delete the branch “{branch_name}”?"),
+                            Some(&detail),
+                            &["Delete", "Cancel"],
+                            cx,
+                        )
+                    })?;
+                    if answer.await != Ok(0) {
+                        return Ok(());
                     }
                 }
-            };
+            }
+            let result = repo
+                .update(cx, |repo, _| {
+                    repo.delete_branch(is_remote, branch_name.clone(), !is_remote)
+                })
+                .await?;
 
             if let Err(error) = result {
                 if let Some(workspace) = workspace.upgrade() {
                     cx.update(|_window, cx| {
                         show_error_toast(
                             workspace,
-                            delete_branch_command(is_remote, entry.name(), attempted_force),
+                            delete_branch_command(is_remote, entry.name(), !is_remote),
                             error,
                             cx,
                         )
@@ -1203,8 +996,6 @@ impl BranchListDelegate {
                 } else if picker.delegate.selected_index >= picker.delegate.matches.len() {
                     picker.delegate.selected_index = picker.delegate.matches.len() - 1;
                 }
-
-                picker.delegate.hovered_delete_index = None;
 
                 cx.notify();
             })?;
@@ -1276,9 +1067,12 @@ impl PickerDelegate for BranchListDelegate {
             self.branch_list_error.as_deref().map(|error| {
                 let message = format!("Some branches could not be loaded: {error}");
                 div().p_1p5().child(
-                    Banner::new()
-                        .severity(Severity::Warning)
-                        .child(div().min_w_0().flex_1().child(Label::new(message))),
+                    Banner::new().severity(Severity::Warning).child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(Label::new(message).size(LabelSize::Small)),
+                    ),
                 )
             })
         };
@@ -1684,19 +1478,23 @@ impl PickerDelegate for BranchListDelegate {
 
         let entry_title = match entry {
             Entry::NewUrl { .. } => Label::new("Create Remote Repository")
+                .size(LabelSize::Small)
                 .single_line()
                 .truncate()
                 .into_any_element(),
             Entry::NewBranch { name } => Label::new(format!("Create Branch: \"{name}\"…"))
+                .size(LabelSize::Small)
                 .single_line()
                 .truncate()
                 .into_any_element(),
             Entry::NewRemoteName { name, .. } => Label::new(format!("Create Remote: \"{name}\""))
+                .size(LabelSize::Small)
                 .single_line()
                 .truncate()
                 .into_any_element(),
             Entry::Branch { branch, positions } => {
                 HighlightedLabel::new(branch.name().to_string(), positions.clone())
+                    .size(LabelSize::Small)
                     .single_line()
                     .truncate()
                     .into_any_element()
@@ -1704,52 +1502,37 @@ impl PickerDelegate for BranchListDelegate {
         };
 
         let focus_handle = self.focus_handle.clone();
-        let picker = cx.entity();
         let is_new_items = matches!(
             entry,
             Entry::NewUrl { .. } | Entry::NewBranch { .. } | Entry::NewRemoteName { .. }
         );
 
         let deleted_branch_icon = |entry_ix: usize, is_remote: bool| {
-            let picker = picker.clone();
             let focus_handle = focus_handle.clone();
-            let force_delete = !is_remote && self.is_force_delete_hovering_index(entry_ix);
 
-            div()
-                .id(("delete-hover", entry_ix))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.delegate.hovered_delete_index = Some(entry_ix);
-                    } else if this.delegate.hovered_delete_index == Some(entry_ix) {
-                        this.delegate.hovered_delete_index = None;
+            IconButton::new(("delete", entry_ix), IconName::Trash)
+                .icon_size(IconSize::Small)
+                .tooltip(move |_, cx| {
+                    if is_remote {
+                        Tooltip::with_meta_in(
+                            "Delete Local Tracking Branch",
+                            Some(&branch_picker::DeleteBranch),
+                            "Does not delete the branch on the remote",
+                            &focus_handle,
+                            cx,
+                        )
+                    } else {
+                        Tooltip::for_action_in(
+                            "Delete Branch",
+                            &branch_picker::DeleteBranch,
+                            &focus_handle,
+                            cx,
+                        )
                     }
-                    cx.notify();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.delegate.delete_at(entry_ix, window, cx);
                 }))
-                .child(
-                    IconButton::new(("delete", entry_ix), IconName::Trash)
-                        .icon_size(IconSize::Small)
-                        .when(force_delete, |this| this.icon_color(Color::Error))
-                        .tooltip(move |_, cx| {
-                            cx.new(|cx| {
-                                DeleteBranchTooltip::new(
-                                    picker.clone(),
-                                    focus_handle.clone(),
-                                    entry_ix,
-                                    is_remote,
-                                    cx,
-                                )
-                            })
-                            .into()
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.delegate.delete_at(
-                                entry_ix,
-                                this.delegate.modifiers.alt,
-                                window,
-                                cx,
-                            );
-                        })),
-                )
         };
 
         let create_from_default_button = self.default_branch.as_ref().map(|default_branch| {
@@ -1887,7 +1670,10 @@ impl PickerDelegate for BranchListDelegate {
                                         let is_select_only = self.is_select_only();
                                         Tooltip::element(move |_, _| {
                                             v_flex()
-                                                .child(Label::new(branch_name.clone()))
+                                                .child(
+                                                    Label::new(branch_name.clone())
+                                                        .size(LabelSize::Small),
+                                                )
                                                 .when(is_select_only && is_checked, |this| {
                                                     this.child(
                                                         Label::new("Selected Branch")
@@ -2001,6 +1787,7 @@ impl PickerDelegate for BranchListDelegate {
                         let button_label = format!("Create New From: {default_branch}");
 
                         Button::new("branch-from-default", button_label)
+                            .label_size(LabelSize::Small)
                             .key_binding(
                                 KeyBinding::for_action_in(
                                     &menu::SecondaryConfirm,
@@ -2028,6 +1815,7 @@ impl PickerDelegate for BranchListDelegate {
                         |this| {
                             this.child(
                                 Button::new("delete-branch", delete_label)
+                                    .label_size(LabelSize::Small)
                                     .key_binding(
                                         KeyBinding::for_action_in(
                                             &branch_picker::DeleteBranch,
@@ -2047,6 +1835,7 @@ impl PickerDelegate for BranchListDelegate {
                     )
                     .child(
                         Button::new("switch_branch", "Switch")
+                            .label_size(LabelSize::Small)
                             .key_binding(
                                 KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
                                     .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -2062,6 +1851,7 @@ impl PickerDelegate for BranchListDelegate {
                         .map(|this| match branch_from_default_button {
                             Some(button) => this.child(button).child(
                                 Button::new("create", "Create")
+                                    .label_size(LabelSize::Small)
                                     .key_binding(
                                         KeyBinding::for_action_in(
                                             &menu::Confirm,
@@ -2085,6 +1875,7 @@ impl PickerDelegate for BranchListDelegate {
                         let button_label = format!("Create New From: {default_branch}");
 
                         Button::new("branch-from-default", button_label)
+                            .label_size(LabelSize::Small)
                             .key_binding(
                                 KeyBinding::for_action_in(
                                     &menu::SecondaryConfirm,
@@ -2107,6 +1898,7 @@ impl PickerDelegate for BranchListDelegate {
                         })
                         .child(
                             Button::new("create-new-branch", "Create")
+                                .label_size(LabelSize::Small)
                                 .key_binding(
                                     KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
                                         .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -2123,6 +1915,7 @@ impl PickerDelegate for BranchListDelegate {
                     .justify_end()
                     .child(
                         Button::new("confirm-create-remote", "Confirm")
+                            .label_size(LabelSize::Small)
                             .key_binding(
                                 KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
                                     .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -2541,7 +2334,7 @@ mod tests {
             branch_list.picker.update(cx, |picker, cx| {
                 assert_eq!(picker.delegate.matches.len(), 4);
                 let branch_to_delete = picker.delegate.matches.get(1).unwrap().name().to_string();
-                picker.delegate.delete_at(1, false, window, cx);
+                picker.delegate.delete_at(1, window, cx);
                 branch_to_delete
             })
         });
@@ -2587,7 +2380,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_delete_unmerged_branch_prompts_for_force_delete(cx: &mut TestAppContext) {
+    async fn test_delete_branch_with_lost_commits_asks(cx: &mut TestAppContext) {
         init_test(cx);
         let (fs, _project, repository) = init_fake_repository_with_fs(cx).await;
 
@@ -2628,13 +2421,13 @@ mod tests {
                     .iter()
                     .position(|entry| entry.name() == branch_to_delete)
                     .unwrap();
-                picker.delegate.delete_at(branch_index, false, window, cx);
+                picker.delegate.delete_at(branch_index, window, cx);
             })
         });
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
 
-        cx.simulate_prompt_answer("Force Delete");
+        cx.simulate_prompt_answer("Delete");
         cx.run_until_parked();
 
         let repo_branches = branch_list
@@ -2707,7 +2500,7 @@ mod tests {
                     .iter()
                     .position(|entry| entry.name() == branch_to_delete)
                     .unwrap();
-                picker.delegate.delete_at(branch_index, false, window, cx);
+                picker.delegate.delete_at(branch_index, window, cx);
             })
         });
         cx.run_until_parked();
@@ -2751,77 +2544,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_force_delete_click_deletes_branch_without_prompt(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (fs, _project, repository) = init_fake_repository_with_fs(cx).await;
-
-        let branches = create_test_branches();
-        let branch_names = branches
-            .iter()
-            .map(|branch| branch.name().to_string())
-            .collect::<Vec<String>>();
-        let repo = repository.clone();
-        cx.spawn(async move |mut cx| {
-            for branch in branch_names {
-                repo.update(&mut cx, |repo, _| repo.create_branch(branch, None))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            }
-        })
-        .await;
-        cx.run_until_parked();
-
-        let branch_to_delete = "feature-auth";
-        fs.with_git_state(path!("/dir/.git").as_ref(), true, |state| {
-            state
-                .branches_requiring_force_delete
-                .insert(branch_to_delete.to_string());
-        })
-        .expect("failed to mark test branch as requiring force delete");
-
-        let (branch_list, mut ctx) = init_branch_list_test(repository.into(), branches, cx).await;
-        let cx = &mut ctx;
-        update_branch_list_matches_with_empty_query(&branch_list, cx).await;
-
-        branch_list.update_in(cx, |branch_list, window, cx| {
-            branch_list.picker.update(cx, |picker, cx| {
-                picker.delegate.modifiers = Modifiers::alt();
-                let branch_index = picker
-                    .delegate
-                    .matches
-                    .iter()
-                    .position(|entry| entry.name() == branch_to_delete)
-                    .unwrap();
-                picker.delegate.delete_at(branch_index, true, window, cx);
-            })
-        });
-        cx.run_until_parked();
-        assert!(!cx.has_pending_prompt());
-
-        let repo_branches = branch_list
-            .update(cx, |branch_list, cx| {
-                branch_list.picker.update(cx, |picker, cx| {
-                    picker
-                        .delegate
-                        .repo
-                        .as_ref()
-                        .unwrap()
-                        .update(cx, |repo, _cx| repo.branches())
-                })
-            })
-            .await
-            .unwrap()
-            .unwrap()
-            .branches;
-        assert!(
-            repo_branches
-                .iter()
-                .all(|branch| branch.name() != branch_to_delete)
-        );
-    }
-
-    #[gpui::test]
     async fn test_delete_remote_branch(cx: &mut TestAppContext) {
         init_test(cx);
         let (_project, repository) = init_fake_repository(cx).await;
@@ -2861,7 +2583,7 @@ mod tests {
             branch_list.picker.update(cx, |picker, cx| {
                 assert_eq!(picker.delegate.matches.len(), 4);
                 let branch_to_delete = picker.delegate.matches.get(1).unwrap().name().to_string();
-                picker.delegate.delete_at(1, false, window, cx);
+                picker.delegate.delete_at(1, window, cx);
                 branch_to_delete
             })
         });

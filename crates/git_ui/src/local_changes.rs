@@ -7,37 +7,43 @@ mod tests;
 
 use crate::{
     file_diff_pane::{FileDiffPane, FileDiffSource},
-    file_tree::FileTreeRow,
+    file_tree::{FileTreeRow, row_depths},
+    filter_field::{filter_editor, render_filter_field},
     git_graph::open_or_reuse_graph,
-    git_operations::GitContext,
-    git_panel::{FocusChanges, GitPanel, GitStatusEntry},
-    git_status_icon,
+    git_operations::{GitContext, list_names},
+    git_panel::{FocusChanges, GitStatusEntry},
+    tree::{
+        Chevron, TreeRow, tree_detail, tree_guides, tree_icon, tree_label, tree_names, tree_status,
+    },
+    working_copy::{Side, WorkingCopy},
 };
 use anyhow::Result;
-use change_list::{ChangeList, Side};
+use change_list::ChangeList;
 use commit_form::CommitForm;
 use editor::{Editor, EditorEvent};
 use file_icons::FileIcons;
+use flycode_actions::{
+    agent_panel::AddToAgent,
+    workspace::{CopyPath, CopyRelativePath},
+};
 use futures::FutureExt as _;
 use git::{
+    RestoreFile, StageFile, ToggleStaged, UnstageFile,
     repository::{LogSource, RepoPath},
-    status::{FileStatus, StatusCode, UnmergedStatusCode},
+    status::{FileStatus, StatusCode, TrackedStatus, UnmergedStatusCode},
 };
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Deferred, DismissEvent, DragMoveEvent,
-    Empty, Entity, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    Pixels, Point, PromptLevel, SharedString, Subscription, Task, Window, anchored, deferred,
-    relative, uniform_list,
+    Action as _, AnyElement, App, ClickEvent, ClipboardItem, Context, Deferred, DismissEvent,
+    DragMoveEvent, Empty, Entity, FocusHandle, Focusable, KeyContext, KeyDownEvent, Modifiers,
+    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, SharedString, Subscription, Task,
+    Window, anchored, deferred, relative, uniform_list,
 };
-use project::{ProjectPath, git_store::RepositoryEvent};
+use project::ProjectPath;
 use std::ops::Range;
-use ui::{ContextMenu, ContextMenuEntry, Disclosure, Tooltip, WithScrollbar as _, prelude::*};
+use ui::{ContextMenu, ContextMenuEntry, Tooltip, WithScrollbar as _, prelude::*};
 use util::ResultExt as _;
 use workspace::notifications::DetachAndPromptErr as _;
 
-/// All rows have the same height, as `uniform_list` needs.
-const ROW_HEIGHT: Pixels = px(22.);
-const INDENT: f32 = 14.;
 const DIVIDER_HIT_AREA: Pixels = px(8.);
 
 /// The lines between the parts of the view, which can be dragged.
@@ -74,6 +80,7 @@ impl Splits {
 
 pub(crate) struct LocalChangesView {
     git: GitContext,
+    working_copy: Option<Entity<WorkingCopy>>,
     diff: Entity<FileDiffPane>,
     commit_form: Entity<CommitForm>,
     unstaged: ChangeList,
@@ -94,37 +101,18 @@ impl LocalChangesView {
     pub(crate) fn new(git: GitContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let diff = cx.new(|cx| FileDiffPane::new(git.clone(), window, cx));
         let commit_form = cx.new(|cx| CommitForm::new(git.clone(), window, cx));
-        let filter = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Filter files…", window, cx);
-            editor
-        });
-        let mut subscriptions =
-            vec![
-                cx.subscribe_in(&filter, window, |this, _, event, window, cx| {
-                    if matches!(event, EditorEvent::BufferEdited) {
-                        this.update_lists(window, cx);
-                    }
-                }),
-            ];
-        if let Some(repository) = git.repository.upgrade() {
-            subscriptions.push(cx.subscribe_in(
-                &repository,
-                window,
-                |this, _, event, window, cx| match event {
-                    RepositoryEvent::StatusesChanged
-                    | RepositoryEvent::HeadChanged
-                    | RepositoryEvent::PendingOpsChanged { .. } => this.update_lists(window, cx),
-                    RepositoryEvent::BranchListChanged
-                    | RepositoryEvent::TagsChanged
-                    | RepositoryEvent::StashEntriesChanged
-                    | RepositoryEvent::GitWorktreeListChanged
-                    | RepositoryEvent::GraphEvent(..) => {}
-                },
-            ));
-        }
-        let mut this = Self {
+        let filter = filter_editor(window, cx);
+        let subscriptions = vec![
+            cx.subscribe_in(&filter, window, |this, _, event, window, cx| {
+                if matches!(event, EditorEvent::BufferEdited) {
+                    this.update_lists(window, cx);
+                }
+            }),
+        ];
+        cx.defer_in(window, Self::follow_working_copy);
+        Self {
             git,
+            working_copy: None,
             diff,
             commit_form,
             unstaged: ChangeList::new(),
@@ -142,9 +130,20 @@ impl LocalChangesView {
             context_menu: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// The workspace cannot be read while the view is created, since it may be doing just that.
+    fn follow_working_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(working_copy) = self.git.working_copy(cx) else {
+            return;
         };
-        this.update_lists(window, cx);
-        this
+        let subscription = cx.observe_in(&working_copy, window, |this, _, window, cx| {
+            this.update_lists(window, cx)
+        });
+        self._subscriptions.push(subscription);
+        self.working_copy = Some(working_copy);
+        self.update_lists(window, cx);
     }
 
     fn list(&self, side: Side) -> &ChangeList {
@@ -162,32 +161,21 @@ impl LocalChangesView {
     }
 
     fn update_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(repository) = self.git.repository.upgrade() else {
+        let Some(working_copy) = self.working_copy.clone() else {
             return;
         };
-        let (mut unstaged, mut staged) = (Vec::new(), Vec::new());
-        {
-            let repository = repository.read(cx);
-            for status in repository.cached_status() {
-                let file = GitStatusEntry {
-                    repo_path: status.repo_path,
-                    status: status.status,
-                    staging: status.status.staging(),
-                    diff_stat: status.diff_stat,
-                };
-                let staging = GitPanel::stage_status_for_entry(&file, repository);
-                if staging.has_staged() {
-                    staged.push(file.clone());
-                }
-                if staging.has_unstaged() {
-                    unstaged.push(file);
-                }
-            }
-        }
-        self.has_changes = !unstaged.is_empty() || !staged.is_empty();
-        let has_conflicts = unstaged.iter().any(|file| file.status.is_conflicted());
+        let working_copy = working_copy.read(cx);
+        let mut unstaged = working_copy.files(Side::Unstaged, cx);
+        let mut staged = working_copy.files(Side::Staged, cx);
+        let unstaged_renames = working_copy.renames(Side::Unstaged).clone();
+        let staged_renames = working_copy.renames(Side::Staged).clone();
+        self.has_changes = !unstaged.files.is_empty() || !staged.files.is_empty();
+        let has_conflicts = unstaged
+            .files
+            .iter()
+            .any(|file| file.status.is_conflicted());
         self.commit_form.update(cx, |form, cx| {
-            form.set_changes(staged.len(), has_conflicts, cx)
+            form.set_changes(staged.files.len(), has_conflicts, cx)
         });
 
         let filter = self.filter.read(cx).text(cx).trim().to_lowercase();
@@ -196,12 +184,15 @@ impl LocalChangesView {
                 let path = file.repo_path.as_unix_str();
                 path.to_lowercase().contains(&filter)
             };
-            unstaged.retain(matches);
-            staged.retain(matches);
+            unstaged.files.retain(matches);
+            staged.files.retain(matches);
         }
-        self.unstaged.set_files(unstaged, self.is_tree);
-        self.staged.set_files(staged, self.is_tree);
-        if !self.has_shown_files && self.has_changes {
+        self.unstaged
+            .set_files(unstaged, &unstaged_renames, self.is_tree);
+        self.staged.set_files(staged, &staged_renames, self.is_tree);
+        if !self.has_changes {
+            self.has_shown_files = false;
+        } else if !self.has_shown_files {
             self.has_shown_files = true;
             if !self.unstaged.select_first() && self.staged.select_first() {
                 self.active_side = Side::Staged;
@@ -212,11 +203,24 @@ impl LocalChangesView {
 
     /// Shows the diff of the selected file.
     fn show_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.list(self.active_side).cursor().cloned();
-        let source = path.map(|path| match self.active_side {
-            Side::Unstaged => FileDiffSource::Unstaged { path },
-            Side::Staged => FileDiffSource::Staged { path },
-        });
+        let list = self.list(self.active_side);
+        let path = list.cursor().cloned();
+        let has_conflicts = list
+            .files
+            .iter()
+            .any(|file| Some(&file.repo_path) == path.as_ref() && file.status.is_conflicted());
+        let rename = path.as_ref().and_then(|path| list.rename_of(path));
+        let source = match (rename, path) {
+            (Some(rename), _) => Some(FileDiffSource::Rename {
+                file: rename.change.clone(),
+            }),
+            (None, Some(path)) => Some(match self.active_side {
+                Side::Unstaged if has_conflicts => FileDiffSource::Conflict { path },
+                Side::Unstaged => FileDiffSource::Unstaged { path },
+                Side::Staged => FileDiffSource::Staged { path },
+            }),
+            (None, None) => None,
+        };
         self.diff.update(cx, |diff, cx| match source {
             Some(source) => diff.show(source, window, cx),
             None => diff.clear(cx),
@@ -271,6 +275,12 @@ impl LocalChangesView {
         subject.focus(window, cx);
     }
 
+    /// Lets the next commit replace the last one.
+    pub(crate) fn start_amending(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_form
+            .update(cx, |form, cx| form.set_amending(true, window, cx));
+    }
+
     fn click_directory(
         &mut self,
         side: Side,
@@ -316,12 +326,32 @@ impl LocalChangesView {
         self.move_files(side, files, window, cx);
     }
 
+    /// Moves the selected files to the given list, if they are in the other one.
+    fn move_selection_to(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_side != side {
+            self.move_selection(window, cx);
+        }
+    }
+
+    fn discard_selection(&mut self, _: &RestoreFile, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.list(self.active_side).selected_files();
+        if !files.is_empty() {
+            self.discard(self.active_side, files, window, cx);
+        }
+    }
+
+    fn copy_paths(&self, are_relative: bool, cx: &mut Context<Self>) {
+        let files = self.list(self.active_side).selected_rows();
+        let paths = files
+            .into_iter()
+            .map(|file| file.repo_path)
+            .collect::<Vec<_>>();
+        copy_paths(&self.git, &paths, are_relative, cx);
+    }
+
     fn move_all(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
-        let files = self.list(side).files.iter();
-        let files = files
-            .filter(|file| !file.status.is_conflicted())
-            .cloned()
-            .collect();
+        let mut files = self.list(side).all_files();
+        files.retain(|file| !file.status.is_conflicted());
         self.move_files(side, files, window, cx);
     }
 
@@ -377,16 +407,36 @@ impl LocalChangesView {
             return;
         };
         let discard = Discard::new(side, &files);
-        let question = if files.len() == 1 {
+        let list = self.list(side);
+        let count = list.count_without_old(&files);
+        let question = if let (1, Some(rename)) = (count, list.rename_of(&first.repo_path)) {
+            let name = first.repo_path.file_name().unwrap_or_default();
+            let old_name = rename.old_path.file_name().unwrap_or_default();
+            format!("Discard the renaming of “{old_name}” to “{name}”?")
+        } else if files.len() == 1 {
             let name = first.repo_path.file_name().unwrap_or_default();
             format!("Discard the changes of “{name}”?")
         } else {
-            format!("Discard the changes of {} files?", files.len())
+            format!("Discard the changes of {count} files?")
         };
+        let mut detail = discard.detail(side);
+        if let (1, Some(rename)) = (count, list.rename_of(&first.repo_path)) {
+            detail = format!(
+                "{} comes back. {} is moved to the trash, with everything that was changed in it.",
+                rename.old_path.as_unix_str(),
+                first.repo_path.as_unix_str(),
+            );
+        } else if files.len() > 1 {
+            let names = files
+                .iter()
+                .map(|file| file.repo_path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            detail = format!("{}.\n{detail}", list_names(&names));
+        }
         let response = window.prompt(
             PromptLevel::Warning,
             &question,
-            Some(&discard.detail(side)),
+            Some(&detail),
             &["Discard", "Cancel"],
             cx,
         );
@@ -462,6 +512,12 @@ impl LocalChangesView {
         })
     }
 
+    fn add_to_agent(&mut self, _: &AddToAgent, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.list(self.active_side).selected_rows();
+        let paths = files.into_iter().map(|file| file.repo_path).collect();
+        crate::agent_context::add_local_changes(paths, &self.git, window, cx);
+    }
+
     fn deploy_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -469,14 +525,25 @@ impl LocalChangesView {
         cx: &mut Context<Self>,
     ) {
         let side = self.active_side;
-        let files = self.list(side).selected_files();
+        let list = self.list(side);
+        let (files, rows) = (list.selected_files(), list.selected_rows());
+        let history_path = match rows.as_slice() {
+            [file] => match list.rename_of(&file.repo_path) {
+                Some(rename) => Some(rename.old_path.clone()),
+                None if file.status.is_created() => None,
+                None => Some(file.repo_path.clone()),
+            },
+            _ => None,
+        };
         if files.is_empty() {
             return;
         }
         let this = cx.weak_entity();
         let git = self.git.clone();
+        let focus_handle = self.focus_handle.clone();
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
-            add_file_entries(menu, side, files, this, git)
+            let menu = menu.context(focus_handle);
+            add_file_entries(menu, side, files, rows, history_path, this, git)
         });
         menu.focus_handle(cx).focus(window, cx);
         let subscription =
@@ -505,7 +572,6 @@ impl LocalChangesView {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         match keystroke.key.as_str() {
-            "space" if !modifiers.modified() => self.move_selection(window, cx),
             "up" | "down" if modifiers.shift => {
                 self.move_cursor(keystroke.key == "down", true, window, cx)
             }
@@ -537,10 +603,33 @@ impl LocalChangesView {
             side.title(),
             list.rows.len(),
             cx.processor(move |this, range, window, cx| this.render_rows(side, range, window, cx)),
-        );
+        )
+        .with_decoration(tree_guides(
+            cx.entity(),
+            move |this, range| row_depths(&this.list(side).rows, range),
+            move |this| {
+                let list = this.list(side);
+                let row = list.cursor_row()?;
+                Some((row, list.rows.get(row)?.depth()))
+            },
+            cx,
+        ));
+        let hint = match side {
+            _ if !list.files.is_empty() => None,
+            _ if !self.filter.read(cx).is_empty(cx) => Some("No file matches the filter"),
+            Side::Unstaged => Some("Everything is staged"),
+            Side::Staged => Some("Stage files to commit them"),
+        };
         v_flex()
             .size_full()
             .child(self.render_header(side, cx))
+            .children(hint.map(|hint| {
+                h_flex().flex_none().w_full().justify_center().p_3().child(
+                    Label::new(hint)
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder),
+                )
+            }))
             .child(
                 div()
                     .flex_1()
@@ -556,13 +645,17 @@ impl LocalChangesView {
         let action = side.action();
         h_flex()
             .flex_none()
+            .h(px(28.))
             .px_2()
-            .py_1()
             .gap_1()
             .bg(cx.theme().colors().title_bar_background)
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
-            .child(Label::new(side.title()).size(LabelSize::Small))
+            .child(
+                Label::new(side.title())
+                    .size(LabelSize::Small)
+                    .weight(gpui::FontWeight::SEMIBOLD),
+            )
             .child(
                 Label::new(list.files.len().to_string())
                     .size(LabelSize::Small)
@@ -596,6 +689,11 @@ impl LocalChangesView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let is_focused = self.focus_handle.is_focused(window);
+        let chevron = if self.is_tree {
+            Chevron::Blank
+        } else {
+            Chevron::Omitted
+        };
         range
             .filter_map(|index| {
                 let row = self.list(side).rows.get(index)?.clone();
@@ -608,10 +706,28 @@ impl LocalChangesView {
                     } => {
                         let is_selected =
                             !is_expanded && self.list(side).is_directory_selected(&path);
-                        row_container(index, depth, is_selected, is_focused, cx)
-                            .child(self.render_disclosure(side, path.clone(), is_expanded, cx))
-                            .child(FileIcons::folder(is_expanded, cx).size(IconSize::Small))
-                            .child(Label::new(name).size(LabelSize::Small).truncate())
+                        let toggled_path = path.clone();
+                        TreeRow::new(index, depth, Chevron::new(is_expanded))
+                            .selection(is_selected, is_focused)
+                            .on_toggle(cx.listener(move |this, _, window, cx| {
+                                this.list_mut(side).toggle_directory(&toggled_path);
+                                this.show_selection(window, cx);
+                            }))
+                            .render(cx)
+                            .child(tree_icon(FileIcons::folder(is_expanded, cx)))
+                            .child(tree_names().child(tree_label(name)))
+                            .on_mouse_down(MouseButton::Right, {
+                                let path = path.clone();
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let list = this.activate(side);
+                                    if !list.is_directory_selected(&path) {
+                                        list.select_directory(&path);
+                                    }
+                                    this.show_selection(window, cx);
+                                    this.deploy_context_menu(event.position, window, cx);
+                                })
+                            })
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 this.click_directory(side, &path, event.click_count(), window, cx)
                             }))
@@ -628,27 +744,15 @@ impl LocalChangesView {
                             side,
                             file,
                             name,
-                            row_container(index, depth, is_selected, is_focused, cx),
+                            TreeRow::new(index, depth, chevron)
+                                .selection(is_selected, is_focused)
+                                .render(cx),
                             cx,
                         )
                     }
                 })
             })
             .collect()
-    }
-
-    fn render_disclosure(
-        &self,
-        side: Side,
-        path: SharedString,
-        is_expanded: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        Disclosure::new("toggle", is_expanded).on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.list_mut(side).toggle_directory(&path);
-            this.show_selection(window, cx);
-        }))
     }
 
     fn render_file(
@@ -659,7 +763,21 @@ impl LocalChangesView {
         row: gpui::Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let status = side.status(file.status);
+        let rename = self.list(side).rename_of(&file.repo_path);
+        let old_name = rename.map(|rename| {
+            let old_path = &rename.old_path;
+            let is_same_directory = old_path.parent() == file.repo_path.parent();
+            let name = old_path.file_name().filter(|_| is_same_directory);
+            format!("from {}", name.unwrap_or(old_path.as_unix_str()))
+        });
+        let status = if rename.is_some() {
+            FileStatus::Tracked(TrackedStatus {
+                index_status: StatusCode::Renamed,
+                worktree_status: StatusCode::Unmodified,
+            })
+        } else {
+            side.status(file.status)
+        };
         let is_conflicted = file.status.is_conflicted();
         let icon = FileIcons::get_icon(file.repo_path.as_std_path(), cx)
             .map(Icon::from)
@@ -670,28 +788,18 @@ impl LocalChangesView {
             .map(|(directory, _)| directory.to_string());
         let path = file.repo_path;
         let right_clicked_path = path.clone();
-        row.child(git_status_icon(status))
-            .child(icon.size(IconSize::Small).color(Color::Muted))
+        row.child(tree_icon(icon.color(Color::Muted)))
             .child(
-                Label::new(name)
-                    .size(LabelSize::Small)
-                    .when(status.is_deleted(), Label::strikethrough)
-                    .when(is_conflicted, |label| label.color(Color::Conflict))
-                    .truncate(),
+                tree_names()
+                    .child(
+                        tree_label(name)
+                            .when(status.is_deleted(), Label::strikethrough)
+                            .when(is_conflicted, |label| label.color(Color::Conflict)),
+                    )
+                    .children(old_name.map(tree_detail))
+                    .children(directory.map(tree_detail)),
             )
-            .children(directory.map(|directory| {
-                Label::new(directory)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .truncate()
-            }))
-            .when(is_conflicted, |row| {
-                row.child(div().flex_1()).child(
-                    Label::new("Conflict")
-                        .size(LabelSize::XSmall)
-                        .color(Color::Conflict),
-                )
-            })
+            .child(tree_status(status))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click_file(
                     side,
@@ -778,12 +886,12 @@ impl LocalChangesView {
         };
         h_flex()
             .flex_none()
+            .h(px(28.))
             .px_2()
-            .py_1()
-            .gap_1()
+            .gap_1p5()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
-            .child(div().flex_1().min_w_0().child(self.filter.clone()))
+            .child(render_filter_field(&self.filter, cx))
             .child(
                 IconButton::new("toggle-tree", IconName::ListTree)
                     .icon_size(IconSize::Small)
@@ -812,15 +920,33 @@ impl LocalChangesView {
                 window,
                 cx,
             )));
+        let mut key_context = KeyContext::default();
+        key_context.add("LocalChanges");
+        if self.filter.focus_handle(cx).is_focused(window) {
+            key_context.add("Filtering");
+        }
         v_flex()
-            .key_context("LocalChanges")
+            .key_context(key_context)
             .track_focus(&self.focus_handle)
             .flex_none()
             .w(relative(self.splits.columns))
             .h_full()
             .min_w(px(230.))
             .on_action(cx.listener(Self::confirm))
-            .on_action(cx.listener(|this, _: &menu::SecondaryConfirm, window, cx| {
+            .on_action(cx.listener(Self::add_to_agent))
+            .on_action(
+                cx.listener(|this, _: &ToggleStaged, window, cx| this.move_selection(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &StageFile, window, cx| {
+                this.move_selection_to(Side::Staged, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &UnstageFile, window, cx| {
+                this.move_selection_to(Side::Unstaged, window, cx)
+            }))
+            .on_action(cx.listener(Self::discard_selection))
+            .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_paths(false, cx)))
+            .on_action(cx.listener(|this, _: &CopyRelativePath, _, cx| this.copy_paths(true, cx)))
+            .on_action(cx.listener(|this, _: &git::Commit, window, cx| {
                 this.commit_form
                     .update(cx, |form, cx| form.commit(false, window, cx));
             }))
@@ -855,7 +981,14 @@ impl LocalChangesView {
             .items_center()
             .justify_center()
             .gap_1()
-            .child(Label::new("No local changes").color(Color::Muted))
+            .child(
+                div().pb_1().child(
+                    Icon::new(IconName::Check)
+                        .size(IconSize::Custom(rems(1.5)))
+                        .color(Color::Placeholder),
+                ),
+            )
+            .child(Label::new("No local changes"))
             .children(last_subject.map(|subject| {
                 div().max_w_full().px_4().child(
                     Label::new(format!("Last commit: {subject}"))
@@ -952,50 +1085,23 @@ fn is_only_untracked(status: FileStatus) -> bool {
     )
 }
 
-fn row_container(
-    index: usize,
-    depth: usize,
-    is_selected: bool,
-    is_focused: bool,
-    cx: &App,
-) -> gpui::Stateful<Div> {
-    let colors = cx.theme().colors();
-    let (selected, hovered) = (colors.element_selected, colors.ghost_element_hover);
-    let unfocused = colors.ghost_element_selected;
-    h_flex()
-        .id(index)
-        .h(ROW_HEIGHT)
-        .w_full()
-        .pl(px(8. + depth as f32 * INDENT))
-        .pr_2()
-        .gap_1()
-        .overflow_hidden()
-        .cursor_pointer()
-        .map(|row| match (is_selected, is_focused) {
-            (true, true) => row.bg(selected),
-            (true, false) => row.bg(unfocused),
-            (false, _) => row.hover(|style| style.bg(hovered)),
-        })
-}
-
+/// Adds what can be done with the selected files, of which `rows` are the ones that the list shows.
 fn add_file_entries(
     menu: ContextMenu,
     side: Side,
     files: Vec<GitStatusEntry>,
+    rows: Vec<GitStatusEntry>,
+    history_path: Option<RepoPath>,
     this: gpui::WeakEntity<LocalChangesView>,
     git: GitContext,
 ) -> ContextMenu {
-    let paths = files
+    let paths = rows
         .iter()
         .map(|file| file.repo_path.clone())
         .collect::<Vec<_>>();
     let are_new = files.iter().all(|file| file.status.is_created());
-    let are_deleted = files.iter().all(|file| file.status.is_deleted());
-    let history_path = match files.as_slice() {
-        [file] if !file.status.is_created() => Some(file.repo_path.clone()),
-        _ => None,
-    };
-    menu.entry(side.action(), None, {
+    let are_deleted = rows.iter().all(|file| file.status.is_deleted());
+    menu.entry(side.action(), Some(ToggleStaged.boxed_clone()), {
         let (this, files) = (this.clone(), files.clone());
         move |window, cx| {
             this.update(cx, |this, cx| {
@@ -1004,10 +1110,17 @@ fn add_file_entries(
             .log_err();
         }
     })
-    .entry("Discard Changes…", None, move |window, cx| {
-        this.update(cx, |this, cx| this.discard(side, files.clone(), window, cx))
-            .log_err();
-    })
+    .entry(
+        "Discard Changes…",
+        Some(RestoreFile::default().boxed_clone()),
+        {
+            let files = files.clone();
+            move |window, cx| {
+                this.update(cx, |this, cx| this.discard(side, files.clone(), window, cx))
+                    .log_err();
+            }
+        },
+    )
     .separator()
     .item(
         ContextMenuEntry::new(if paths.len() == 1 {
@@ -1017,7 +1130,11 @@ fn add_file_entries(
         })
         .disabled(are_deleted)
         .handler({
-            let (git, paths) = (git.clone(), paths.clone());
+            let git = git.clone();
+            let existing = rows.iter().filter(|file| !file.status.is_deleted());
+            let paths = existing
+                .map(|file| file.repo_path.clone())
+                .collect::<Vec<_>>();
             move |window, cx| open_files(&git, &paths, window, cx)
         }),
     )
@@ -1034,34 +1151,65 @@ fn add_file_entries(
             }),
     )
     .separator()
-    .entry("Copy Path", None, {
+    .entry("Add to Agent", Some(Box::new(AddToAgent)), {
         let (git, paths) = (git.clone(), paths.clone());
-        move |_, cx| {
-            if let Some(repository) = git.repository.upgrade() {
-                let repository = repository.read(cx);
-                let paths = paths.iter().map(|path| {
-                    let path = repository.repo_path_to_abs_path(path);
-                    path.to_string_lossy().into_owned()
-                });
-                let text = paths.collect::<Vec<_>>().join("\n");
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-        }
+        move |window, cx| crate::agent_context::add_local_changes(paths.clone(), &git, window, cx)
     })
-    .entry("Copy Relative Path", None, {
-        let paths = paths.clone();
-        move |_, cx| {
-            let paths = paths.iter().map(|path| path.as_unix_str());
-            let text = paths.collect::<Vec<_>>().join("\n");
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
+    .entry("Copy Path", Some(CopyPath.boxed_clone()), {
+        let (git, paths) = (git.clone(), paths.clone());
+        move |_, cx| copy_paths(&git, &paths, false, cx)
     })
+    .entry(
+        "Copy Relative Path",
+        Some(CopyRelativePath.boxed_clone()),
+        {
+            let (git, paths) = (git.clone(), paths.clone());
+            move |_, cx| copy_paths(&git, &paths, true, cx)
+        },
+    )
     .separator()
     .item(
         ContextMenuEntry::new("Add to .gitignore")
             .disabled(!are_new)
-            .handler(move |_, cx| add_to_gitignore(&git, &paths, cx)),
+            .handler({
+                let (git, paths) = (git.clone(), paths.clone());
+                move |_, cx| ignore_files(&git, &paths, IgnoreFile::Shared, cx)
+            }),
     )
+    .item(
+        ContextMenuEntry::new("Add to .git/info/exclude")
+            .disabled(!are_new)
+            .handler(move |_, cx| ignore_files(&git, &paths, IgnoreFile::Local, cx)),
+    )
+}
+
+/// Where the patterns of ignored files are kept.
+#[derive(Clone, Copy)]
+enum IgnoreFile {
+    /// In the repository, for everyone.
+    Shared,
+    /// Only in this clone.
+    Local,
+}
+
+/// Copies one path per line.
+fn copy_paths(git: &GitContext, paths: &[RepoPath], are_relative: bool, cx: &mut App) {
+    let Some(repository) = git.repository.upgrade() else {
+        return;
+    };
+    let repository = repository.read(cx);
+    let paths = paths.iter().map(|path| {
+        if are_relative {
+            path.as_unix_str().to_string()
+        } else {
+            let path = repository.repo_path_to_abs_path(path);
+            path.to_string_lossy().into_owned()
+        }
+    });
+    let text = paths.collect::<Vec<_>>().join("\n");
+    if !text.is_empty() {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
 }
 
 fn open_files(git: &GitContext, paths: &[RepoPath], window: &mut Window, cx: &mut App) {
@@ -1104,21 +1252,24 @@ fn open_history(git: &GitContext, path: RepoPath, window: &mut Window, cx: &mut 
         .log_err();
 }
 
-fn add_to_gitignore(git: &GitContext, paths: &[RepoPath], cx: &mut App) {
+fn ignore_files(git: &GitContext, paths: &[RepoPath], file: IgnoreFile, cx: &mut App) {
     let Some(repository) = git.repository.upgrade() else {
         return;
     };
     let receivers = repository.update(cx, |repository, _| {
         paths
             .iter()
-            .map(|path| repository.add_path_to_gitignore(path, false))
+            .map(|path| match file {
+                IgnoreFile::Shared => repository.add_path_to_gitignore(path, false),
+                IgnoreFile::Local => repository.add_path_to_git_info_exclude(path, false),
+            })
             .collect::<Vec<_>>()
     });
     let git = git.clone();
     cx.spawn(async move |cx| {
         for receiver in receivers {
             if let Ok(Err(error)) = receiver.await {
-                cx.update(|cx| git.show_error("add to .gitignore", error, cx));
+                cx.update(|cx| git.show_error("ignore files", error, cx));
             }
         }
     })

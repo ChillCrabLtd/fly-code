@@ -516,7 +516,8 @@ fn start_worktree_creations(
 
 /// Waits for every in-flight worktree creation to complete. If any
 /// creation fails, all successfully-created worktrees are rolled back
-/// (removed) so the project isn't left in a half-migrated state.
+/// (removed) so the project isn't left in a half-migrated state. A folder that
+/// git has not created is never deleted, as it can have been there before.
 pub async fn await_and_rollback_on_failure(
     creation_infos: Vec<(
         Entity<Repository>,
@@ -596,7 +597,7 @@ pub async fn await_and_rollback_on_failure(
             git_remove_failed = true;
         }
 
-        if git_remove_failed {
+        if git_remove_failed && created_paths.contains(&path) {
             if let Err(fs_err) = fs
                 .remove_dir(
                     &path,

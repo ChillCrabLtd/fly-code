@@ -1,0 +1,41 @@
+[package]
+name = "agent_manager"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/agent_manager.rs"
+doctest = false
+
+[dependencies]
+agent_servers.workspace = true
+anyhow.workspace = true
+collections.workspace = true
+context_server.workspace = true
+editor.workspace = true
+flycode_actions.workspace = true
+fs.workspace = true
+futures.workspace = true
+gpui.workspace = true
+menu.workspace = true
+notifications.workspace = true
+paths.workspace = true
+project.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+settings.workspace = true
+shlex.workspace = true
+ui.workspace = true
+url.workspace = true
+util.workspace = true
+workspace.workspace = true
+
+[dev-dependencies]
+fs = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }

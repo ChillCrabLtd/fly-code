@@ -5,24 +5,24 @@ use crate::{
         CommitView, CommitViewOptions, GitBlob, build_buffer, build_buffer_diff,
         worktree_id_for_repo_path,
     },
+    conflict_view::conflict_rows,
     git_operations::GitContext,
     git_panel::GitStatusEntry,
+    hunk_renderers::{StagedDiffHunkRenderer, UnstagedDiffHunkRenderer},
     image_diff_view::{ImageDiffView, ImageVersion, is_image_path},
     solo_diff_view::SoloDiffView,
-    staged_diff::StagedDiffHunkRenderer,
-    unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result, anyhow};
 use buffer_diff::{BufferDiff, BufferDiffEvent};
 use editor::{
     DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent, EditorSettings,
-    HiddenDiffHunkRenderer, SelectionEffects, SoftWrap, SplittableEditor,
+    HiddenDiffHunkRenderer, SelectionEffects, SoftWrap, SplittableEditor, scroll::Autoscroll,
 };
 use file_icons::FileIcons;
 use git::{Oid, repository::RepoPath};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, FocusHandle, Focusable,
-    Subscription, Task, Window,
+    Subscription, Task, TextStyleRefinement, Window,
 };
 use language::{Buffer, BufferEvent, OffsetRangeExt as _, Point, language_settings};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
@@ -32,7 +32,8 @@ use project::{
 };
 use settings::Settings as _;
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
-use ui::{Divider, Tooltip, prelude::*};
+use theme_settings::ThemeSettings;
+use ui::{Divider, TintColor, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Toast, Workspace,
@@ -53,13 +54,20 @@ pub(crate) enum FileDiffSource {
     Unstaged { path: RepoPath },
     /// The changes between the last commit and the index.
     Staged { path: RepoPath },
+    /// The changes of a file of the working copy that had another name before.
+    Rename { file: Arc<CommitFile> },
+    /// The working copy of a file with conflicts, to resolve them.
+    Conflict { path: RepoPath },
 }
 
 impl FileDiffSource {
     fn path(&self) -> &RepoPath {
         match self {
-            Self::Commit { file, .. } => &file.path,
-            Self::FileAt { path, .. } | Self::Unstaged { path } | Self::Staged { path } => path,
+            Self::Commit { file, .. } | Self::Rename { file } => &file.path,
+            Self::FileAt { path, .. }
+            | Self::Unstaged { path }
+            | Self::Staged { path }
+            | Self::Conflict { path } => path,
         }
     }
 
@@ -68,8 +76,10 @@ impl FileDiffSource {
         let is_same_version = match (self, other) {
             (Self::Commit { commit: a, .. }, Self::Commit { commit: b, .. })
             | (Self::FileAt { commit: a, .. }, Self::FileAt { commit: b, .. }) => a == b,
+            (Self::Rename { file: a }, Self::Rename { file: b }) => a == b,
             (Self::Unstaged { .. }, Self::Unstaged { .. })
-            | (Self::Staged { .. }, Self::Staged { .. }) => true,
+            | (Self::Staged { .. }, Self::Staged { .. })
+            | (Self::Conflict { .. }, Self::Conflict { .. }) => true,
             _ => false,
         };
         is_same_version && self.path() == other.path()
@@ -85,13 +95,19 @@ impl FileDiffSource {
             }
             Self::FileAt { commit, .. } => vec![ImageVersion::Commit(*commit)],
             Self::Unstaged { .. } => vec![ImageVersion::Index, ImageVersion::WorkingCopy],
-            Self::Staged { .. } => vec![ImageVersion::Head, ImageVersion::Index],
+            Self::Staged { .. } | Self::Rename { .. } => {
+                vec![ImageVersion::Head, ImageVersion::Index]
+            }
+            Self::Conflict { .. } => vec![ImageVersion::Head, ImageVersion::WorkingCopy],
         }
     }
 
     fn hunk_renderer(&self) -> Arc<dyn DiffHunkRenderer> {
         match self {
-            Self::Commit { .. } | Self::FileAt { .. } => Arc::new(HiddenDiffHunkRenderer),
+            Self::Commit { .. }
+            | Self::FileAt { .. }
+            | Self::Rename { .. }
+            | Self::Conflict { .. } => Arc::new(HiddenDiffHunkRenderer),
             Self::Unstaged { .. } => Arc::new(UnstagedDiffHunkRenderer),
             Self::Staged { .. } => Arc::new(StagedDiffHunkRenderer),
         }
@@ -103,8 +119,8 @@ impl FileDiffSource {
             Self::Commit { file, .. } if file.old_text != file.new_text => {
                 "Only the line endings have changed"
             }
-            Self::Commit { .. } => "The content of the file has not changed",
-            Self::FileAt { .. } => "The file is empty",
+            Self::Commit { .. } | Self::Rename { .. } => "The content of the file has not changed",
+            Self::FileAt { .. } | Self::Conflict { .. } => "The file is empty",
             Self::Unstaged { .. } => "There are no unstaged changes",
             Self::Staged { .. } => "There are no staged changes",
         }
@@ -120,6 +136,7 @@ enum Loaded {
         diff: Entity<BufferDiff>,
     },
     File(Entity<Buffer>),
+    Conflict(Entity<Buffer>),
     Image,
     Message(SharedString),
 }
@@ -172,6 +189,11 @@ enum Content {
     File {
         editor: Entity<Editor>,
         buffer: Entity<Buffer>,
+    },
+    /// The editor adds buttons that resolve the conflicts.
+    Conflict {
+        editor: Entity<Editor>,
+        _subscription: Subscription,
     },
     Image(Entity<ImageDiffView>),
     Message(SharedString),
@@ -252,7 +274,13 @@ impl FileDiffPane {
         let git = self.git.clone();
         self.load_task = cx.spawn_in(window, async move |this, cx| {
             let loaded = load(&source, &git, cx).await.unwrap_or_else(|error| {
-                Loaded::Message(format!("Cannot be shown: {error}").into())
+                Loaded::Message(
+                    if error.to_string() == project::git_store::BINARY_FILE_ERROR {
+                        "This is a binary file".into()
+                    } else {
+                        format!("Cannot be shown: {error}").into()
+                    },
+                )
             });
             this.update_in(cx, |this, window, cx| {
                 this.set_loaded(source, loaded, window, cx)
@@ -292,6 +320,7 @@ impl FileDiffPane {
             Loaded::Message(message) => Ok(Content::Message(message)),
             Loaded::Image => self.image_content(&source, cx),
             Loaded::File(buffer) => self.file_content(buffer, window, cx),
+            Loaded::Conflict(buffer) => self.conflict_content(buffer, window, cx),
             Loaded::Diff {
                 display_buffer,
                 working_copy,
@@ -330,6 +359,36 @@ impl FileDiffPane {
     ) -> Result<Content> {
         let editor = cx.new(|cx| read_only_editor(buffer.clone(), None, window, cx));
         Ok(Content::File { editor, buffer })
+    }
+
+    fn conflict_content(
+        &self,
+        buffer: Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Content> {
+        let project = self
+            .git
+            .workspace
+            .read_with(cx, |workspace, _| workspace.project().clone())?;
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::for_buffer(buffer.clone(), Some(project), window, cx);
+            editor.set_should_serialize(false, cx);
+            editor.set_show_bookmarks(false, cx);
+            editor.set_show_breakpoints(false, cx);
+            editor
+        });
+        let edits = Rc::new(Edits::default());
+        edits.has_foreign.set(true);
+        let subscription = cx.subscribe(&buffer, move |this, buffer, event, cx| {
+            if matches!(event, BufferEvent::Edited { .. }) {
+                this.save_soon(buffer, edits.clone(), cx);
+            }
+        });
+        Ok(Content::Conflict {
+            editor,
+            _subscription: subscription,
+        })
     }
 
     fn diff_content(
@@ -428,10 +487,13 @@ impl FileDiffPane {
         {
             return;
         }
-        let Some(buffer) = shown.working_copy.clone() else {
-            return;
-        };
-        let edits = shown.edits.clone();
+        if let Some(buffer) = shown.working_copy.clone() {
+            self.save_soon(buffer, shown.edits.clone(), cx);
+        }
+    }
+
+    /// Saves a file unless it is edited again shortly.
+    fn save_soon(&self, buffer: Entity<Buffer>, edits: Rc<Edits>, cx: &mut Context<Self>) {
         let edit = edits.claim();
         let was_deleted = is_deleted(&buffer, cx);
         let workspace = self.git.workspace.clone();
@@ -529,8 +591,26 @@ impl FileDiffPane {
     /// The editor with the content, if it is text.
     fn text_editor(&self, cx: &App) -> Option<Entity<Editor>> {
         match &self.content {
-            Content::File { editor, .. } => Some(editor.clone()),
+            Content::File { editor, .. } | Content::Conflict { editor, .. } => Some(editor.clone()),
             _ => self.rhs_editor(cx),
+        }
+    }
+
+    fn shrink_editors(&self, cx: &mut Context<Self>) {
+        let editors = match (&self.content, &self.diff_editor) {
+            (Content::File { editor, .. } | Content::Conflict { editor, .. }, _) => {
+                vec![editor.clone()]
+            }
+            (Content::Diff(_), Some(editor)) => {
+                let editor = editor.read(cx);
+                let mut editors = vec![editor.rhs_editor().clone()];
+                editors.extend(editor.lhs_editor().cloned());
+                editors
+            }
+            _ => Vec::new(),
+        };
+        for editor in editors {
+            shrink_code(&editor, cx);
         }
     }
 
@@ -547,7 +627,11 @@ impl FileDiffPane {
     }
 
     fn go_to_change(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = self.rhs_editor(cx) {
+        if let Content::Conflict { editor, .. } = &self.content {
+            editor.update(cx, |editor, cx| {
+                go_to_conflict(editor, direction == Direction::Next, window, cx)
+            });
+        } else if let Some(editor) = self.rhs_editor(cx) {
             editor.update(cx, |editor, cx| go_to_hunk(editor, direction, window, cx));
         }
     }
@@ -590,7 +674,7 @@ impl FileDiffPane {
             language_settings::SoftWrap::None
         };
         match (&self.content, &self.diff_editor) {
-            (Content::File { editor, .. }, _) => {
+            (Content::File { editor, .. } | Content::Conflict { editor, .. }, _) => {
                 editor.update(cx, |editor, cx| editor.set_soft_wrap_mode(mode, cx))
             }
             (Content::Diff(_), Some(editor)) => editor.update(cx, |editor, cx| {
@@ -628,7 +712,47 @@ impl FileDiffPane {
             FileDiffSource::Staged { path } => {
                 self.open_working_copy_diff(path, DiffBase::Staged, window, cx)
             }
+            FileDiffSource::Rename { file } => {
+                self.open_working_copy_file(file.path.clone(), window, cx)
+            }
+            FileDiffSource::Conflict { path } => self.open_working_copy_file(path, window, cx),
         }
+    }
+
+    fn mark_as_resolved(&mut self, cx: &mut Context<Self>) {
+        let Some(FileDiffSource::Conflict { path }) = self.shown.clone() else {
+            return;
+        };
+        let Some(repository) = self.git.repository.upgrade() else {
+            return;
+        };
+        let stage = repository.update(cx, |repository, cx| {
+            repository.stage_entries(vec![path], cx)
+        });
+        let git = self.git.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(error) = stage.await {
+                cx.update(|cx| git.show_error("add", error, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn open_working_copy_file(&self, path: RepoPath, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.git.repository.upgrade() else {
+            return;
+        };
+        let Some(path) = repository.read(cx).repo_path_to_project_path(&path, cx) else {
+            return;
+        };
+        self.git
+            .workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path(path, None, true, window, cx)
+                    .detach_and_log_err(cx);
+            })
+            .log_err();
     }
 
     fn open_file_in_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -673,6 +797,8 @@ impl FileDiffPane {
     fn render_header(&self, source: &FileDiffSource, cx: &mut Context<Self>) -> impl IntoElement {
         let path = source.path();
         let has_changes = self.has_changes(cx);
+        let has_conflicts = matches!(&self.content, Content::Conflict { editor, .. }
+            if !conflict_rows(editor.read(cx), cx).is_empty());
         let is_text = self.text_editor(cx).is_some();
         let icon = FileIcons::get_icon(path.as_std_path(), cx)
             .map(Icon::from)
@@ -694,8 +820,12 @@ impl FileDiffPane {
             .child(
                 IconButton::new("previous-change", IconName::ChevronUp)
                     .icon_size(IconSize::Small)
-                    .disabled(!has_changes)
-                    .tooltip(Tooltip::text("Previous Change"))
+                    .disabled(!has_changes && !has_conflicts)
+                    .tooltip(Tooltip::text(if has_conflicts {
+                        "Previous Conflict"
+                    } else {
+                        "Previous Change"
+                    }))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.go_to_change(Direction::Prev, window, cx)
                     })),
@@ -703,8 +833,12 @@ impl FileDiffPane {
             .child(
                 IconButton::new("next-change", IconName::ChevronDown)
                     .icon_size(IconSize::Small)
-                    .disabled(!has_changes)
-                    .tooltip(Tooltip::text("Next Change"))
+                    .disabled(!has_changes && !has_conflicts)
+                    .tooltip(Tooltip::text(if has_conflicts {
+                        "Next Conflict"
+                    } else {
+                        "Next Change"
+                    }))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.go_to_change(Direction::Next, window, cx)
                     })),
@@ -724,6 +858,18 @@ impl FileDiffPane {
                             .truncate_start(),
                     )
                     .tooltip(Tooltip::text(path)),
+            )
+            .when(
+                matches!(self.content, Content::Conflict { .. }) && !has_conflicts,
+                |this| {
+                    this.child(
+                        Button::new("mark-as-resolved", "Mark as Resolved")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .tooltip(Tooltip::text("Stage the file as it is now"))
+                            .on_click(cx.listener(|this, _, _, cx| this.mark_as_resolved(cx))),
+                    )
+                },
             )
             .when(is_text, |this| {
                 this.child(
@@ -763,7 +909,9 @@ impl FileDiffPane {
                 None => gpui::Empty.into_any_element(),
             },
             Content::Diff(_) => render_message(self.empty_message(source, cx).into()),
-            Content::File { editor, .. } => editor.clone().into_any_element(),
+            Content::File { editor, .. } | Content::Conflict { editor, .. } => {
+                editor.clone().into_any_element()
+            }
             Content::Image(view) => view.clone().into_any_element(),
             Content::Message(message) => render_message(message.clone()),
         }
@@ -831,6 +979,44 @@ fn render_message(message: SharedString) -> AnyElement {
         .into_any_element()
 }
 
+/// Makes the code in an editor one pixel smaller than in tabs, as it is only a part of a view.
+fn shrink_code(editor: &Entity<Editor>, cx: &mut App) {
+    let font_size = ThemeSettings::get_global(cx).buffer_font_size(cx) - px(1.);
+    let refinement = TextStyleRefinement {
+        font_size: Some(font_size.into()),
+        ..Default::default()
+    };
+    editor.update(cx, |editor, _| editor.set_text_style_refinement(refinement));
+}
+
+/// Puts the cursor on the next or previous conflict, and starts over at the end.
+fn go_to_conflict(
+    editor: &mut Editor,
+    goes_down: bool,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let snapshot = editor.snapshot(window, cx);
+    let row = editor
+        .selections
+        .newest::<Point>(&snapshot.display_snapshot)
+        .head()
+        .row;
+    let rows = conflict_rows(editor, cx);
+    let target = if goes_down {
+        rows.iter().find(|start| **start > row).or(rows.first())
+    } else {
+        rows.iter().rfind(|start| **start < row).or(rows.last())
+    };
+    if let Some(target) = target {
+        let point = Point::new(*target, 0);
+        let effects = SelectionEffects::scroll(Autoscroll::center());
+        editor.change_selections(effects, window, cx, |selections| {
+            selections.select_ranges([point..point])
+        });
+    }
+}
+
 fn read_only_editor(
     buffer: Entity<Buffer>,
     project: Option<Entity<Project>>,
@@ -881,6 +1067,11 @@ async fn load(
     if is_image_path(source.path()) {
         return Ok(Loaded::Image);
     }
+    if is_folder(source, git, cx).await? {
+        return Ok(Loaded::Message(
+            "This submodule has another commit checked out than the one that is recorded".into(),
+        ));
+    }
     match source {
         FileDiffSource::Commit { commit, file } => load_commit_file(*commit, file, git, cx).await,
         FileDiffSource::FileAt { commit, path } => load_file_at(*commit, path, git, cx).await,
@@ -896,6 +1087,19 @@ async fn load(
                 working_copy: Some(buffer),
                 diff,
             })
+        }
+        FileDiffSource::Rename { file } => {
+            let head = git.repository.read_with(cx, |repository, _| {
+                repository
+                    .head_commit
+                    .as_ref()
+                    .and_then(|commit| commit.sha.parse::<Oid>().ok())
+            })?;
+            load_commit_file(head.context("there is no commit yet")?, file, git, cx).await
+        }
+        FileDiffSource::Conflict { path } => {
+            let (_, buffer) = open_working_copy(path, git, cx).await?;
+            Ok(Loaded::Conflict(buffer))
         }
         FileDiffSource::Staged { path } => {
             let (project, buffer) = open_working_copy(path, git, cx).await?;
@@ -914,6 +1118,24 @@ async fn load(
 }
 
 /// Opens the file on disk. If it was deleted there, its buffer is empty.
+/// Whether the working copy has a folder there. Only submodules are listed like that.
+async fn is_folder(
+    source: &FileDiffSource,
+    git: &GitContext,
+    cx: &mut AsyncWindowContext,
+) -> Result<bool> {
+    let (FileDiffSource::Unstaged { path } | FileDiffSource::Staged { path }) = source else {
+        return Ok(false);
+    };
+    let fs = git.workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().clone()
+    })?;
+    let path = git
+        .repository
+        .read_with(cx, |repository, _| repository.repo_path_to_abs_path(path))?;
+    Ok(fs.is_dir(&path).await)
+}
+
 async fn open_working_copy(
     path: &RepoPath,
     git: &GitContext,
@@ -1018,7 +1240,11 @@ impl Focusable for FileDiffPane {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self.text_editor(cx) {
             Some(editor)
-                if self.has_changes(cx) || matches!(self.content, Content::File { .. }) =>
+                if self.has_changes(cx)
+                    || matches!(
+                        self.content,
+                        Content::File { .. } | Content::Conflict { .. }
+                    ) =>
             {
                 editor.focus_handle(cx)
             }
@@ -1029,6 +1255,7 @@ impl Focusable for FileDiffPane {
 
 impl Render for FileDiffPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.shrink_editors(cx);
         let source = self.shown.clone();
         v_flex()
             .key_context("GitFileDiff")

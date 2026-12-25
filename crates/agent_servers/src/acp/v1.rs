@@ -6,8 +6,8 @@ use super::{
     ForegroundWork, ReadOnlyConfigOptions, UnsupportedVersion, apply_subagent_update,
     drain_foreground_queue, enqueue_notification, enqueue_request, first_class_terminal_auth_task,
     handle_elicitation, handle_v2_complete_elicitation, map_acp_error,
-    mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
-    terminal_auth_task_id, transport, work_dirs_from_session_info,
+    mcp_configurations_for_project, protocol_log::keep_run, respond_err, respond_result, runtime,
+    session_thread, terminal_auth_task_id, transport, work_dirs_from_session_info,
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
@@ -504,7 +504,9 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
                 .boolean(acp::BooleanConfigOptionCapabilities::new()),
         )
         .compaction(acp::CompactionCapabilities::new())
-        .notices(acp::NoticeCapabilities::new());
+        .notices(acp::NoticeCapabilities::new())
+        .cursors(acp::SessionCursorsCapabilities::new())
+        .rewind(acp::SessionRewindCapabilities::new());
 
     acp::ClientCapabilities::new()
         .fs(acp::FileSystemCapabilities::new()
@@ -554,6 +556,15 @@ impl AcpConnection {
             stderr,
             debug_log,
         } = transport::spawn_stdio(&project, command, cx)?;
+        cx.update(|cx| {
+            keep_run(
+                agent_id.clone(),
+                &original_command,
+                &project,
+                debug_log.clone(),
+                cx,
+            )
+        });
         let mut child = transport::OwnedChild(child);
         let sessions = Rc::new(RefCell::new(HashMap::default()));
 
@@ -795,6 +806,11 @@ impl AcpConnection {
     ) -> Result<SessionDirectories> {
         let supports_additional_directories = self.supports_session_additional_directories();
         session_directories_from_work_dirs(work_dirs, supports_additional_directories)
+    }
+
+    /// Whether the agent can reach MCP servers by URL. It does not get them otherwise.
+    pub fn supports_http_mcp_servers(&self) -> bool {
+        self.agent_capabilities.mcp_capabilities.http
     }
 
     fn mcp_servers_for_project(&self, project: &Entity<Project>, cx: &App) -> Vec<acp::McpServer> {
@@ -1626,6 +1642,24 @@ impl AgentConnection for AcpConnection {
         })
     }
 
+    fn rewind_session(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cursor_id: acp_v2::CursorId,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let request = acp::RewindSessionRequest::new(
+            acp::SessionId::new(session_id.0.clone()),
+            acp::CursorId::new(cursor_id.0),
+        );
+        let connection = self.connection.clone();
+        cx.spawn(async move |_| {
+            let (_response_applied, applied) = futures::channel::oneshot::channel();
+            ordered_response(&connection, request, applied).await?;
+            Ok(())
+        })
+    }
+
     fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
         &self.auth_methods
     }
@@ -1858,6 +1892,10 @@ impl AgentConnection for AcpConnection {
         }) as _)
     }
 
+    fn supports_set_title(&self) -> bool {
+        self.agent_capabilities.session_capabilities.title.is_some()
+    }
+
     fn set_title(
         &self,
         session_id: &acp_v2::SessionId,
@@ -1963,7 +2001,7 @@ pub mod test_support {
 
     impl crate::AgentServer for FakeAcpAgentServer {
         fn logo(&self) -> ui::IconName {
-            ui::IconName::ZedAgent
+            ui::IconName::Sparkle
         }
 
         fn agent_id(&self) -> AgentId {
@@ -2166,6 +2204,10 @@ pub mod test_support {
             cx: &App,
         ) -> Option<Rc<dyn AgentSessionTruncate>> {
             self.inner.truncate(session_id, cx)
+        }
+
+        fn supports_set_title(&self) -> bool {
+            self.inner.supports_set_title()
         }
 
         fn set_title(
@@ -3173,7 +3215,7 @@ mod tests {
         let session = capabilities
             .get("session")
             .expect("session capabilities should be advertised");
-        for capability in ["compaction", "notices"] {
+        for capability in ["compaction", "notices", "cursors", "rewind"] {
             assert_eq!(
                 session.get(capability),
                 Some(&serde_json::json!({})),

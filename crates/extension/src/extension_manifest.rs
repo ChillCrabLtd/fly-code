@@ -3,11 +3,10 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::registry::ExtensionProvides;
 use anyhow::{Context as _, Result, anyhow, bail};
-use collections::{BTreeMap, BTreeSet, HashMap};
+use collections::{BTreeMap, BTreeSet};
 use fs::Fs;
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use language::{LanguageConfig, LanguageName};
 use lsp::LanguageServerName;
 use path::PathExt as _;
@@ -86,28 +85,10 @@ pub struct ExtensionManifest {
 }
 
 impl ExtensionManifest {
-    /// Returns the set of features provided by the extension.
-    pub fn provides(&self) -> BTreeSet<ExtensionProvides> {
-        let mut provides = BTreeSet::default();
-        if !self.languages.is_empty() {
-            provides.insert(ExtensionProvides::Languages);
-        }
-
-        if !self.grammars.is_empty() {
-            provides.insert(ExtensionProvides::Grammars);
-        }
-
-        if !self.language_servers.is_empty() {
-            provides.insert(ExtensionProvides::LanguageServers);
-        }
-
-        provides
-    }
-
     /// Returns whether the extension adds support for a language, which is the only kind of
     /// extension that Fly Code loads.
     pub fn provides_language_support(&self) -> bool {
-        !self.provides().is_empty()
+        !self.languages.is_empty() || !self.grammars.is_empty() || !self.language_servers.is_empty()
     }
 
     /// Fails if the extension in the given directory does not add support for a language.
@@ -202,7 +183,7 @@ pub struct LanguageServerManifestEntry {
     #[serde(default)]
     languages: Vec<LanguageName>,
     #[serde(default)]
-    pub language_ids: HashMap<LanguageName, String>,
+    pub language_ids: BTreeMap<LanguageName, String>,
     #[serde(default)]
     pub code_action_kinds: Option<Vec<lsp::CodeActionKind>>,
     /// Languages (from `languages`) for which this language server is not started
@@ -289,13 +270,15 @@ impl ExtensionManifest {
 
         let languages_dir = extension_path.join("languages");
         if fs.is_dir(&languages_dir).await {
-            let mut language_dir_entries = fs
+            let mut language_dirs = fs
                 .read_dir(&languages_dir)
                 .await
-                .context("listing languages directory")?;
+                .context("listing languages directory")?
+                .try_collect::<Vec<_>>()
+                .await?;
+            language_dirs.sort();
 
-            while let Some(language_dir) = language_dir_entries.next().await {
-                let language_dir = language_dir?;
+            for language_dir in language_dirs {
                 let config_path = language_dir.join(LanguageConfig::FILE_NAME);
                 if fs.is_file(config_path.as_path()).await {
                     let relative_language_dir = language_dir
@@ -430,10 +413,7 @@ mod tests {
         "#})
         .expect("manifest should parse");
 
-        assert_eq!(
-            manifest.provides(),
-            BTreeSet::from_iter([ExtensionProvides::Languages])
-        );
+        assert!(manifest.provides_language_support());
     }
 
     #[gpui::test]

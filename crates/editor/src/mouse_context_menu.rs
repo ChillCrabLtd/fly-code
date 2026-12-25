@@ -1,11 +1,12 @@
 use crate::{
-    Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
-    EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
-    GoToTypeDefinition, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
-    SelectionEffects, SelectionExt, ToDisplayPoint, ToggleCodeActions,
+    Copy, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor, EvaluateSelectedText,
+    FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation, GoToTypeDefinition,
+    Paste, Rename, RevealInFileManager, RunToCursor, SelectMode, SelectionEffects, SelectionExt,
+    ToDisplayPoint, ToggleCodeActions,
     actions::{Format, FormatSelections},
     selections_collection::SelectionsCollection,
 };
+use flycode_actions::agent_panel::AddToAgent;
 use flycode_actions::preview::{
     markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
 };
@@ -254,19 +255,12 @@ pub fn deploy_context_menu(
                     "Find All References",
                     Box::new(FindAllReferences::default()),
                 )
-                .action(
-                    "Show Incoming Calls",
-                    Box::new(flycode_actions::ShowIncomingCalls),
-                )
-                .action(
-                    "Show Outgoing Calls",
-                    Box::new(flycode_actions::ShowOutgoingCalls),
-                )
+                .action("Show Callers", Box::new(flycode_actions::ShowIncomingCalls))
                 .separator()
                 .action("Rename Symbol", Box::new(Rename))
-                .action("Format Buffer", Box::new(Format))
+                .action("Format File", Box::new(Format))
                 .when(format_selections, |cx| {
-                    cx.action("Format Selections", Box::new(FormatSelections))
+                    cx.action("Format Selection", Box::new(FormatSelections))
                 })
                 .action(
                     "Show Code Actions",
@@ -275,10 +269,10 @@ pub fn deploy_context_menu(
                         quick_launch: false,
                     }),
                 )
+                .action("Add to Agent", Box::new(AddToAgent))
                 .separator()
                 .action("Cut", Box::new(Cut))
                 .action("Copy", Box::new(Copy))
-                .action("Copy and Trim", Box::new(CopyAndTrim))
                 .action("Paste", Box::new(Paste))
                 .when(has_git_repo && has_selections, |builder| {
                     builder
@@ -306,16 +300,12 @@ pub fn deploy_context_menu(
                     "Open in Terminal",
                     Box::new(OpenInTerminal),
                 )
-                .action_disabled_when(
-                    !has_git_remote,
-                    "Copy Permalink to Line",
-                    Box::new(CopyPermalinkToLine),
-                )
-                .action_disabled_when(
-                    !has_git_repo,
-                    "View File History",
-                    Box::new(git::FileHistory),
-                );
+                .when(has_git_remote, |builder| {
+                    builder.action("Copy Permalink to Line", Box::new(CopyPermalinkToLine))
+                })
+                .when(has_git_repo, |builder| {
+                    builder.action("View File History", Box::new(git::FileHistory))
+                });
             match focus {
                 Some(focus) => builder.context(focus),
                 None => builder,

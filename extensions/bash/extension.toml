@@ -1,10 +1,10 @@
 id = "bash"
 name = "Shell Script"
-description = "Shell script (bash, sh, zsh) and .env support for Fly Code, with bash-language-server."
+description = "Shell scripts and .env files, with bash-language-server."
 version = "0.1.0"
 schema_version = 1
 authors = ["Fly Code contributors"]
-repository = "https://github.com/fly-code/fly-code"
+repository = "https://github.com/ChillCrabLtd/fly-code"
 
 [language_servers.bash-language-server]
 name = "bash-language-server"

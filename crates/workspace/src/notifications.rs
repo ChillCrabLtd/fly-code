@@ -823,6 +823,7 @@ impl Render for LanguageServerPrompt {
             .child(
                 v_flex()
                     .p_3()
+                    .gap_2()
                     .overflow_hidden()
                     .child(
                         h_flex()
@@ -892,20 +893,29 @@ impl Render for LanguageServerPrompt {
                                 }
                             }),
                     )
-                    .children(request.actions.iter().enumerate().map(|(ix, action)| {
-                        let this_handle = cx.entity();
-                        Button::new(ix, action.title.clone())
-                            .size(ButtonSize::Large)
-                            .on_click(move |_, window, cx| {
-                                let this_handle = this_handle.clone();
-                                window
-                                    .spawn(cx, async move |cx| {
-                                        LanguageServerPrompt::select_option(this_handle, ix, cx)
-                                            .await
+                    .when(!request.actions.is_empty(), |this| {
+                        this.child(h_flex().flex_wrap().gap_1().children(
+                            request.actions.iter().enumerate().map(|(ix, action)| {
+                                let this_handle = cx.entity();
+                                Button::new(ix, action.title.clone())
+                                    .style(ButtonStyle::Outlined)
+                                    .label_size(LabelSize::Small)
+                                    .on_click(move |_, window, cx| {
+                                        let this_handle = this_handle.clone();
+                                        window
+                                            .spawn(cx, async move |cx| {
+                                                LanguageServerPrompt::select_option(
+                                                    this_handle,
+                                                    ix,
+                                                    cx,
+                                                )
+                                                .await
+                                            })
+                                            .detach()
                                     })
-                                    .detach()
-                            })
-                    })),
+                            }),
+                        ))
+                    }),
             )
     }
 }
@@ -1425,23 +1435,19 @@ pub mod simple_message_notification {
                         label,
                         icon,
                         tooltip: _,
-                        handler,
-                    } = primary_action;
+                        handler: ErrorActionHandler::Action(action),
+                    } = primary_action
+                    else {
+                        return this;
+                    };
 
                     this.primary_message(label)
                         .when_some(icon, |this, icon| match icon.position {
                             IconPosition::Start => this.primary_icon(icon.name),
                             IconPosition::End => this.primary_end_icon(icon.name),
                         })
-                        .map(|this| match handler {
-                            ErrorActionHandler::Action(action) => {
-                                this.primary_on_click(move |window, cx| {
-                                    window.dispatch_action(action.boxed_clone(), cx);
-                                })
-                            }
-                            ErrorActionHandler::Dismiss => {
-                                this.primary_on_click(move |_, cx| cx.emit(DismissEvent))
-                            }
+                        .primary_on_click(move |window, cx| {
+                            window.dispatch_action(action.boxed_clone(), cx);
                         })
                 })
                 .when_some(secondary_action, |this, action| {
@@ -1449,23 +1455,19 @@ pub mod simple_message_notification {
                         label,
                         icon,
                         tooltip: _,
-                        handler,
-                    } = action;
+                        handler: ErrorActionHandler::Action(action),
+                    } = action
+                    else {
+                        return this;
+                    };
 
                     this.secondary_message(label)
                         .when_some(icon, |this, icon| match icon.position {
                             IconPosition::Start => this.secondary_icon(icon.name),
                             IconPosition::End => this.secondary_end_icon(icon.name),
                         })
-                        .map(|this| match handler {
-                            ErrorActionHandler::Action(handler) => {
-                                this.secondary_on_click(move |window, cx| {
-                                    window.dispatch_action(handler.boxed_clone(), cx);
-                                })
-                            }
-                            ErrorActionHandler::Dismiss => {
-                                this.secondary_on_click(move |_, cx| cx.emit(DismissEvent))
-                            }
+                        .secondary_on_click(move |window, cx| {
+                            window.dispatch_action(action.boxed_clone(), cx);
                         })
                 })
                 .auto_dismiss(severity, cx)
@@ -1566,10 +1568,11 @@ pub mod simple_message_notification {
                 || self.more_info_message.is_some();
 
             let suffix = h_flex()
+                .flex_wrap()
                 .gap_1()
                 .children(self.primary_message.iter().map(|message| {
                     Button::new(("notification-primary", cx.entity_id()), message.clone())
-                        .when_some(self.button_style, |button, style| button.style(style))
+                        .style(self.button_style.unwrap_or(ButtonStyle::Outlined))
                         .label_size(LabelSize::Small)
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(on_click) = this.primary_on_click.as_ref() {
@@ -1812,7 +1815,7 @@ pub mod simple_message_notification {
             struct LanguageServerError;
             impl WorkspaceError for LanguageServerError {
                 fn primary_message(&self) -> SharedString {
-                    "Error: Prepare rename via rust-analyzer failed: No references found at position"
+                    "Prepare rename via rust-analyzer failed: No references found at position"
                         .into()
                 }
                 fn secondary_message(&self) -> Option<SharedString> {
@@ -2064,7 +2067,7 @@ where
             Ok(value) => Some(value),
             Err(err) => {
                 log::error!("Showing error notification in workspace: {err:?}");
-                workspace.show_error(format!("Error: {err}"), cx);
+                workspace.show_error(err.to_string(), cx);
                 None
             }
         }
@@ -2079,7 +2082,7 @@ where
             Ok(value) => Some(value),
             Err(err) => {
                 log::error!("{err:?}");
-                let message = format!("Error: {err}");
+                let message = err.to_string();
                 workspace
                     .update(cx, |workspace, cx| workspace.show_error(message, cx))
                     .ok();
@@ -2092,7 +2095,7 @@ where
         match self {
             Ok(value) => Some(value),
             Err(err) => {
-                let message = format!("Error: {err}");
+                let message = err.to_string();
                 log::error!("Showing error notification in app: {message}");
                 show_app_notification(workspace_error_notification_id(), cx, {
                     move |cx| {

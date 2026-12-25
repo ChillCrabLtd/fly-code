@@ -1,7 +1,7 @@
 use crate::{
     Event, ExtensionIndex, ExtensionIndexEntry, ExtensionIndexLanguageEntry, ExtensionManifest,
-    ExtensionStore, GrammarManifestEntry, MAX_REMOTE_SYNC_ATTEMPTS, MAX_REMOTE_SYNC_RETRY_DELAY,
-    RELOAD_DEBOUNCE_DURATION, REMOTE_SYNC_TIMEOUT, SchemaVersion,
+    ExtensionSource, ExtensionStore, GrammarManifestEntry, MAX_REMOTE_SYNC_ATTEMPTS,
+    MAX_REMOTE_SYNC_RETRY_DELAY, RELOAD_DEBOUNCE_DURATION, REMOTE_SYNC_TIMEOUT, SchemaVersion,
     headless_host::{
         ExtensionVersion, HeadlessExtensionStore, LoadedExtension, STALE_UPLOAD_TTL,
         hash_directory_contents, remove_stale_uploads,
@@ -106,6 +106,7 @@ fn remote_sync_entry(id: &str, manifest_body: &str) -> ExtensionIndexEntry {
     ExtensionIndexEntry {
         manifest: Arc::new(toml::from_str(&manifest).unwrap()),
         dev: false,
+        source: ExtensionSource::Unknown,
     }
 }
 
@@ -373,6 +374,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         capabilities: Vec::new(),
                     }),
                     dev: false,
+                    source: ExtensionSource::Unknown,
                 },
             ),
             (
@@ -393,6 +395,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         capabilities: Vec::new(),
                     }),
                     dev: false,
+                    source: ExtensionSource::Unknown,
                 },
             ),
         ]
@@ -525,6 +528,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 capabilities: Vec::new(),
             }),
             dev: false,
+            source: ExtensionSource::Unknown,
         },
     );
 

@@ -141,8 +141,7 @@ use gpui::{
 use markdown::{Markdown, MarkdownElement};
 use project::Project;
 use project::{ProjectPath, WorktreeId};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{collections::VecDeque, sync::Arc};
+use std::collections::VecDeque;
 use ui::{App, TextSize};
 use util::{paths::PathStyle, rel_path::RelPath};
 use workspace::{
@@ -331,17 +330,13 @@ struct Inner {
     cursor: usize,
     /// Maximum number of operations to keep on the undo history.
     limit: usize,
-    can_undo: Arc<AtomicBool>,
-    can_redo: Arc<AtomicBool>,
     rx: mpsc::Receiver<UndoMessage>,
 }
 
-/// pls arc this
+/// Passes file operations to the task that can undo and redo them.
 #[derive(Clone)]
 pub struct UndoManager {
     tx: mpsc::Sender<UndoMessage>,
-    can_undo: Arc<AtomicBool>,
-    can_redo: Arc<AtomicBool>,
 }
 
 impl UndoManager {
@@ -353,11 +348,7 @@ impl UndoManager {
         let (tx, rx) = mpsc::channel(1024);
         let inner = Inner::new(workspace, panel, rx);
 
-        let this = Self {
-            tx,
-            can_undo: Arc::clone(&inner.can_undo),
-            can_redo: Arc::clone(&inner.can_redo),
-        };
+        let this = Self { tx };
 
         cx.spawn(async move |cx| inner.manage_undo_and_redo(cx.clone()).await)
             .detach();
@@ -379,16 +370,6 @@ impl UndoManager {
         self.tx
             .try_send(UndoMessage::Changed(changes.into_iter().collect()))
             .context("Undo and redo task can not keep up")
-    }
-    /// just for the UI, an undo may still fail if there are concurrent file
-    /// operations happening.
-    pub fn can_undo(&self) -> bool {
-        self.can_undo.load(Ordering::Relaxed)
-    }
-    /// just for the UI, an undo may still fail if there are concurrent file
-    /// operations happening.
-    pub fn can_redo(&self) -> bool {
-        self.can_redo.load(Ordering::Relaxed)
     }
 }
 
@@ -467,9 +448,6 @@ impl Inner {
                     &mut cx,
                 );
             }
-
-            self.can_undo.store(self.can_undo(), Ordering::Relaxed);
-            self.can_redo.store(self.can_redo(), Ordering::Relaxed);
         }
     }
 
@@ -493,8 +471,6 @@ impl Inner {
             history: VecDeque::new(),
             cursor: 0usize,
             limit,
-            can_undo: Arc::new(AtomicBool::new(false)),
-            can_redo: Arc::new(AtomicBool::new(false)),
             rx,
         }
     }

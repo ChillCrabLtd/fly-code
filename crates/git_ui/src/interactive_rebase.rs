@@ -1,13 +1,13 @@
 //! Lets the user reorder, combine, reword and drop the commits at the end of a branch.
 
-use crate::git_operations::{GitContext, operation_name, success_message};
+use crate::git_operations::{GitContext, list_names, operation_name, success_message};
 use anyhow::{Context as _, Result};
 use editor::{Editor, EditorEvent, actions::Newline};
 use git::operation::{GitOperation, RebaseAction, RebaseCommit, RebaseStep};
 use gpui::{
     App, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
-    Window, uniform_list,
+    KeyDownEvent, PromptLevel, ScrollStrategy, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window, uniform_list,
 };
 use menu::{Cancel, Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use std::ops::Range;
@@ -57,6 +57,7 @@ impl InteractiveRebaseModal {
         let message_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(3, 8, window, cx);
             editor.set_placeholder_text("Commit message", window, cx);
+            editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
             editor.set_show_gutter(false, cx);
             editor
         });
@@ -260,6 +261,49 @@ impl InteractiveRebaseModal {
             .collect()
     }
 
+    /// Starts the rebase. If it drops commits, the user is asked first.
+    fn confirm_drops(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let dropped = self
+            .rows
+            .iter()
+            .filter(|row| row.action == RebaseAction::Drop)
+            .map(|row| format!("“{}”", row.commit.subject()))
+            .collect::<Vec<_>>();
+        if dropped.is_empty() {
+            self.start(event, window, cx);
+            return;
+        }
+        let (question, detail) = match dropped.as_slice() {
+            [subject] => (
+                format!("Drop the commit {subject}?"),
+                "Its changes are removed from the branch.".to_string(),
+            ),
+            _ => (
+                format!("Drop {} commits?", dropped.len()),
+                format!(
+                    "The changes of these commits are removed from the branch: {}.",
+                    list_names(&dropped)
+                ),
+            ),
+        };
+        let response = window.prompt(
+            PromptLevel::Warning,
+            &question,
+            Some(&detail),
+            &["Drop and Rebase", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if response.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| {
+                    this.start(&ClickEvent::default(), window, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn start(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_running || self.problem().is_some() {
             return;
@@ -383,6 +427,7 @@ impl InteractiveRebaseModal {
                         })
                         .child(
                             Label::new(subject)
+                                .size(LabelSize::Small)
                                 .color(text_color)
                                 .truncate()
                                 .flex_1()
@@ -502,9 +547,11 @@ impl Render for InteractiveRebaseModal {
             )
             .when(self.is_loading, |this| {
                 this.child(
-                    div()
-                        .p_3()
-                        .child(Label::new("Loading commits…").color(Color::Muted)),
+                    div().p_3().child(
+                        Label::new("Loading commits…")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
                 )
             })
             .when(!self.rows.is_empty(), |this| {
@@ -516,31 +563,35 @@ impl Render for InteractiveRebaseModal {
                         cx.processor(Self::render_rows),
                     )
                     .track_scroll(&self.scroll_handle)
-                    .h(rems(1.9 * visible_rows as f32))
+                    .h(rems(1.9 * visible_rows as f32 + 0.5))
                     .py_1(),
                 )
-                .when(has_message, |this| {
-                    this.child(
-                        v_flex()
-                            .p_3()
-                            .gap_1()
-                            .border_t_1()
-                            .border_color(colors.border_variant)
-                            .child(
-                                Label::new("Message of the Selected Commit")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                div()
-                                    .p_2()
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .rounded_md()
-                                    .bg(colors.editor_background)
-                                    .child(self.message_editor.clone()),
-                            ),
-                    )
+                .child({
+                    let action = self.rows.get(self.selected).map(|row| row.action);
+                    let label = match action {
+                        Some(RebaseAction::Drop) => "The Selected Commit Is Dropped",
+                        _ if !has_message => "The Message of the Selected Commit Is Not Used",
+                        _ => "Message of the Selected Commit",
+                    };
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(colors.border_variant)
+                        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                        .child(
+                            div()
+                                .p_2()
+                                .border_1()
+                                .border_color(colors.border)
+                                .rounded_md()
+                                .bg(colors.editor_background)
+                                .child(
+                                    div()
+                                        .when(!has_message, |this| this.invisible())
+                                        .child(self.message_editor.clone()),
+                                ),
+                        )
                 })
             })
             .children(self.error.clone().or(problem).map(|message| {
@@ -557,23 +608,28 @@ impl Render for InteractiveRebaseModal {
                     .gap_2()
                     .border_t_1()
                     .border_color(colors.border_variant)
-                    .child(
-                        Label::new("P, E, S, F, D set the action. R edits the message.")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
+                    .when(!self.rows.is_empty(), |this| {
+                        this.child(
+                            Label::new("P, E, S, F, D set the action. R edits the message.")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                    })
                     .child(div().flex_1())
-                    .child(Button::new("cancel-rebase", "Cancel").on_click(cx.listener(
-                        |_, _, _, cx| {
-                            cx.emit(DismissEvent);
-                        },
-                    )))
+                    .child(
+                        Button::new("cancel-rebase", "Cancel")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(DismissEvent);
+                            })),
+                    )
                     .child(
                         Button::new("start-rebase", "Start Rebase")
+                            .label_size(LabelSize::Small)
                             .style(ButtonStyle::Filled)
                             .loading(self.is_running)
                             .disabled(self.rows.is_empty() || has_problem || self.is_running)
-                            .on_click(cx.listener(Self::start)),
+                            .on_click(cx.listener(Self::confirm_drops)),
                     ),
             )
     }

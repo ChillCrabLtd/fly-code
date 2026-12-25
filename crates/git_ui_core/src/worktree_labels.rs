@@ -27,10 +27,14 @@ impl WorkspaceMenuWorktreeLabel {
             .when_some(self.icon, |this, icon| {
                 this.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
             })
-            .child(Label::new(self.primary_name.clone()).truncate())
+            .child(
+                Label::new(self.primary_name.clone())
+                    .size(LabelSize::Small)
+                    .truncate(),
+            )
             .when_some(self.secondary_name.clone(), |this, secondary_name| {
-                this.child(Label::new("/").alpha(0.5))
-                    .child(Label::new(secondary_name).truncate())
+                this.child(Label::new("/").size(LabelSize::Small).alpha(0.5))
+                    .child(Label::new(secondary_name).size(LabelSize::Small).truncate())
             })
     }
 }

@@ -498,6 +498,10 @@ pub(crate) async fn run(
         );
     }
 
+    ensure!(
+        git.is_trusted() || !matches!(operation, GitOperation::UpdateSubmodules { .. }),
+        "submodules can run programs of the project, so trust the project first"
+    );
     if let GitOperation::Flow(operation) = &operation {
         return flow::run(git, git_dir, operation, env).await;
     }

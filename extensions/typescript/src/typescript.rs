@@ -26,7 +26,11 @@ impl TypeScriptExtension {
             language_server_id,
             &zed::LanguageServerInstallationStatus::CheckingForUpdate,
         );
-        let version = zed::npm_package_latest_version(PACKAGE_NAME)?;
+        let version = match zed::npm_package_latest_version(PACKAGE_NAME) {
+            Ok(version) => version,
+            Err(_) if server_exists => return Ok(SERVER_PATH.to_string()),
+            Err(error) => return Err(error),
+        };
 
         if !server_exists
             || zed::npm_package_installed_version(PACKAGE_NAME)?.as_ref() != Some(&version)

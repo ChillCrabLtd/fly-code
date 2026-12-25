@@ -69,7 +69,7 @@ use crate::alacritty::{
     full_content_range, history_size, last_non_empty_lines, make_content, new_term, open_pty,
     palette_color, pty_options, pty_term_config, renderable_cells, resize, screen_lines,
     scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
-    set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
+    set_selection as set_term_selection, shrink_to_used, spawn_event_loop, text_before_cursor,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
     update_selection_to_vi_cursor, update_vi_cursor_for_scroll, used_lines, vi_goto_point,
     vi_motion,
@@ -1064,6 +1064,7 @@ impl TerminalBuilder {
             path_style,
             cwd_history: Vec::new(),
             pending_cwd_boundary: None,
+            entered_lines: VecDeque::new(),
             #[cfg(any(test, feature = "test-support"))]
             input_log: Vec::new(),
             #[cfg(test)]
@@ -1338,6 +1339,7 @@ impl TerminalBuilder {
                         .unwrap_or_default()
                 },
                 pending_cwd_boundary: None,
+                entered_lines: VecDeque::new(),
                 #[cfg(any(test, feature = "test-support"))]
                 input_log: Vec::new(),
                 #[cfg(test)]
@@ -1510,6 +1512,9 @@ pub struct Terminal {
     path_style: PathStyle,
     cwd_history: Vec<CwdHistoryEntry>,
     pending_cwd_boundary: Option<i32>,
+    /// The lines that were confirmed with Enter, up to the cursor and with the prompt. The newest
+    /// is last.
+    entered_lines: VecDeque<String>,
     #[cfg(any(test, feature = "test-support"))]
     input_log: Vec<Vec<u8>>,
     #[cfg(test)]
@@ -1572,6 +1577,13 @@ impl TaskStatus {
     }
 }
 
+/// How many confirmed lines are remembered to find the start of the last command.
+const MAX_ENTERED_LINES: usize = 20;
+/// How far back [`Terminal::last_output`] looks for the start of the last command.
+const MAX_OUTPUT_LINES: usize = 2000;
+/// How much [`Terminal::last_output`] returns if it cannot tell where the last command starts.
+const MAX_OUTPUT_LINES_WITHOUT_COMMAND: usize = 100;
+
 const FIND_HYPERLINK_THROTTLE_PX: Pixels = px(5.0);
 const FIND_HYPERLINK_THROTTLE: Duration = Duration::from_millis(100);
 
@@ -1613,7 +1625,11 @@ impl Terminal {
                 cx.emit(Event::BreadcrumbsChanged);
             }
             TerminalBackendEvent::ClipboardStore(data) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(data))
+                if self.task.is_none() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(data))
+                } else {
+                    log::info!("Not copying what the output of a command wants to have copied");
+                }
             }
             TerminalBackendEvent::ClipboardLoad(format) => self.write_to_pty(
                 match &cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -2241,6 +2257,15 @@ impl Terminal {
 
     fn write_input(&mut self, input: impl Into<Cow<'static, [u8]>>) {
         let input = input.into();
+        if input.contains(&b'\r') && !self.last_content.mode.contains(Modes::ALT_SCREEN) {
+            let line = text_before_cursor(&self.term.lock_unfair());
+            if !line.trim().is_empty() {
+                if self.entered_lines.len() == MAX_ENTERED_LINES {
+                    self.entered_lines.pop_front();
+                }
+                self.entered_lines.push_back(line.trim_end().to_string());
+            }
+        }
         if !self.is_remote_terminal && input.contains(&b'\r') {
             let term = self.term.lock_unfair();
             self.pending_cwd_boundary = Some(Self::scrollback_position(
@@ -2440,6 +2465,42 @@ impl Terminal {
     pub fn get_content(&self) -> String {
         let term = self.term.lock_unfair();
         content_text(&term)
+    }
+
+    /// The last command that printed something, with its output. If the start of it is unknown,
+    /// this is what the terminal shows last.
+    pub fn last_output(&self) -> String {
+        let (mut lines, prompt) = {
+            let term = self.term.lock_unfair();
+            (
+                last_non_empty_lines(&term, MAX_OUTPUT_LINES),
+                text_before_cursor(&term).trim_end().to_string(),
+            )
+        };
+        let shows_prompt = !prompt.is_empty()
+            && lines.last().is_some_and(|line| line.starts_with(&prompt))
+            && self
+                .entered_lines
+                .iter()
+                .any(|entered| entered.starts_with(&prompt));
+        if shows_prompt {
+            lines.pop();
+        }
+        let mut end = lines.len();
+        for entered in self.entered_lines.iter().rev() {
+            let Some(start) = lines[..end]
+                .iter()
+                .rposition(|line| line.starts_with(entered.as_str()))
+            else {
+                break;
+            };
+            if start + 1 < end {
+                return lines[start..end].join("\n");
+            }
+            end = start;
+        }
+        let start = lines.len().saturating_sub(MAX_OUTPUT_LINES_WITHOUT_COMMAND);
+        lines[start..].join("\n")
     }
 
     pub fn focus_in(&self) {

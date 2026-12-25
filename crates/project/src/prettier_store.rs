@@ -28,7 +28,8 @@ use util::{ResultExt, TryFutureExt, rel_path::RelPath};
 
 use crate::{
     File, PathChange, ProjectEntryId, Worktree, lsp_store::WorktreeId,
-    project_settings::ProjectSettings, worktree_store::WorktreeStore,
+    project_settings::ProjectSettings, trusted_worktrees::TrustedWorktrees,
+    worktree_store::WorktreeStore,
 };
 
 pub struct PrettierStore {
@@ -119,6 +120,10 @@ impl PrettierStore {
 
         match File::from_dyn(buffer_file).map(|file| (file.worktree_id(cx), file.abs_path(cx))) {
             Some((worktree_id, buffer_path)) => {
+                if !TrustedWorktrees::can_run_programs_in(&self.worktree_store, worktree_id, cx) {
+                    log::info!("Not using prettier for {buffer_path:?}, which is not trusted");
+                    return Task::ready(None);
+                }
                 let fs = Arc::clone(&self.fs);
                 let installed_prettiers = self.prettier_instances.keys().cloned().collect();
                 cx.spawn(async move |lsp_store, cx| {

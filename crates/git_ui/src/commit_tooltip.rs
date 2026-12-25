@@ -9,8 +9,8 @@ use git::{GitRemote, commit::ParsedCommitMessage};
 use git_ui_core::askpass_modal::AskPassModal;
 use git_ui_core::notifications::show_error_toast;
 use gpui::{
-    AbsoluteLength, App, Asset, Element, Entity, MouseButton, ParentElement, Pixels, Render,
-    ScrollHandle, StatefulInteractiveElement, Task, WeakEntity, Window, prelude::*,
+    AbsoluteLength, App, Asset, Element, Entity, FontWeight, Hsla, MouseButton, ParentElement,
+    Pixels, Render, ScrollHandle, StatefulInteractiveElement, Task, WeakEntity, Window, prelude::*,
 };
 use markdown::{Markdown, MarkdownElement};
 use notifications::status_toast::StatusToast;
@@ -83,6 +83,7 @@ pub struct CommitAvatar<'a> {
     sha: &'a SharedString,
     author_email: Option<SharedString>,
     remote: Option<&'a GitRemote>,
+    author_name: Option<SharedString>,
     size: Option<AbsoluteLength>,
 }
 
@@ -96,6 +97,7 @@ impl<'a> CommitAvatar<'a> {
             sha,
             author_email,
             remote,
+            author_name: None,
             size: None,
         }
     }
@@ -108,8 +110,15 @@ impl<'a> CommitAvatar<'a> {
                 .message
                 .as_ref()
                 .and_then(|details| details.remote.as_ref()),
+            author_name: Some(details.author_name.clone()),
             size: None,
         }
+    }
+
+    /// Shows the initials of the author if there is no picture.
+    pub fn author_name(mut self, name: SharedString) -> Self {
+        self.author_name = Some(name);
+        self
     }
 
     pub fn size(mut self, size: impl Into<AbsoluteLength>) -> Self {
@@ -126,20 +135,42 @@ impl<'a> CommitAvatar<'a> {
 
         match self.avatar(window, cx) {
             None => {
-                let container_size = self.size.map(|size| Self::rendered_size(size, window));
+                let size = self.size.unwrap_or_else(|| rems(1.).into());
+                let size = Self::rendered_size(size, window);
+                let name = self.author_name.as_deref().unwrap_or_default().trim();
+                let initials = initials(name, if size < px(22.) { 1 } else { 2 });
+                let person = self
+                    .author_email
+                    .as_deref()
+                    .filter(|email| !email.is_empty());
+                let color = author_color(person.unwrap_or(name), cx);
+                let background = cx.theme().colors().editor_background;
 
                 h_flex()
-                    .when_some(container_size, |this, size| this.size(size))
+                    .size(size)
+                    .flex_none()
                     .justify_center()
                     .rounded_full()
-                    .border(COMMIT_AVATAR_BORDER_WIDTH)
-                    .border_color(border_color)
-                    .bg(cx.theme().colors().element_disabled)
-                    .child(
-                        Icon::new(IconName::Person)
-                            .color(Color::Muted)
-                            .size(IconSize::XSmall),
-                    )
+                    .when(!initials.is_empty(), |this| {
+                        this.bg(background.blend(color.opacity(0.24))).child(
+                            div()
+                                .text_size(size * if size < px(22.) { 0.56 } else { 0.42 })
+                                .line_height(size)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(initials.clone()),
+                        )
+                    })
+                    .when(initials.is_empty(), |this| {
+                        this.border(COMMIT_AVATAR_BORDER_WIDTH)
+                            .border_color(border_color)
+                            .bg(cx.theme().colors().element_disabled)
+                            .child(
+                                Icon::new(IconName::Person)
+                                    .color(Color::Muted)
+                                    .size(IconSize::XSmall),
+                            )
+                    })
                     .into_any_element()
             }
             Some(avatar) => avatar
@@ -161,6 +192,31 @@ impl<'a> CommitAvatar<'a> {
         let url = window.use_asset::<CommitAvatarAsset>(&avatar_url, cx)??;
         Some(Avatar::new(url.to_string()))
     }
+}
+
+/// Returns the first letters of the first and the last name.
+fn initials(name: &str, max_count: usize) -> SharedString {
+    let mut letters = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().find(|letter| letter.is_alphanumeric()));
+    let first = letters.next();
+    let last = letters.next_back();
+    let initials = first.into_iter().chain(last).take(max_count);
+    initials
+        .flat_map(char::to_uppercase)
+        .collect::<String>()
+        .into()
+}
+
+/// Returns a color that is always the same for a person.
+fn author_color(person: &str, cx: &App) -> Hsla {
+    let hash = person
+        .to_lowercase()
+        .bytes()
+        .fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+    cx.theme().accents().color_for_index(hash >> 8)
 }
 
 #[derive(Clone, Debug)]
@@ -414,6 +470,7 @@ impl Render for CommitTooltip {
                                                     "pull-request-button",
                                                     format!("#{}", pr.number),
                                                 )
+                                                .label_size(LabelSize::Small)
                                                 .color(Color::Muted)
                                                 .start_icon(
                                                     Icon::new(IconName::PullRequest)
@@ -432,6 +489,7 @@ impl Render for CommitTooltip {
                                                 "commit-sha-button",
                                                 short_commit_id.clone(),
                                             )
+                                            .label_size(LabelSize::Small)
                                             .color(Color::Muted)
                                             .start_icon(
                                                 Icon::new(IconName::FileGit)

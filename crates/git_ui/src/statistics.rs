@@ -1,5 +1,6 @@
 //! Shows who has worked on the current branch, and when.
 
+use crate::commit_tooltip::CommitAvatar;
 use anyhow::Result;
 use collections::HashMap;
 use git::repository::Signature;
@@ -22,6 +23,8 @@ gpui::actions!(
 );
 
 const SHOWN_MONTHS: usize = 36;
+/// Keeps the bars of a short history from being too wide.
+const MAX_MONTH_WIDTH: Pixels = px(48.);
 
 struct Author {
     name: SharedString,
@@ -148,13 +151,14 @@ impl StatisticsModal {
             .unwrap_or_default()
             .max(1);
         let accent = cx.theme().colors().text_accent;
+        let empty = cx.theme().colors().border;
+        let max_width = MAX_MONTH_WIDTH * statistics.months.len() as f32;
         let bars = statistics.months.iter().enumerate().map(|(index, month)| {
             let tooltip = format!("{}: {}", month.label, commits(month.commit_count));
             h_flex()
                 .id(("month", index))
                 .h_full()
                 .flex_1()
-                .max_w(px(28.))
                 .items_end()
                 .child(
                     div()
@@ -162,7 +166,11 @@ impl StatisticsModal {
                         .min_h(px(1.))
                         .h(relative(month.commit_count as f32 / most as f32))
                         .rounded_t_xs()
-                        .bg(accent),
+                        .bg(if month.commit_count > 0 {
+                            accent
+                        } else {
+                            empty
+                        }),
                 )
                 .tooltip(Tooltip::text(tooltip))
         });
@@ -171,9 +179,9 @@ impl StatisticsModal {
                 .size(LabelSize::XSmall)
                 .color(Color::Muted)
         };
-        v_flex()
-            .px_3()
-            .pt_3()
+        let chart = v_flex()
+            .w_full()
+            .max_w(max_width)
             .gap_1()
             .child(h_flex().h(px(90.)).w_full().gap_0p5().children(bars))
             .child(
@@ -183,62 +191,85 @@ impl StatisticsModal {
                     .when(statistics.months.len() > 1, |this| {
                         this.child(label(statistics.months.last()))
                     }),
-            )
+            );
+        div().px_3().pt_3().child(chart)
     }
 
-    fn render_author(statistics: &Statistics, author: &Author, cx: &App) -> impl IntoElement {
+    fn render_author(
+        statistics: &Statistics,
+        author: &Author,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement + use<> {
         let share = author.commit_count as f32 / statistics.commit_count.max(1) as f32;
         let date = |timestamp| crate::git_graph::format_commit_date(timestamp, cx);
-        v_flex()
+        let period = format!(
+            "First commit: {}\nLast commit: {}",
+            date(author.first_commit),
+            date(author.last_commit)
+        );
+        let name = author.name.clone();
+        let email = author.email.clone();
+        let avatar = CommitAvatar::new(&SharedString::default(), Some(email.clone()), None)
+            .author_name(name.clone())
+            .size(px(24.))
+            .render(window, cx);
+        let colors = cx.theme().colors();
+        h_flex()
+            .id(SharedString::from(format!("{name} {email}")))
             .w_full()
             .px_3()
             .py_1p5()
-            .gap_1()
+            .gap_2()
+            .child(avatar)
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(Label::new(author.name.clone()).size(LabelSize::Small))
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
                     .child(
-                        Label::new(author.email.clone())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(Label::new(name).size(LabelSize::Small).flex_none())
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Label::new(email)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                            )
+                            .child(
+                                Label::new(commits(author.commit_count))
+                                    .size(LabelSize::Small)
+                                    .flex_none(),
+                            )
+                            .child(
+                                h_flex().flex_none().w(px(32.)).justify_end().child(
+                                    Label::new(format!("{:.0}%", share * 100.))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
+                            ),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        Label::new(format!(
-                            "{} ({:.0}%)",
-                            commits(author.commit_count),
-                            share * 100.
-                        ))
-                        .size(LabelSize::Small)
-                        .flex_none(),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(cx.theme().colors().element_background)
                     .child(
                         div()
-                            .h_full()
-                            .min_w(px(2.))
-                            .w(relative(share))
+                            .w_full()
+                            .h(px(4.))
                             .rounded_full()
-                            .bg(cx.theme().colors().text_accent),
+                            .bg(colors.element_background)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .min_w(px(4.))
+                                    .w(relative(share))
+                                    .rounded_full()
+                                    .bg(colors.text_accent),
+                            ),
                     ),
             )
-            .child(
-                Label::new(format!(
-                    "{} – {}",
-                    date(author.first_commit),
-                    date(author.last_commit)
-                ))
-                .size(LabelSize::XSmall)
-                .color(Color::Muted),
-            )
+            .tooltip(Tooltip::text(period))
     }
 }
 
@@ -267,40 +298,39 @@ impl Render for StatisticsModal {
                 .into_any_element()
         };
         let mut summary = None;
-        let content =
-            match &self.statistics {
-                None => message("Reading the history…".into()),
-                Some(Err(error)) => message(error.clone()),
-                Some(Ok(statistics)) if statistics.commit_count == 0 => {
-                    message("There are no commits yet".into())
-                }
-                Some(Ok(statistics)) => {
-                    let people = match statistics.authors.len() {
-                        1 => "1 person".to_string(),
-                        count => format!("{count} people"),
-                    };
-                    summary = Some(format!("{} by {people}", commits(statistics.commit_count)));
-                    v_flex()
-                        .child(Self::render_months(statistics, cx))
-                        .child(
-                            div()
-                                .w_full()
-                                .child(
-                                    v_flex()
-                                        .id("authors")
-                                        .max_h(rems(24.))
-                                        .py_1p5()
-                                        .overflow_y_scroll()
-                                        .track_scroll(&self.scroll_handle)
-                                        .children(statistics.authors.iter().map(|author| {
-                                            Self::render_author(statistics, author, cx)
-                                        })),
-                                )
-                                .vertical_scrollbar_for(&self.scroll_handle, window, cx),
-                        )
-                        .into_any_element()
-                }
-            };
+        let content = match &self.statistics {
+            None => message("Reading the history…".into()),
+            Some(Err(error)) => message(error.clone()),
+            Some(Ok(statistics)) if statistics.commit_count == 0 => {
+                message("There are no commits yet".into())
+            }
+            Some(Ok(statistics)) => {
+                let people = match statistics.authors.len() {
+                    1 => "1 person".to_string(),
+                    count => format!("{count} people"),
+                };
+                summary = Some(format!("{} by {people}", commits(statistics.commit_count)));
+                v_flex()
+                    .child(Self::render_months(statistics, cx))
+                    .child(
+                        div()
+                            .w_full()
+                            .child(
+                                v_flex()
+                                    .id("authors")
+                                    .max_h(rems(24.))
+                                    .py_1p5()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .children(statistics.authors.iter().map(|author| {
+                                        Self::render_author(statistics, author, window, cx)
+                                    })),
+                            )
+                            .vertical_scrollbar_for(&self.scroll_handle, window, cx),
+                    )
+                    .into_any_element()
+            }
+        };
         v_flex()
             .key_context("GitStatistics")
             .track_focus(&self.focus_handle)

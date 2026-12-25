@@ -84,6 +84,18 @@ crates/sandbox/src/macos_seatbelt.rs
     The list of allowed services was curated from the Seatbelt policies of Codex
     and Chromium.
 
+extensions/{glsl,html,proto}
+    Extensions originally written by Mikayla Maki (glsl), Isaac Clayton (html)
+    and Zed Industries (proto), Apache License 2.0.
+
+extensions/{java,kotlin,sql,swift}/languages
+    Parts of the highlight queries, adapted from the queries of the grammars
+    that these extensions use, all under the MIT License:
+    https://github.com/tree-sitter/tree-sitter-java
+    https://github.com/fwcd/tree-sitter-kotlin
+    https://github.com/DerekStride/tree-sitter-sql
+    https://github.com/alex-pinkus/tree-sitter-swift
+
 
 Fonts
 =====

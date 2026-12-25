@@ -2,6 +2,7 @@ use super::{
     commit_form::{join_message, split_message},
     *,
 };
+use crate::git_panel::GitPanel;
 use fs::FakeFs;
 use git::status::{UnmergedStatus, UnmergedStatusCode};
 use gpui::{TestAppContext, VisualTestContext, point, size};

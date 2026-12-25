@@ -1,26 +1,45 @@
 //! Lists the pages, branches, tags, stashes, worktrees and submodules of a repository.
 
-use crate::git_operations::{AddRemoteModal, GitContext, GitRef, add_stash_entries};
+use crate::{
+    filter_field::{filter_editor, render_filter_field, render_no_matches},
+    git_operations::{AddRemoteModal, GitContext, GitRef, add_stash_entries},
+    tree::{
+        Chevron, ROW_HEIGHT, TreeRow, tree_detail, tree_guides, tree_icon, tree_label, tree_names,
+        tree_section_label,
+    },
+    working_copy::WorkingCopy,
+};
 use collections::{BTreeMap, HashMap, HashSet};
 use editor::{Editor, EditorEvent};
 use file_icons::FileIcons;
 use git::{
-    GitHostingProviderRegistry,
+    GitHostingProviderRegistry, SHORT_SHA_LENGTH,
     operation::{GitOperation, Submodule, SubmoduleStatus, Tag},
     parse_git_remote_url,
     repository::{Branch, UpstreamTracking, Worktree},
     stash::StashEntry,
 };
+use git_ui_core::worktree_losses;
 use gpui::{
     Action, Anchor, App, ClickEvent, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
     Focusable as _, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel,
     SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, anchored,
     deferred, uniform_list,
 };
-use project::git_store::{Repository, RepositoryEvent};
-use std::{ops::Range, path::Path};
-use ui::{ContextMenu, ListItem, Tooltip, WithScrollbar as _, prelude::*};
-use util::ResultExt as _;
+use project::{
+    Project,
+    git_store::{Repository, RepositoryEvent},
+};
+use std::{
+    cmp::Ordering,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+use ui::{ContextMenu, ContextMenuEntry, ListItem, Tooltip, WithScrollbar as _, prelude::*};
+use util::{
+    ResultExt as _,
+    paths::{PathStyle, natural_sort},
+};
 use workspace::Workspace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,7 +70,7 @@ impl Section {
             Self::Branches => Some("Create Branch…"),
             Self::Remotes => Some("Add Remote…"),
             Self::Tags => Some("Create Tag…"),
-            Self::Stashes => Some("Stash All Changes"),
+            Self::Stashes => Some("Stash All Changes…"),
             Self::Worktrees => Some("Create Worktree…"),
             Self::Submodules => None,
         }
@@ -60,6 +79,8 @@ impl Section {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Item {
+    /// The commit that is checked out while no branch is.
+    DetachedHead(SharedString),
     Remote {
         name: SharedString,
         url: Option<SharedString>,
@@ -69,17 +90,24 @@ enum Item {
         commit: Option<SharedString>,
     },
     Stash(StashEntry),
-    Worktree(Worktree),
+    Worktree {
+        worktree: Worktree,
+        name: SharedString,
+    },
     Submodule(Submodule),
 }
 
 impl Item {
     fn label(&self) -> SharedString {
         match self {
+            Self::DetachedHead(commit) => {
+                let commit = commit.get(..SHORT_SHA_LENGTH).unwrap_or(commit);
+                format!("HEAD at {commit}").into()
+            }
             Self::Remote { name, .. } => name.clone(),
             Self::Ref { git_ref, .. } => git_ref.name(),
             Self::Stash(stash) => stash.message.clone().into(),
-            Self::Worktree(worktree) => file_name(&worktree.path),
+            Self::Worktree { name, .. } => name.clone(),
             Self::Submodule(submodule) => submodule.path.clone(),
         }
     }
@@ -98,8 +126,9 @@ impl Item {
     /// The commit to show in the graph.
     fn commit(&self) -> Option<SharedString> {
         match self {
+            Self::DetachedHead(commit) => Some(commit.clone()),
             Self::Ref { commit, .. } => commit.clone(),
-            Self::Worktree(worktree) => Some(worktree.sha.clone()),
+            Self::Worktree { worktree, .. } => Some(worktree.sha.clone()),
             Self::Stash(stash) => Some(stash.oid.to_string().into()),
             Self::Remote { .. } | Self::Submodule(_) => None,
         }
@@ -145,6 +174,29 @@ enum Row {
     },
 }
 
+impl Row {
+    fn depth(&self) -> usize {
+        match self {
+            Self::Section(..) => 0,
+            Self::Folder { depth, .. } | Self::Item { depth, .. } => *depth,
+        }
+    }
+
+    fn is_current_branch(&self) -> bool {
+        match self {
+            Self::Item { item, .. } => match item {
+                Item::DetachedHead(_) => true,
+                Item::Ref {
+                    git_ref: GitRef::LocalBranch(branch),
+                    ..
+                } => branch.is_head,
+                _ => false,
+            },
+            Self::Section(..) | Self::Folder { .. } => false,
+        }
+    }
+}
+
 pub(crate) enum RefsSidebarEvent {
     SelectCommit(SharedString),
     ShowPage(Page),
@@ -164,6 +216,7 @@ pub(crate) struct RefsSidebar {
     filter: Entity<Editor>,
     scroll_handle: UniformListScrollHandle,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
+    working_copy: Entity<WorkingCopy>,
     remotes_task: Task<()>,
     tags_task: Task<()>,
     submodules_task: Task<()>,
@@ -175,16 +228,15 @@ impl EventEmitter<RefsSidebarEvent> for RefsSidebar {}
 impl RefsSidebar {
     pub(crate) fn new(
         repository: &Entity<Repository>,
+        project: &Entity<Project>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Filter", window, cx);
-            editor
-        });
+        let filter = filter_editor(window, cx);
+        let working_copy = WorkingCopy::of(repository, project, cx);
         let subscriptions = vec![
+            cx.observe(&working_copy, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |this, _, event, cx| {
                 if matches!(event, EditorEvent::BufferEdited) {
                     this.update_rows(cx);
@@ -206,7 +258,11 @@ impl RefsSidebar {
                 RepositoryEvent::StashEntriesChanged | RepositoryEvent::GitWorktreeListChanged => {
                     this.update_rows(cx)
                 }
-                RepositoryEvent::StatusesChanged => cx.notify(),
+                RepositoryEvent::StatusesChanged => {
+                    if !this.submodules.is_empty() {
+                        this.load_submodules(cx);
+                    }
+                }
                 RepositoryEvent::PendingOpsChanged { .. } | RepositoryEvent::GraphEvent(..) => {}
             }),
         ];
@@ -226,6 +282,7 @@ impl RefsSidebar {
             filter,
             scroll_handle: UniformListScrollHandle::new(),
             context_menu: None,
+            working_copy,
             remotes_task: Task::ready(()),
             tags_task: Task::ready(()),
             submodules_task: Task::ready(()),
@@ -292,8 +349,12 @@ impl RefsSidebar {
 
     fn sections(&self, repository: &Repository) -> [(Section, Vec<Item>); 6] {
         let mut branches = repository.branch_list.iter().collect::<Vec<_>>();
-        branches.sort_by(|a, b| a.name().cmp(b.name()));
-        let mut local_branches = Vec::new();
+        branches.sort_by(|a, b| compare_names(a.name(), b.name()));
+        let detached_head = match (&repository.branch, &repository.head_commit) {
+            (None, Some(commit)) => Some(Item::DetachedHead(commit.sha.clone())),
+            _ => None,
+        };
+        let mut local_branches = Vec::from_iter(detached_head);
         let mut remotes = self
             .remote_urls
             .keys()
@@ -331,11 +392,18 @@ impl RefsSidebar {
             .cloned()
             .map(Item::Stash)
             .collect();
+        let main_worktree = repository.main_worktree_abs_path();
         let worktrees = repository
             .linked_worktrees()
             .iter()
             .cloned()
-            .map(Item::Worktree)
+            .map(|worktree| {
+                let name = worktree.directory_name(main_worktree, PathStyle::local());
+                Item::Worktree {
+                    worktree,
+                    name: name.into(),
+                }
+            })
             .collect();
         let submodules = self.submodules.iter().cloned().map(Item::Submodule);
         [
@@ -439,7 +507,7 @@ impl RefsSidebar {
                 let message = format!("Added {name}");
                 let add = this
                     .git
-                    .update_task("add remote", message, cx, |repository, _| {
+                    .update_task("remote add", message, cx, |repository, _| {
                         repository.create_remote(name, url)
                     });
                 Self::load_remotes_after(add, cx);
@@ -489,8 +557,8 @@ impl RefsSidebar {
                     git_ref.checkout(&self.git, window, cx);
                 }
             }
-            Item::Worktree(worktree) => open_worktree(worktree, &self.git, window, cx),
-            Item::Remote { .. } | Item::Stash(_) | Item::Submodule(_) => {}
+            Item::Worktree { worktree, .. } => open_worktree(worktree, &self.git, window, cx),
+            Item::DetachedHead(_) | Item::Remote { .. } | Item::Stash(_) | Item::Submodule(_) => {}
         }
     }
 
@@ -507,12 +575,20 @@ impl RefsSidebar {
         let menu = ContextMenu::build(window, cx, move |menu, _, cx| {
             let menu = menu.header(item.label());
             match &item {
+                Item::DetachedHead(commit) => {
+                    let commit = commit.to_string();
+                    menu.entry("Create Branch Here…", None, move |window, cx| {
+                        git.create_branch(commit.clone(), "HEAD", window, cx)
+                    })
+                }
                 Item::Remote { name, url } => {
                     add_remote_entries(menu, name, url.as_ref(), &git, this)
                 }
                 Item::Ref { git_ref, .. } => git_ref.add_menu_entries(menu, &git, cx),
                 Item::Stash(stash) => add_stash_entries(menu, stash, &git),
-                Item::Worktree(worktree) => add_worktree_entries(menu, worktree, &git),
+                Item::Worktree { worktree, name } => {
+                    add_worktree_entries(menu, worktree, name, &git)
+                }
                 Item::Submodule(submodule) => add_submodule_entries(menu, submodule, &git, this),
             }
         });
@@ -554,24 +630,16 @@ impl RefsSidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_open = !self.collapsed.contains(&section);
-        h_flex()
-            .id(section.label())
+        let chevron = if is_empty {
+            Chevron::Blank
+        } else {
+            Chevron::new(is_open)
+        };
+        TreeRow::new(section.label(), 0, chevron)
+            .render(cx)
             .group("section")
-            .h(ROW_HEIGHT)
-            .px_2()
-            .gap_1()
-            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)))
-            .child(
-                div()
-                    .when(is_empty, |this| this.invisible())
-                    .child(render_chevron(is_open)),
-            )
-            .child(
-                Label::new(section.label())
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::SEMIBOLD),
-            )
+            .child(tree_section_label(section.label()))
             .child(div().flex_1())
             .children(section.add_label().map(|label| {
                 div().visible_on_hover("section").child(
@@ -597,44 +665,42 @@ impl RefsSidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_open = !self.collapsed_folders.contains(&key);
-        let row = ListItem::new(("folder", index))
-            .height(ROW_HEIGHT)
-            .rounded()
-            .indent_level(depth)
-            .indent_step_size(INDENT)
-            .start_slot(
-                h_flex()
-                    .gap_1()
-                    .child(render_chevron(is_open))
-                    .child(FileIcons::folder(is_open, cx).size(IconSize::Small)),
-            )
-            .child(Label::new(name).size(LabelSize::Small).truncate())
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(key.clone(), cx)));
-        div().h(ROW_HEIGHT).px_1().child(row).into_any_element()
+        TreeRow::new(("folder", index), depth, Chevron::new(is_open))
+            .render(cx)
+            .child(tree_icon(FileIcons::folder(is_open, cx)))
+            .child(tree_names().child(tree_label(name)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(key.clone(), cx)))
+            .into_any_element()
     }
 
     fn render_page_button(
         &self,
         page: Page,
-        label: SharedString,
+        label: &'static str,
+        count: usize,
         icon: IconName,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let button = ListItem::new(SharedString::from(format!("page-{page:?}")))
-            .height(ROW_HEIGHT)
-            .rounded()
-            .toggle_state(self.page == Some(page))
-            .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-            .child(Label::new(label).size(LabelSize::Small))
+        let id = SharedString::from(format!("page-{page:?}"));
+        let button = TreeRow::new(id, 0, Chevron::Omitted)
+            .selection(self.page == Some(page), true)
+            .render(cx)
+            .child(tree_icon(Icon::new(icon).color(Color::Muted)))
+            .child(tree_names().child(tree_label(label)))
+            .children((count > 0).then(|| tree_detail(count.to_string()).flex_none()))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(RefsSidebarEvent::ShowPage(page))));
         div()
             .debug_selector(move || format!("git-page-{page:?}"))
             .child(button)
     }
 
-    /// Renders the name of the repository. If the opened folder is no repository itself but holds
-    /// several, a click offers the others.
-    fn render_repository_name(&self, name: SharedString, cx: &mut Context<Self>) -> AnyElement {
+    /// Renders the name of the repository, which offers the others if the opened folder is no
+    /// repository itself but holds several. Otherwise the title of the window shows the name.
+    fn render_repository_name(
+        &self,
+        name: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         let has_others = self.git.workspace.upgrade().is_some_and(|workspace| {
             let project = workspace.read(cx).project().read(cx);
             let git_store = project.git_store().read(cx);
@@ -645,9 +711,9 @@ impl RefsSidebar {
             .weight(FontWeight::BOLD)
             .truncate();
         if !has_others {
-            return div().px_2().pb_1().child(label).into_any_element();
+            return None;
         }
-        ListItem::new("repository-name")
+        let selector = ListItem::new("repository-name")
             .height(ROW_HEIGHT)
             .child(label)
             .end_slot(
@@ -661,8 +727,8 @@ impl RefsSidebar {
             ))
             .on_click(|_, window, cx| {
                 window.dispatch_action(flycode_actions::git::SelectRepo.boxed_clone(), cx)
-            })
-            .into_any_element()
+            });
+        Some(selector)
     }
 
     /// Renders the name of the repository and the pages that it has.
@@ -672,29 +738,25 @@ impl RefsSidebar {
                 let repository = repository.read(cx);
                 (
                     file_name(&repository.work_directory_abs_path),
-                    repository.status_summary().count,
+                    self.working_copy.read(cx).count(cx),
                 )
             }
             None => (SharedString::default(), 0),
         };
-        let local_changes = if change_count > 0 {
-            format!("Local Changes ({change_count})")
-        } else {
-            "Local Changes".to_string()
-        };
         v_flex()
-            .px_1()
             .py_1p5()
-            .child(self.render_repository_name(name, cx))
+            .children(self.render_repository_name(name, cx))
             .child(self.render_page_button(
                 Page::LocalChanges,
-                local_changes.into(),
+                "Local Changes",
+                change_count,
                 IconName::FileDiff,
                 cx,
             ))
             .child(self.render_page_button(
                 Page::AllCommits,
-                "All Commits".into(),
+                "All Commits",
+                0,
                 IconName::GitGraph,
                 cx,
             ))
@@ -711,8 +773,14 @@ impl RefsSidebar {
         let mut is_head = false;
         let mut detail = None;
         let mut tooltip = item.label();
+        let mut hint = None;
         let mut remote = None;
         let icon = match &item {
+            Item::DetachedHead(_) => {
+                is_head = true;
+                tooltip = "No branch is checked out, only this commit".into();
+                IconName::Check
+            }
             Item::Remote { name, url } => {
                 remote = Some(remote_folder(name));
                 if let Some(url) = url {
@@ -729,6 +797,11 @@ impl RefsSidebar {
             } => {
                 is_head = branch.is_head;
                 detail = tracking_label(branch);
+                hint = Some(if is_head {
+                    "Current branch"
+                } else {
+                    "Double-click to check out"
+                });
                 if is_head {
                     IconName::Check
                 } else {
@@ -738,15 +811,22 @@ impl RefsSidebar {
             Item::Ref {
                 git_ref: GitRef::RemoteBranch(_),
                 ..
-            } => IconName::GitBranch,
-            Item::Ref { .. } => IconName::Hash,
+            } => {
+                hint = Some("Double-click to check out");
+                IconName::GitBranch
+            }
+            Item::Ref { .. } => {
+                hint = Some("Double-click to check out");
+                IconName::Tag
+            }
             Item::Stash(_) => IconName::Archive,
-            Item::Worktree(worktree) => {
+            Item::Worktree { worktree, .. } => {
                 tooltip = worktree.path.to_string_lossy().to_string().into();
                 detail = worktree.ref_name.as_ref().map(|name| {
                     let name = name.strip_prefix("refs/heads/").unwrap_or(name);
                     name.to_string().into()
                 });
+                hint = Some("Double-click to open");
                 IconName::Folder
             }
             Item::Submodule(submodule) => {
@@ -760,10 +840,19 @@ impl RefsSidebar {
             }
         };
         let clicked_item = item.clone();
-        div()
-            .id(("ref-row", index))
-            .h(ROW_HEIGHT)
-            .px_1()
+        let chevron = match &remote {
+            Some(key) => Chevron::new(!self.collapsed_folders.contains(key)),
+            None => Chevron::Blank,
+        };
+        let icon = Icon::new(icon).color(if is_head { Color::Accent } else { Color::Muted });
+        TreeRow::new(("ref", index), depth, chevron)
+            .render(cx)
+            .child(tree_icon(icon))
+            .child(
+                tree_names()
+                    .child(tree_label(name).when(is_head, |label| label.weight(FontWeight::BOLD))),
+            )
+            .children(detail.map(|detail: SharedString| tree_detail(detail).flex_none()))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -771,64 +860,22 @@ impl RefsSidebar {
                     this.deploy_context_menu(&item, event.position, window, cx);
                 }),
             )
-            .child(
-                ListItem::new(("ref", index))
-                    .height(ROW_HEIGHT)
-                    .rounded()
-                    .indent_level(depth)
-                    .indent_step_size(INDENT)
-                    .toggle_state(is_head)
-                    .start_slot(
-                        h_flex()
-                            .gap_1()
-                            .children(
-                                remote.as_ref().map(|key| {
-                                    render_chevron(!self.collapsed_folders.contains(key))
-                                }),
-                            )
-                            .child(Icon::new(icon).size(IconSize::Small).color(if is_head {
-                                Color::Default
-                            } else {
-                                Color::Muted
-                            })),
-                    )
-                    .child(
-                        Label::new(name)
-                            .size(LabelSize::Small)
-                            .when(is_head, |label| label.weight(FontWeight::BOLD))
-                            .truncate(),
-                    )
-                    .end_slot::<Label>(detail.map(|detail: SharedString| {
-                        Label::new(detail)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                    }))
-                    .tooltip(Tooltip::text(tooltip))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if let Some(key) = &remote {
-                            this.toggle_folder(key.clone(), cx);
-                            return;
-                        }
-                        let is_double_click = event.click_count() >= 2;
-                        this.click_item(&clicked_item, is_double_click, window, cx);
-                    })),
-            )
+            .when(self.context_menu.is_none(), |row| {
+                row.tooltip(move |_, cx| match hint {
+                    Some(hint) => Tooltip::with_meta(tooltip.clone(), None, hint, cx),
+                    None => Tooltip::simple(tooltip.clone(), cx),
+                })
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if let Some(key) = &remote {
+                    this.toggle_folder(key.clone(), cx);
+                    return;
+                }
+                let is_double_click = event.click_count() >= 2;
+                this.click_item(&clicked_item, is_double_click, window, cx);
+            }))
             .into_any_element()
     }
-}
-
-/// All rows have the same height, as `uniform_list` needs.
-const ROW_HEIGHT: Pixels = px(24.);
-const INDENT: Pixels = px(12.);
-
-fn render_chevron(is_open: bool) -> Icon {
-    Icon::new(if is_open {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    })
-    .size(IconSize::XSmall)
-    .color(Color::Muted)
 }
 
 /// Returns the icons of the services that the remotes are on, by the name of the remote.
@@ -847,6 +894,20 @@ fn provider_icon(url: &str, cx: &mut App) -> Option<IconName> {
     let registry = GitHostingProviderRegistry::default_global(cx);
     let (provider, _) = parse_git_remote_url(registry, url)?;
     Some(ui::git_hosting_provider_icon(&provider.name()))
+}
+
+/// Compares names so that numbers in them count as such, and all that is in a folder stays together.
+fn compare_names(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.split('/'), b.split('/'));
+    loop {
+        return match (a.next(), b.next()) {
+            (Some(a), Some(b)) => match natural_sort(a, b).then_with(|| a.cmp(b)) {
+                Ordering::Equal => continue,
+                order => order,
+            },
+            (a, b) => a.cmp(&b),
+        };
+    }
 }
 
 fn remote_folder(name: &SharedString) -> FolderKey {
@@ -984,7 +1045,7 @@ fn add_remote_entries(
                     cx.update(|cx| {
                         let message = format!("Removed {name}");
                         let remove =
-                            git.update_task("remove remote", message, cx, |repository, _| {
+                            git.update_task("remote remove", message, cx, |repository, _| {
                                 repository.remove_remote(name.to_string())
                             });
                         sidebar
@@ -1037,36 +1098,114 @@ fn open_worktree(worktree: &Worktree, git: &GitContext, window: &mut Window, cx:
         .log_err();
 }
 
-fn add_worktree_entries(menu: ContextMenu, worktree: &Worktree, git: &GitContext) -> ContextMenu {
+fn add_worktree_entries(
+    menu: ContextMenu,
+    worktree: &Worktree,
+    name: &SharedString,
+    git: &GitContext,
+) -> ContextMenu {
     menu.entry("Open in New Window", None, {
         let (worktree, git) = (worktree.clone(), git.clone());
         move |window, cx| open_worktree(&worktree, &git, window, cx)
     })
     .separator()
-    .entry("Remove…", None, {
-        let (path, git) = (worktree.path.clone(), git.clone());
-        move |window, cx| {
-            let response = window.prompt(
-                PromptLevel::Warning,
-                &format!("Remove the worktree “{}”?", file_name(&path)),
-                Some("Its folder is deleted. Git refuses this if there are uncommitted changes."),
-                &["Remove", "Cancel"],
-                cx,
-            );
-            let (path, git) = (path.clone(), git.clone());
-            cx.spawn(async move |cx| {
-                if response.await == Ok(0) {
-                    cx.update(|cx| {
-                        let message = format!("Removed {}", file_name(&path));
-                        git.update("remove worktree", message, cx, |repository, _| {
-                            repository.remove_worktree(path, false)
-                        })
-                    });
+    .item(
+        ContextMenuEntry::new("Remove…")
+            .disabled(worktree.is_main)
+            .handler({
+                let (path, name, git) = (worktree.path.clone(), name.clone(), git.clone());
+                move |window, cx| {
+                    remove_worktree(path.clone(), name.clone(), git.clone(), window, cx)
                 }
+            }),
+    )
+}
+
+/// Asks, then deletes the folder of a worktree. If git refuses that because something would be
+/// lost, the user is asked once more.
+fn remove_worktree(
+    path: PathBuf,
+    name: SharedString,
+    git: GitContext,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let answer =
+                worktree_losses::ask_to_remove(&git.repository, path.clone(), &name, cx).await?;
+            let force = match answer {
+                worktree_losses::Answer::Remove { needs_force } => needs_force,
+                worktree_losses::Answer::Cancel => return anyhow::Ok(()),
+                worktree_losses::Answer::NotAsked => {
+                    let response = cx.update(|window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            &format!("Remove the worktree “{name}”?"),
+                            Some(&format!(
+                                "The folder {} is deleted, with the files in it that git ignores.",
+                                path.display()
+                            )),
+                            &["Remove", "Cancel"],
+                            cx,
+                        )
+                    })?;
+                    if response.await != Ok(0) {
+                        return Ok(());
+                    }
+                    false
+                }
+            };
+            let mut result = git
+                .repository
+                .update(cx, |repository, _| {
+                    repository.remove_worktree(path.clone(), force)
+                })?
+                .await?;
+            let error = result.as_ref().err().map(|error| error.to_string());
+            let obstacle = error.and_then(|error| {
+                if error.contains("contains modified or untracked files") {
+                    Some((
+                        format!("“{name}” has uncommitted changes"),
+                        "They are lost if you remove the worktree anyway.",
+                    ))
+                } else if error.contains("containing submodules") {
+                    Some((
+                        format!("“{name}” contains submodules"),
+                        "Uncommitted changes in the worktree and its submodules are lost if you \
+                         remove it anyway.",
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((question, detail)) = obstacle {
+                let response = cx.update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Critical,
+                        &question,
+                        Some(detail),
+                        &["Remove Anyway", "Cancel"],
+                        cx,
+                    )
+                })?;
+                if response.await != Ok(0) {
+                    return Ok(());
+                }
+                result = git
+                    .repository
+                    .update(cx, |repository, _| repository.remove_worktree(path, true))?
+                    .await?;
+            }
+            cx.update(|_, cx| match result {
+                Ok(()) => {
+                    let message = format!("Removed {name}");
+                    git.show_toast(message, IconName::Check, Color::Success, cx)
+                }
+                Err(error) => git.show_error("worktree remove", error, cx),
             })
-            .detach();
-        }
-    })
+        })
+        .detach_and_log_err(cx);
 }
 
 fn add_submodule_entries(
@@ -1114,19 +1253,14 @@ impl Render for RefsSidebar {
                         h_flex()
                             .px_1p5()
                             .py_0p5()
-                            .gap_1p5()
                             .rounded_md()
                             .border_1()
                             .border_color(cx.theme().colors().border)
                             .bg(cx.theme().colors().editor_background)
-                            .child(
-                                Icon::new(IconName::MagnifyingGlass)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(div().flex_1().min_w_0().child(self.filter.clone())),
+                            .child(render_filter_field(&self.filter, cx)),
                     ),
             )
+            .children(render_no_matches(&self.filter, self.rows.is_empty(), cx))
             .child(
                 div()
                     .flex_1()
@@ -1134,6 +1268,18 @@ impl Render for RefsSidebar {
                     .w_full()
                     .child(
                         uniform_list("git-refs", self.rows.len(), cx.processor(Self::render_rows))
+                            .with_decoration(tree_guides(
+                                cx.entity(),
+                                |this, range| {
+                                    let rows = this.rows.get(range).into_iter().flatten();
+                                    rows.map(Row::depth).collect()
+                                },
+                                |this| {
+                                    let row = this.rows.iter().position(Row::is_current_branch)?;
+                                    Some((row, this.rows[row].depth()))
+                                },
+                                cx,
+                            ))
                             .track_scroll(&self.scroll_handle)
                             .size_full(),
                     )

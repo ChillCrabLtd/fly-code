@@ -3,22 +3,14 @@
 use crate::{
     file_tree::{FileTreeRow, file_tree_rows},
     git_panel::GitStatusEntry,
+    working_copy::{ChangedFiles, Rename, Renames, Side},
 };
-use collections::HashSet;
-use git::{
-    repository::RepoPath,
-    status::{FileStatus, StatusCode, TrackedStatus},
-};
+use collections::{HashMap, HashSet};
+use git::repository::RepoPath;
 use gpui::{ScrollStrategy, SharedString, UniformListScrollHandle};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Side {
-    Unstaged,
-    Staged,
-}
-
 impl Side {
-    pub(super) fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Unstaged => "Unstaged",
             Self::Staged => "Staged",
@@ -26,38 +18,19 @@ impl Side {
     }
 
     /// What moves files to the other list.
-    pub(super) fn action(self) -> &'static str {
+    pub(crate) fn action(self) -> &'static str {
         match self {
             Self::Unstaged => "Stage",
             Self::Staged => "Unstage",
         }
     }
-
-    pub(super) fn is_staged(self) -> bool {
-        self == Self::Staged
-    }
-
-    /// Leaves out the changes that the other list shows.
-    pub(super) fn status(self, status: FileStatus) -> FileStatus {
-        let FileStatus::Tracked(tracked) = status else {
-            return status;
-        };
-        let (index_status, worktree_status) = match self {
-            Self::Staged => (tracked.index_status, StatusCode::Unmodified),
-            Self::Unstaged => (StatusCode::Unmodified, tracked.worktree_status),
-        };
-        if index_status == worktree_status {
-            return status;
-        }
-        FileStatus::Tracked(TrackedStatus {
-            index_status,
-            worktree_status,
-        })
-    }
 }
 
 pub(super) struct ChangeList {
     pub(super) files: Vec<GitStatusEntry>,
+    /// The deleted files that live on under another name, by that name. They are not listed.
+    old_files: HashMap<RepoPath, GitStatusEntry>,
+    renames: Renames,
     pub(super) rows: Vec<FileTreeRow>,
     collapsed: HashSet<SharedString>,
     selected: HashSet<RepoPath>,
@@ -72,6 +45,8 @@ impl ChangeList {
     pub(super) fn new() -> Self {
         Self {
             files: Vec::new(),
+            old_files: HashMap::default(),
+            renames: Renames::default(),
             rows: Vec::new(),
             collapsed: HashSet::default(),
             selected: HashSet::default(),
@@ -83,9 +58,11 @@ impl ChangeList {
 
     /// Replaces the files. If none of the selected ones is left, the file after them is selected,
     /// so that the user can go through the list.
-    pub(super) fn set_files(&mut self, files: Vec<GitStatusEntry>, is_tree: bool) {
+    pub(super) fn set_files(&mut self, changed: ChangedFiles, renames: &Renames, is_tree: bool) {
         let old_order = self.visible_paths();
-        self.files = files;
+        self.files = changed.files;
+        self.old_files = changed.old_files;
+        self.renames = renames.clone();
         self.update_rows(is_tree);
 
         let paths = self
@@ -182,12 +159,51 @@ impl ChangeList {
                 .all(|file| self.selected.contains(&file.repo_path))
     }
 
-    pub(super) fn selected_files(&self) -> Vec<GitStatusEntry> {
+    /// Returns the selected files without the deleted ones that belong to renamed ones.
+    pub(super) fn selected_rows(&self) -> Vec<GitStatusEntry> {
         let files = self.files.iter();
         files
             .filter(|file| self.selected.contains(&file.repo_path))
             .cloned()
             .collect()
+    }
+
+    pub(super) fn selected_files(&self) -> Vec<GitStatusEntry> {
+        let files = self.files.iter();
+        self.with_old_files(files.filter(|file| self.selected.contains(&file.repo_path)))
+    }
+
+    pub(super) fn all_files(&self) -> Vec<GitStatusEntry> {
+        self.with_old_files(self.files.iter())
+    }
+
+    /// Adds the deleted file to each one that was renamed, since both belong together.
+    fn with_old_files<'a>(
+        &self,
+        files: impl Iterator<Item = &'a GitStatusEntry>,
+    ) -> Vec<GitStatusEntry> {
+        files
+            .flat_map(|file| {
+                std::iter::once(file.clone()).chain(self.old_files.get(&file.repo_path).cloned())
+            })
+            .collect()
+    }
+
+    /// Returns what a file is that was renamed, if both parts of that are still in the list.
+    pub(super) fn rename_of(&self, path: &RepoPath) -> Option<&Rename> {
+        self.renames
+            .get(path)
+            .filter(|_| self.old_files.contains_key(path))
+    }
+
+    /// Counts the files, with renamed ones as one.
+    pub(super) fn count_without_old(&self, files: &[GitStatusEntry]) -> usize {
+        let is_old = |file: &&GitStatusEntry| {
+            self.old_files
+                .values()
+                .any(|old| old.repo_path == file.repo_path)
+        };
+        files.len() - files.iter().filter(is_old).count()
     }
 
     fn files_in(&self, directory: &str) -> impl Iterator<Item = &GitStatusEntry> {
@@ -296,15 +312,20 @@ impl ChangeList {
         self.anchor = self.cursor.clone();
     }
 
-    fn scroll_to_cursor(&self) {
-        let row = self.rows.iter().position(|row| match row {
+    /// Returns the row of the file that the diff shows.
+    pub(super) fn cursor_row(&self) -> Option<usize> {
+        let cursor = self.cursor.as_ref()?;
+        self.rows.iter().position(|row| match row {
             FileTreeRow::File { index, .. } => {
                 let file = self.files.get(*index);
-                file.map(|file| &file.repo_path) == self.cursor.as_ref()
+                file.is_some_and(|file| file.repo_path == *cursor)
             }
             FileTreeRow::Directory { .. } => false,
-        });
-        if let Some(row) = row {
+        })
+    }
+
+    fn scroll_to_cursor(&self) {
+        if let Some(row) = self.cursor_row() {
             self.scroll_handle
                 .scroll_to_item(row, ScrollStrategy::Nearest);
         }

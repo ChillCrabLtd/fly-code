@@ -202,7 +202,7 @@ const FILE_SUFFIXES_BY_ICON_KEY: &[(&str, &[&str])] = &[
     ("json", &["json", "jsonc"]),
     ("julia", &["jl"]),
     ("kdl", &["kdl"]),
-    ("kotlin", &["kt"]),
+    ("kotlin", &["kt", "kts"]),
     ("lock", &["lock"]),
     ("log", &["log"]),
     ("lua", &["lua"]),

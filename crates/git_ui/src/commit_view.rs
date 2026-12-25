@@ -211,14 +211,6 @@ impl CommitView {
         Self::open_with_options(commit_sha, repo, workspace, options, false, window, cx)
     }
 
-    pub(crate) fn commit_sha(&self) -> &SharedString {
-        &self.commit.sha
-    }
-
-    pub(crate) fn repository(&self) -> &Entity<Repository> {
-        &self.repository
-    }
-
     fn open_with_options(
         commit_sha: String,
         repo: WeakEntity<Repository>,
@@ -659,13 +651,13 @@ impl CommitView {
             .justify_center()
             .gap_2()
             .child(
-                Label::new("This commit is at the boundary of a shallow clone.")
+                Label::new("This commit is at the boundary of a shallow clone.").size(LabelSize::Small)
                     .color(Color::Muted),
             )
             .child(
                 Label::new(
                     "Its parent history was not fetched, so the changes it introduced cannot be shown.",
-                )
+                ).size(LabelSize::Small)
                 .color(Color::Muted),
             )
             .child(
@@ -685,7 +677,7 @@ impl CommitView {
                                 } else {
                                     "Fetch Missing History"
                                 },
-                            )
+                            ).label_size(LabelSize::Small)
                                 .style(ButtonStyle::Filled)
                                 .disabled(fetch_in_flight)
                                 .tooltip(Tooltip::text(
@@ -734,7 +726,7 @@ impl CommitView {
                             } else {
                                 "Load Full Snapshot"
                             },
-                        )
+                        ).label_size(LabelSize::Small)
                             .style(ButtonStyle::Outlined)
                             .tooltip(Tooltip::text(if file_filter.is_some() {
                                 "Show this file's full contents at this commit as added."
@@ -772,6 +764,7 @@ impl CommitView {
             Some(self.commit.author_email.clone()),
             self.remote.as_ref(),
         )
+        .author_name(self.commit.author_name.clone())
         .size(size)
         .render(window, cx)
     }
@@ -906,24 +899,27 @@ impl CommitView {
                             )
                             .child(
                                 v_flex()
-                                    .child(h_flex().gap_1().child(Label::new(author_name)).when(
-                                        has_more,
-                                        |this| {
-                                            this.child(
-                                                Disclosure::new(
-                                                    "commit-message-disclosure",
-                                                    is_expanded,
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(Label::new(author_name).size(LabelSize::Small))
+                                            .when(has_more, |this| {
+                                                this.child(
+                                                    Disclosure::new(
+                                                        "commit-message-disclosure",
+                                                        is_expanded,
+                                                    )
+                                                    .closed_icon(IconName::ExpandVertical)
+                                                    .opened_icon(IconName::FoldVertical)
+                                                    .tooltip(Tooltip::text(expand_tooltip))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.message_expanded =
+                                                            !this.message_expanded;
+                                                        cx.notify();
+                                                    })),
                                                 )
-                                                .closed_icon(IconName::ExpandVertical)
-                                                .opened_icon(IconName::FoldVertical)
-                                                .tooltip(Tooltip::text(expand_tooltip))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.message_expanded = !this.message_expanded;
-                                                    cx.notify();
-                                                })),
-                                            )
-                                        },
-                                    ))
+                                            }),
+                                    )
                                     .child(
                                         h_flex()
                                             .gap_1p5()
@@ -949,6 +945,7 @@ impl CommitView {
                     .when(self.stash.is_none(), |this| {
                         this.child(
                             Button::new("sha", "Commit SHA")
+                                .label_size(LabelSize::Small)
                                 .start_icon(
                                     Icon::new(copy_icon)
                                         .size(IconSize::Small)
@@ -1043,7 +1040,16 @@ impl CommitView {
                 });
 
                 match result {
-                    Ok(task) => task.await?,
+                    Ok(task) => {
+                        task.await.map_err(
+                            |error| match crate::git_operations::describe_obstacle(&format!(
+                                "{error:#}"
+                            )) {
+                                Some(advice) => anyhow::anyhow!(advice),
+                                None => error,
+                            },
+                        )?
+                    }
                     Err(err) => {
                         Self::close_commit_view(commit_view, workspace, cx).await?;
                         return Err(err);
@@ -1070,7 +1076,16 @@ impl CommitView {
                 });
 
                 match result {
-                    Ok(task) => task.await?,
+                    Ok(task) => {
+                        task.await.map_err(
+                            |error| match crate::git_operations::describe_obstacle(&format!(
+                                "{error:#}"
+                            )) {
+                                Some(advice) => anyhow::anyhow!(advice),
+                                None => error,
+                            },
+                        )?
+                    }
                     Err(err) => {
                         Self::close_commit_view(commit_view, workspace, cx).await?;
                         return Err(err);
@@ -1133,10 +1148,13 @@ impl CommitView {
             return;
         };
         let sha = commit_view.read(cx).commit.sha.clone();
+        let message = commit_view.read(cx).commit.message.clone();
+        let subject = message.lines().next().unwrap_or_default();
+        let detail = (str_action == "Drop").then_some("The changes that were put aside are lost.");
         let answer = window.prompt(
             PromptLevel::Info,
-            &format!("{} stash@{{{}}}?", str_action, stash),
-            None,
+            &format!("{str_action} the stash “{subject}”?"),
+            detail,
             &[str_action, "Cancel"],
             cx,
         );
@@ -1326,7 +1344,7 @@ impl Item for CommitView {
 
             move |_, _| {
                 v_flex()
-                    .child(Label::new(subject.clone()))
+                    .child(Label::new(subject.clone()).size(LabelSize::Small))
                     .child(
                         Label::new(short_sha.clone())
                             .color(Color::Muted)

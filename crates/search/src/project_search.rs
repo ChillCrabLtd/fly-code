@@ -8,7 +8,6 @@ use crate::{
         ActionButtonState, HistoryNavigationDirection, alignment_element, input_base_styles,
         render_local_action_button, render_text_input, should_navigate_history,
     },
-    text_finder::TextFinder,
 };
 use anyhow::Context as _;
 use collections::HashMap;
@@ -20,6 +19,7 @@ use editor::{
     multibuffer_context_lines,
     scroll::Autoscroll,
 };
+use flycode_actions::agent_panel::AddToAgent;
 use futures::{StreamExt, stream::FuturesOrdered};
 use gpui::{
     Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EntityId, EventEmitter,
@@ -43,10 +43,7 @@ use std::{
     mem,
     ops::{Not, Range},
     pin::pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use text::OffsetRangeExt;
@@ -58,6 +55,7 @@ use util::{ResultExt as _, paths::PathMatcher};
 use workspace::{
     DeploySearch, ItemNavHistory, NewSearch, ToolbarItemEvent, ToolbarItemLocation,
     ToolbarItemView, Workspace, WorkspaceId,
+    agent_context::add_to_agent,
     item::{Item, ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
     searchable::{Direction, SearchEvent, SearchToken, SearchableItem, SearchableItemHandle},
 };
@@ -73,8 +71,6 @@ actions!(
         ToggleFilters,
         /// Toggles collapse/expand state of all search result excerpts.
         ToggleAllSearchResults,
-        /// Open a text picker showing the current result in a modal.
-        OpenTextFinder
     ]
 );
 
@@ -251,7 +247,7 @@ pub struct ProjectSearch {
     pub(crate) project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     pub excerpts: Entity<MultiBuffer>,
-    pub pending_search: Option<Task<Option<SearchResults<SearchResult>>>>,
+    pub pending_search: Option<Task<Option<()>>>,
     pub match_ranges: Vec<Range<Anchor>>,
     pub(crate) active_query: Option<SearchQuery>,
     last_search_query_text: Option<String>,
@@ -263,7 +259,6 @@ pub struct ProjectSearch {
     search_history_cursor: SearchHistoryCursor,
     search_included_history_cursor: SearchHistoryCursor,
     search_excluded_history_cursor: SearchHistoryCursor,
-    pub project_search_turning_into_text_finder: Arc<AtomicBool>,
     _excerpts_subscription: Subscription,
     _workspace_subscription: Option<Subscription>,
 }
@@ -416,7 +411,6 @@ impl ProjectSearch {
             search_history_cursor: Default::default(),
             search_included_history_cursor: Default::default(),
             search_excluded_history_cursor: Default::default(),
-            project_search_turning_into_text_finder: Arc::new(AtomicBool::new(false)),
             _excerpts_subscription: excerpts_subscription,
             _workspace_subscription: workspace_subscription,
         }
@@ -454,7 +448,6 @@ impl ProjectSearch {
                 search_history_cursor: self.search_history_cursor.clone(),
                 search_included_history_cursor: self.search_included_history_cursor.clone(),
                 search_excluded_history_cursor: self.search_excluded_history_cursor.clone(),
-                project_search_turning_into_text_finder: Arc::new(AtomicBool::new(false)),
                 _excerpts_subscription: excerpts_subscription,
                 _workspace_subscription: workspace_subscription,
             }
@@ -546,8 +539,6 @@ impl ProjectSearch {
         retains_verdict: bool,
         cx: &mut Context<Self>,
     ) {
-        let project_search_turning_into_text_finder =
-            Arc::clone(&self.project_search_turning_into_text_finder);
         let search = self
             .project
             .update(cx, |project, cx| project.search(query.clone(), cx));
@@ -573,13 +564,7 @@ impl ProjectSearch {
             },
         };
         self.pending_search = Some(cx.spawn(async move |project_search, cx| {
-            consume_search_stream(
-                project_search,
-                search,
-                project_search_turning_into_text_finder,
-                cx,
-            )
-            .await
+            consume_search_stream(project_search, search, cx).await
         }));
         cx.notify();
     }
@@ -619,28 +604,6 @@ impl ProjectSearch {
             }
         });
     }
-
-    pub(crate) fn hook_up_ongoing_search(
-        &mut self,
-        search_results: SearchResults<SearchResult>,
-        cx: &mut Context<Self>,
-    ) {
-        let project_search_turning_into_text_finder =
-            Arc::clone(&self.project_search_turning_into_text_finder);
-
-        self.reuses_excerpts = false;
-        self.results_refreshed = true;
-        self.pending_search = Some(cx.spawn(async move |project_search, cx| {
-            consume_search_stream(
-                project_search,
-                search_results,
-                project_search_turning_into_text_finder,
-                cx,
-            )
-            .await
-        }));
-        cx.notify();
-    }
 }
 
 /// Drain a search result stream into the project search's multibuffer.
@@ -653,9 +616,8 @@ impl ProjectSearch {
 async fn consume_search_stream(
     project_search: WeakEntity<ProjectSearch>,
     search_results: SearchResults<SearchResult>,
-    project_search_turning_into_text_finder: Arc<AtomicBool>,
     cx: &mut AsyncApp,
-) -> Option<SearchResults<SearchResult>> {
+) -> Option<()> {
     let reuse_excerpts = project_search
         .read_with(cx, |project_search, _| project_search.reuses_excerpts)
         .ok()?;
@@ -746,23 +708,6 @@ async fn consume_search_stream(
                     .ok()?;
             }
         }
-
-        if project_search_turning_into_text_finder.load(Ordering::Relaxed) {
-            break;
-        }
-    }
-
-    if project_search_turning_into_text_finder.load(Ordering::Relaxed) {
-        project_search_turning_into_text_finder.store(false, Ordering::Relaxed);
-        if let Some(reused_results) = reused_results {
-            project_search
-                .update(cx, |project_search, cx| {
-                    reused_results.finish(project_search, cx);
-                    cx.notify();
-                })
-                .ok()?;
-        }
-        return Some(search_results);
     }
 
     project_search
@@ -1040,7 +985,6 @@ impl Render for ProjectSearchView {
         if self.has_matches() {
             div()
                 .key_context(key_context)
-                .on_action(cx.listener(Self::open_text_finder))
                 .flex_1()
                 .size_full()
                 .track_focus(&self.focus_handle(cx))
@@ -1082,7 +1026,6 @@ impl Render for ProjectSearchView {
 
             h_flex()
                 .key_context(key_context)
-                .on_action(cx.listener(Self::open_text_finder))
                 .size_full()
                 .items_center()
                 .justify_center()
@@ -1284,18 +1227,35 @@ impl Item for ProjectSearchView {
     }
 }
 
+impl ProjectSearchBar {
+    /// Hands all results to the agent. The results themselves hand over what is selected in them.
+    fn add_to_agent(&mut self, _: &AddToAgent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = self.active_project_search.as_ref() else {
+            cx.propagate();
+            return;
+        };
+        let search = search.read(cx);
+        let title = format!("Results for “{}”", search.search_query_text(cx));
+        let ranges = search.get_matches(cx);
+        let items = search
+            .results_editor
+            .read(cx)
+            .agent_context_for_ranges(&ranges, title, cx);
+        if items.is_empty() {
+            cx.propagate();
+        } else {
+            add_to_agent(&search.workspace(cx), items, window, cx);
+        }
+    }
+}
+
 impl ProjectSearchView {
-    pub fn get_matches(&self, cx: &App) -> Vec<Range<Anchor>> {
-        self.entity.read(cx).match_ranges.clone()
+    pub(crate) fn workspace(&self, cx: &App) -> WeakEntity<Workspace> {
+        self.entity.read(cx).workspace.clone()
     }
 
-    fn open_text_finder(
-        &mut self,
-        _: &OpenTextFinder,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        TextFinder::open_from_project_search(cx.entity(), window, cx).detach();
+    pub fn get_matches(&self, cx: &App) -> Vec<Range<Anchor>> {
+        self.entity.read(cx).match_ranges.clone()
     }
 
     fn toggle_filters(&mut self, cx: &mut Context<Self>) {
@@ -1919,7 +1879,7 @@ impl ProjectSearchView {
                 let result_channel = this.update_in(cx, |_, window, cx| {
                     window.prompt(
                         gpui::PromptLevel::Warning,
-                        "Project search buffer contains unsaved edits. Do you want to save it?",
+                        "Save the changes you made in the search results?",
                         None,
                         options,
                         cx,
@@ -2031,11 +1991,6 @@ impl ProjectSearchView {
             })
             .ok();
         }));
-    }
-
-    fn search_signature(&self, cx: &App) -> SearchSignature {
-        let open_buffers = self.open_buffers_for_search(cx);
-        self.search_signature_for(open_buffers.as_deref(), cx)
     }
 
     fn open_buffers_for_search(&self, cx: &App) -> Option<Vec<Entity<Buffer>>> {
@@ -2205,24 +2160,6 @@ impl ProjectSearchView {
         buffers
     }
 
-    /// The include/exclude path matchers currently configured on this view,
-    /// honoring `filters_enabled`. Read-only (unlike `build_search_query` it does
-    /// not record parse errors in `panels_with_errors`); invalid globs fall back
-    /// to a default (match-all) matcher. Shared with the text finder, which is
-    /// backed by the same view.
-    pub(crate) fn file_path_filters(&self, cx: &App) -> (PathMatcher, PathMatcher) {
-        if !self.filters_enabled {
-            return (PathMatcher::default(), PathMatcher::default());
-        }
-        let included = self
-            .parse_path_matches(self.included_files_editor.read(cx).text(cx), cx)
-            .unwrap_or_default();
-        let excluded = self
-            .parse_path_matches(self.excluded_files_editor.read(cx).text(cx), cx)
-            .unwrap_or_default();
-        (included, excluded)
-    }
-
     fn parse_path_matches(&self, text: String, cx: &App) -> anyhow::Result<PathMatcher> {
         let path_style = self.entity.read(cx).project.read(cx).path_style(cx);
         let queries = split_glob_patterns(&text)
@@ -2284,33 +2221,6 @@ impl ProjectSearchView {
         });
         let editor_handle = self.query_editor.focus_handle(cx);
         window.focus(&editor_handle, cx);
-    }
-
-    /// Apply some state (from the textfinder) to the project search UI
-    pub(crate) fn adopt_text_finder_state(
-        &mut self,
-        search_options: SearchOptions,
-        active_query: Option<SearchQuery>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.search_options = search_options;
-        self.adjust_query_regex_language(cx);
-        if let Some(query) = active_query {
-            let query_text = query.as_str().to_string();
-            self.entity.update(cx, |search, _| {
-                search.active_query = Some(query.clone());
-                search.last_search_query_text = Some(query_text.clone());
-                search.phase = SearchPhase::Confirmed;
-                search.search_id += 1;
-            });
-            self.set_search_editor(SearchInputKind::Query, &query_text, window, cx);
-            self.last_search_signature = Some(self.search_signature(cx));
-            self.focus_results_editor(window, cx);
-        } else {
-            self.focus_query_editor(window, cx);
-        }
-        self.entity_changed(window, cx);
     }
 
     fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2985,20 +2895,6 @@ impl ProjectSearchBar {
             })
         }
     }
-
-    fn open_text_finder(
-        &mut self,
-        _: &OpenTextFinder,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(search) = &self.active_project_search else {
-            tracing::warn!("active_project_search was none");
-            return;
-        };
-
-        TextFinder::open_from_project_search(Entity::clone(search), window, cx).detach();
-    }
 }
 
 impl Render for ProjectSearchBar {
@@ -3386,7 +3282,7 @@ impl Render for ProjectSearchBar {
             })
             .on_action(cx.listener(Self::select_next_match))
             .on_action(cx.listener(Self::select_prev_match))
-            .on_action(cx.listener(Self::open_text_finder))
+            .on_action(cx.listener(Self::add_to_agent))
             .child(search_line)
             .children(query_error_line)
             .children(replace_line)

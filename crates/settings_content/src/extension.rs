@@ -8,14 +8,14 @@ use settings_macros::{MergeFrom, with_fallible_options};
 #[with_fallible_options]
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct ExtensionSettingsContent {
-    /// The extensions that should be automatically installed by Fly Code.
+    /// The official extensions that Fly Code installs when it starts, by their IDs.
     ///
-    /// This is used to make functionality provided by extensions (e.g., language support)
-    /// available out-of-the-box.
-    ///
-    /// Default: { "html": true }
+    /// Default: {}
     #[serde(default)]
     pub auto_install_extensions: HashMap<Arc<str>, bool>,
+    /// Whether each official extension is kept up to date, by its ID.
+    ///
+    /// Default: {}, which updates all of them
     #[serde(default)]
     pub auto_update_extensions: HashMap<Arc<str>, bool>,
     /// The capabilities granted to extensions.

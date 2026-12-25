@@ -8,6 +8,7 @@ use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
     ui_scrollbar_settings_from_raw,
 };
+use flycode_actions::agent_panel::AddToAgent;
 use gpui::{
     Action, AnyElement, App, ClipboardEntry, Corners, DismissEvent, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Font, KeyContext, KeyDownEvent, Keystroke, MouseButton,
@@ -49,7 +50,9 @@ use ui::{
 use util::ResultExt;
 use workspace::{
     CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
-    ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
+    ToolbarItemLocation, Workspace, WorkspaceId,
+    agent_context::{ContextItem, add_to_agent},
+    delete_unloaded_items,
     item::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
     },
@@ -463,12 +466,6 @@ impl TerminalView {
         self.rename_editor.is_some()
     }
 
-    pub fn rename_editor_is_focused(&self, window: &Window, cx: &App) -> bool {
-        self.rename_editor
-            .as_ref()
-            .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
-    }
-
     fn finish_renaming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.rename_editor.take() else {
             return;
@@ -571,6 +568,9 @@ impl TerminalView {
                 .action("Open Output in Editor", Box::new(OpenOutputInEditor))
                 .when(has_selection, |menu| {
                     menu.action("Open Selection in Editor", Box::new(OpenSelectionInEditor))
+                })
+                .when(self.workspace.upgrade().is_some(), |menu| {
+                    menu.action("Add to Agent", Box::new(AddToAgent))
                 })
                 .when(
                     !self.read_only && !matches!(self.mode, TerminalMode::Embedded { .. }),
@@ -791,6 +791,30 @@ impl TerminalView {
     ) {
         let content = self.terminal.read(cx).get_content();
         self.open_text_in_editor(content, window, cx);
+    }
+
+    /// Hands the selected text to the agent. Without a selection it is the output of the task, or
+    /// of the last command.
+    fn add_to_agent(&mut self, _: &AddToAgent, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = self.terminal.read(cx);
+        let item = if let Some(text) = terminal.selection_text() {
+            ContextItem::snippet_from_end("Terminal Selection", text)
+        } else if let Some(task) = terminal.task() {
+            let state = match task.status {
+                TaskStatus::Running => "Running",
+                TaskStatus::Completed { success: true } => "Finished",
+                TaskStatus::Completed { success: false } => "Failed",
+                TaskStatus::Unknown => "Stopped",
+            };
+            let title = format!("{state}: {}", task.spawned_task.label);
+            ContextItem::snippet_from_end(title, &terminal.get_content())
+        } else {
+            ContextItem::snippet_from_end("Terminal Output", &terminal.last_output())
+        };
+        match item {
+            Some(item) => add_to_agent(&self.workspace, vec![item], window, cx),
+            None => cx.propagate(),
+        }
     }
 
     fn open_selection_in_editor(
@@ -1394,6 +1418,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::toggle_vi_mode))
             .on_action(cx.listener(TerminalView::open_output_in_editor))
             .on_action(cx.listener(TerminalView::open_selection_in_editor))
+            .on_action(cx.listener(TerminalView::add_to_agent))
             .on_action(cx.listener(TerminalView::show_character_palette))
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
@@ -1575,6 +1600,7 @@ impl Item for TerminalView {
                     .relative()
                     .child(
                         Label::new(title)
+                            .size(LabelSize::Small)
                             .single_line()
                             .color(params.text_color())
                             .when(self.is_renaming(), |this| this.alpha(0.)),
@@ -1695,7 +1721,6 @@ impl Item for TerminalView {
                                 let new_pane = terminal_panel::new_terminal_pane(
                                     workspace, project, is_zoomed, window, cx,
                                 );
-                                terminal_panel.apply_tab_bar_buttons(&new_pane, cx);
                                 terminal_panel
                                     .center
                                     .split(&this_pane, &new_pane, split_direction);

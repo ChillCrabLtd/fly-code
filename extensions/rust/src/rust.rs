@@ -34,7 +34,11 @@ impl RustExtension {
                 require_assets: true,
                 pre_release: false,
             },
-        )?;
+        );
+        let release = match release {
+            Ok(release) => release,
+            Err(error) => return installed_binary_path().ok_or(error),
+        };
 
         let (os, architecture) = zed::current_platform();
         let architecture_name = match architecture {
@@ -134,6 +138,23 @@ fn remove_other_versions(current_version_directory: &str) {
             }
         }
     }
+}
+
+/// A server that was downloaded before, for when the latest version cannot be looked up.
+fn installed_binary_path() -> Option<String> {
+    fs::read_dir(".")
+        .ok()?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter_map(|directory| {
+            let _version = directory.strip_prefix("rust-analyzer-")?;
+            let executable_name = match zed::current_platform().0 {
+                zed::Os::Windows => "rust-analyzer.exe",
+                _ => SERVER_NAME,
+            };
+            Some(format!("{directory}/{executable_name}"))
+        })
+        .find(|path| fs::metadata(path).is_ok_and(|stat| stat.is_file()))
 }
 
 impl zed::Extension for RustExtension {

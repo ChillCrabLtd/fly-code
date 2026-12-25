@@ -3,7 +3,8 @@ use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture};
 use git::{
-    repository::RepoPath,
+    Oid,
+    repository::{MergeBase, RepoPath},
     status::{DiffTreeType, FileStatus, StatusCode, TrackedStatus, TreeDiff, TreeDiffStatus},
 };
 use gpui::{
@@ -46,6 +47,8 @@ pub struct DiffBufferList {
     statuses_by_path: Option<SumTree<StatusEntry>>,
     tree_diff_base_task: Option<Task<()>>,
     tree_diff_error: Option<SharedString>,
+    merge_bases: Vec<MergeBase>,
+    picked_merge_base: Option<Oid>,
     _subscription: Subscription,
     update_needed: postage::watch::Sender<()>,
     _task: Task<()>,
@@ -105,6 +108,8 @@ impl DiffBufferList {
             statuses_by_path: None,
             tree_diff_base_task: None,
             tree_diff_error: None,
+            merge_bases: Vec::new(),
+            picked_merge_base: None,
             _subscription: git_store_subscription,
             _task: worker,
             update_needed: send,
@@ -131,6 +136,8 @@ impl DiffBufferList {
         self.statuses_by_path = None;
         self.tree_diff_base_task = None;
         self.tree_diff_error = None;
+        self.merge_bases = Vec::new();
+        self.picked_merge_base = None;
         cx.emit(BranchDiffEvent::FileListChanged);
         *self.update_needed.borrow_mut() = ();
     }
@@ -146,6 +153,8 @@ impl DiffBufferList {
         self.statuses_by_path = None;
         self.tree_diff_base_task = None;
         self.tree_diff_error = None;
+        self.merge_bases = Vec::new();
+        self.picked_merge_base = None;
         self.diff_base = diff_base;
 
         cx.emit(BranchDiffEvent::DiffBaseChanged);
@@ -236,7 +245,7 @@ impl DiffBufferList {
                 return;
             };
             log::error!("failed to load tree diff: {error:#}");
-            let error = SharedString::from(format!("{error:#}"));
+            let error = SharedString::from(format!("{error:#}").trim().to_string());
             this.update(cx, |this, cx| {
                 if this.tree_diff_error.as_ref() != Some(&error) {
                     this.tree_diff_error = Some(error);
@@ -256,6 +265,29 @@ impl DiffBufferList {
         self.tree_diff_error.as_ref()
     }
 
+    /// The commits from which the base and the checked out commit have diverged, if they are known.
+    pub fn merge_bases(&self) -> &[MergeBase] {
+        &self.merge_bases
+    }
+
+    /// The commit that the files are compared with.
+    pub fn merge_base(&self) -> Option<&MergeBase> {
+        self.merge_bases
+            .iter()
+            .find(|base| Some(base.commit) == self.picked_merge_base)
+            .or_else(|| self.merge_bases.first())
+    }
+
+    /// Compares with another one of the common commits.
+    pub fn pick_merge_base(&mut self, commit: Oid, cx: &mut Context<Self>) {
+        if self.merge_base().is_some_and(|base| base.commit == commit) {
+            return;
+        }
+        self.picked_merge_base = Some(commit);
+        cx.notify();
+        *self.update_needed.borrow_mut() = ();
+    }
+
     /// Whether a merge-base list is still waiting for its first tree diff, so
     /// `load_buffers` can't list any files yet.
     pub fn is_awaiting_tree_diff(&self) -> bool {
@@ -272,9 +304,24 @@ impl DiffBufferList {
     }
 
     pub async fn reload_tree_diff(this: WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
+        let merge_bases = this.update(cx, |this, cx| {
+            let DiffBase::Merge { base_ref } = &this.diff_base else {
+                return None;
+            };
+            let (repo, base_ref) = (this.repo.as_ref()?, base_ref.clone());
+            Some(repo.update(cx, |repo, _| repo.merge_bases(base_ref)))
+        })?;
+        if let Some(merge_bases) = merge_bases {
+            let merge_bases = merge_bases.await??;
+            this.update(cx, |this, _| this.merge_bases = merge_bases)?;
+        }
         let tasks = this.update(cx, |this, cx| {
             let DiffBase::Merge { base_ref } = this.diff_base.clone() else {
                 return None;
+            };
+            let base_ref = match this.merge_base() {
+                Some(base) => base.commit.to_string().into(),
+                None => base_ref,
             };
             let Some(repo) = this.repo.as_ref() else {
                 this.committed_tree_diff.take();

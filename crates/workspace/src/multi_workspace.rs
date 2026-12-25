@@ -2,12 +2,11 @@ use anyhow::{Context as _, Result};
 use fs::Fs;
 
 use gpui::{
-    AnyView, App, Context, Corners, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity,
-    Window, WindowId, deferred, px,
+    AnyView, App, Context, Corners, Entity, EntityId, EventEmitter, ManagedView, Render,
+    Subscription, Task, TaskExt, WeakEntity, Window, WindowId, deferred,
 };
+use project::Project;
 pub use project::ProjectGroupKey;
-use project::{Project, WorktreePaths};
 use remote::RemoteConnectionOptions;
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -16,27 +15,12 @@ use ui::prelude::*;
 use util::ResultExt;
 use util::path_list::PathList;
 
-const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
-
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
     OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
     client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
 };
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum SidebarSide {
-    #[default]
-    Left,
-    Right,
-}
-
-#[derive(Default)]
-pub struct SidebarRenderState {
-    pub open: bool,
-    pub side: SidebarSide,
-}
 
 pub enum MultiWorkspaceEvent {
     ActiveWorkspaceChanged {
@@ -45,166 +29,6 @@ pub enum MultiWorkspaceEvent {
     WorkspaceAdded(Entity<Workspace>),
     WorkspaceRemoved(EntityId),
     ProjectGroupsChanged,
-}
-
-pub enum SidebarEvent {
-    SerializeNeeded,
-}
-
-pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
-    fn width(&self, cx: &App) -> Pixels;
-    fn set_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>);
-    fn has_notifications(&self, cx: &App) -> bool;
-    fn side(&self, _cx: &App) -> SidebarSide;
-
-    fn is_threads_list_view_active(&self) -> bool {
-        true
-    }
-    /// Whether the sidebar still lists, under the old group, saved threads or terminals that do not move with the re-keyed workspace.
-    fn retains_project_group(
-        &self,
-        _old_worktree_paths: &WorktreePaths,
-        _new_git_worktree_paths: &WorktreePaths,
-        _cx: &App,
-    ) -> bool {
-        false
-    }
-    /// Makes focus reset back to the search editor upon toggling the sidebar from outside
-    fn prepare_for_focus(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
-    /// Activates the next or previous project.
-    fn cycle_project(&mut self, _forward: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
-
-    /// Activates the next or previous thread in sidebar order.
-    fn cycle_thread(&mut self, _forward: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
-
-    /// Return an opaque JSON blob of sidebar-specific state to persist.
-    fn serialized_state(&self, _cx: &App) -> Option<String> {
-        None
-    }
-
-    /// Restore sidebar state from a previously-serialized blob.
-    fn restore_serialized_state(
-        &mut self,
-        _state: &str,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-    }
-}
-
-pub trait SidebarHandle: 'static + Send + Sync {
-    fn width(&self, cx: &App) -> Pixels;
-    fn set_width(&self, width: Option<Pixels>, cx: &mut App);
-    fn focus_handle(&self, cx: &App) -> FocusHandle;
-    fn focus(&self, window: &mut Window, cx: &mut App);
-    fn prepare_for_focus(&self, window: &mut Window, cx: &mut App);
-    fn has_notifications(&self, cx: &App) -> bool;
-    fn to_any(&self) -> AnyView;
-    fn entity_id(&self) -> EntityId;
-    fn cycle_project(&self, forward: bool, window: &mut Window, cx: &mut App);
-    fn cycle_thread(&self, forward: bool, window: &mut Window, cx: &mut App);
-
-    fn is_threads_list_view_active(&self, cx: &App) -> bool;
-    fn retains_project_group(
-        &self,
-        old_worktree_paths: &WorktreePaths,
-        new_git_worktree_paths: &WorktreePaths,
-        cx: &App,
-    ) -> bool;
-
-    fn side(&self, cx: &App) -> SidebarSide;
-    fn serialized_state(&self, cx: &App) -> Option<String>;
-    fn restore_serialized_state(&self, state: &str, window: &mut Window, cx: &mut App);
-}
-
-#[derive(Clone)]
-pub struct DraggedSidebar;
-
-impl Render for DraggedSidebar {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        gpui::Empty
-    }
-}
-
-impl<T: Sidebar> SidebarHandle for Entity<T> {
-    fn width(&self, cx: &App) -> Pixels {
-        self.read(cx).width(cx)
-    }
-
-    fn set_width(&self, width: Option<Pixels>, cx: &mut App) {
-        self.update(cx, |this, cx| this.set_width(width, cx))
-    }
-
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.read(cx).focus_handle(cx)
-    }
-
-    fn focus(&self, window: &mut Window, cx: &mut App) {
-        let handle = self.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-    }
-
-    fn prepare_for_focus(&self, window: &mut Window, cx: &mut App) {
-        self.update(cx, |this, cx| this.prepare_for_focus(window, cx));
-    }
-
-    fn has_notifications(&self, cx: &App) -> bool {
-        self.read(cx).has_notifications(cx)
-    }
-
-    fn to_any(&self) -> AnyView {
-        self.clone().into()
-    }
-
-    fn entity_id(&self) -> EntityId {
-        Entity::entity_id(self)
-    }
-
-    fn cycle_project(&self, forward: bool, window: &mut Window, cx: &mut App) {
-        let entity = self.clone();
-        window.defer(cx, move |window, cx| {
-            entity.update(cx, |this, cx| {
-                this.cycle_project(forward, window, cx);
-            });
-        });
-    }
-
-    fn cycle_thread(&self, forward: bool, window: &mut Window, cx: &mut App) {
-        let entity = self.clone();
-        window.defer(cx, move |window, cx| {
-            entity.update(cx, |this, cx| {
-                this.cycle_thread(forward, window, cx);
-            });
-        });
-    }
-
-    fn is_threads_list_view_active(&self, cx: &App) -> bool {
-        self.read(cx).is_threads_list_view_active()
-    }
-
-    fn retains_project_group(
-        &self,
-        old_worktree_paths: &WorktreePaths,
-        new_git_worktree_paths: &WorktreePaths,
-        cx: &App,
-    ) -> bool {
-        self.read(cx)
-            .retains_project_group(old_worktree_paths, new_git_worktree_paths, cx)
-    }
-
-    fn side(&self, cx: &App) -> SidebarSide {
-        self.read(cx).side(cx)
-    }
-
-    fn serialized_state(&self, cx: &App) -> Option<String> {
-        self.read(cx).serialized_state(cx)
-    }
-
-    fn restore_serialized_state(&self, state: &str, window: &mut Window, cx: &mut App) {
-        self.update(cx, |this, cx| {
-            this.restore_serialized_state(state, window, cx)
-        })
-    }
 }
 
 #[derive(Clone)]
@@ -252,32 +76,17 @@ pub struct MultiWorkspace {
     /// chrome ownership, as that might cause a double lease. Kept in sync with
     /// `active_workspace`.
     active_workspace_id: Rc<Cell<EntityId>>,
-    sidebar: Option<Box<dyn SidebarHandle>>,
-    sidebar_open: bool,
-    sidebar_overlay: Option<AnyView>,
+    /// Whether the workspaces of this window stay open when another one is shown.
+    keeps_workspaces: bool,
     pending_bindings_popup: Option<AnyView>,
     pending_removal_tasks: Vec<Task<()>>,
     _serialize_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
-    previous_focus_handle: Option<FocusHandle>,
 }
 
 impl EventEmitter<MultiWorkspaceEvent> for MultiWorkspace {}
 
 impl MultiWorkspace {
-    pub fn sidebar_side(&self, cx: &App) -> SidebarSide {
-        self.sidebar
-            .as_ref()
-            .map_or(SidebarSide::Left, |s| s.side(cx))
-    }
-
-    pub fn sidebar_render_state(&self, cx: &App) -> SidebarRenderState {
-        SidebarRenderState {
-            open: self.sidebar_open() && self.multi_workspace_enabled(),
-            side: self.sidebar_side(cx),
-        }
-    }
-
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let release_subscription = cx.on_release(|this: &mut MultiWorkspace, _cx| {
             if let Some(task) = this._serialize_task.take() {
@@ -290,8 +99,8 @@ impl MultiWorkspace {
         Self::subscribe_to_workspace(&workspace, window, cx);
         let weak_self = cx.weak_entity();
         let active_workspace_id = Rc::new(Cell::new(workspace.entity_id()));
-        workspace.update(cx, |workspace, cx| {
-            workspace.set_multi_workspace(weak_self, active_workspace_id.clone(), cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.set_multi_workspace(weak_self, active_workspace_id.clone());
         });
         Self {
             window_id: window.window_handle().window_id(),
@@ -302,38 +111,12 @@ impl MultiWorkspace {
             }],
             project_groups: Vec::new(),
             active_workspace_id,
-            sidebar: None,
-            sidebar_open: false,
-            sidebar_overlay: None,
+            keeps_workspaces: false,
             pending_bindings_popup: None,
             pending_removal_tasks: Vec::new(),
             _serialize_task: None,
             _subscriptions: vec![release_subscription],
-            previous_focus_handle: None,
         }
-    }
-
-    pub fn register_sidebar<T: Sidebar>(&mut self, sidebar: Entity<T>, cx: &mut Context<Self>) {
-        self._subscriptions
-            .push(cx.observe(&sidebar, |_this, _, cx| {
-                cx.notify();
-            }));
-        self._subscriptions
-            .push(cx.subscribe(&sidebar, |this, _, event, cx| match event {
-                SidebarEvent::SerializeNeeded => {
-                    this.serialize(cx);
-                }
-            }));
-        self.sidebar = Some(Box::new(sidebar));
-    }
-
-    pub fn sidebar(&self) -> Option<&dyn SidebarHandle> {
-        self.sidebar.as_deref()
-    }
-
-    pub fn set_sidebar_overlay(&mut self, overlay: Option<AnyView>, cx: &mut Context<Self>) {
-        self.sidebar_overlay = overlay;
-        cx.notify();
     }
 
     /// Shows the which-key popup for the pending key sequence. It is drawn above the modal layer
@@ -350,140 +133,22 @@ impl MultiWorkspace {
         self.pending_bindings_popup.as_ref()
     }
 
-    pub fn sidebar_open(&self) -> bool {
-        self.sidebar_open
+    pub fn keeps_workspaces(&self) -> bool {
+        self.keeps_workspaces
     }
 
-    pub fn sidebar_has_notifications(&self, cx: &App) -> bool {
-        self.sidebar
-            .as_ref()
-            .map_or(false, |s| s.has_notifications(cx))
-    }
-
-    pub fn is_threads_list_view_active(&self, cx: &App) -> bool {
-        self.sidebar
-            .as_ref()
-            .map_or(false, |s| s.is_threads_list_view_active(cx))
-    }
-
-    /// Multi-workspace windows only exist when something has registered a
-    /// sidebar to switch between them. Fly Code registers none, so every
-    /// window holds a single workspace and no sidebar toggle is shown. Test
-    /// builds keep the behavior on so the multi-workspace tests still cover it.
+    /// Whether a window can hold several workspaces. Every window of Fly Code holds a single one,
+    /// so this is only on in test builds, whose tests cover moving between workspaces.
     pub fn multi_workspace_enabled(&self) -> bool {
-        self.sidebar.is_some() || cfg!(any(test, feature = "test-support"))
+        cfg!(any(test, feature = "test-support"))
     }
 
-    pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multi_workspace_enabled() {
-            return;
-        }
-
-        if self.sidebar_open() {
-            self.close_sidebar(window, cx);
-        } else {
-            self.previous_focus_handle = window.focused(cx);
-            self.open_sidebar(cx);
-            if let Some(sidebar) = &self.sidebar {
-                sidebar.prepare_for_focus(window, cx);
-                sidebar.focus(window, cx);
-            }
-        }
-    }
-
-    pub fn close_sidebar_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multi_workspace_enabled() {
-            return;
-        }
-
-        if self.sidebar_open() {
-            self.close_sidebar(window, cx);
-        }
-    }
-
-    pub fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multi_workspace_enabled() {
-            return;
-        }
-
-        if self.sidebar_open() {
-            let sidebar_is_focused = self
-                .sidebar
-                .as_ref()
-                .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx));
-
-            if sidebar_is_focused {
-                self.restore_previous_focus(false, window, cx);
-            } else {
-                self.previous_focus_handle = window.focused(cx);
-                if let Some(sidebar) = &self.sidebar {
-                    sidebar.prepare_for_focus(window, cx);
-                    sidebar.focus(window, cx);
-                }
-            }
-        } else {
-            self.previous_focus_handle = window.focused(cx);
-            self.open_sidebar(cx);
-            if let Some(sidebar) = &self.sidebar {
-                sidebar.prepare_for_focus(window, cx);
-                sidebar.focus(window, cx);
-            }
-        }
-    }
-
-    pub fn open_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.apply_open_sidebar(cx);
-    }
-
-    /// Restores the sidebar to open state from persisted session data.
-    pub(crate) fn restore_open_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.apply_open_sidebar(cx);
-    }
-
-    fn apply_open_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_open = true;
+    /// Keeps the workspaces of this window open when another one is shown.
+    pub fn keep_workspaces(&mut self, cx: &mut Context<Self>) {
+        self.keeps_workspaces = true;
         self.retain_active_workspace(cx);
-        let sidebar_focus_handle = self.sidebar.as_ref().map(|s| s.focus_handle(cx));
-        for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
-            workspace.update(cx, |workspace, _cx| {
-                workspace.set_sidebar_focus_handle(sidebar_focus_handle.clone());
-            });
-        }
         self.serialize(cx);
         cx.notify();
-    }
-
-    pub fn close_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_open = false;
-        for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
-            workspace.update(cx, |workspace, _cx| {
-                workspace.set_sidebar_focus_handle(None);
-            });
-        }
-        let sidebar_has_focus = self
-            .sidebar
-            .as_ref()
-            .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx));
-        if sidebar_has_focus {
-            self.restore_previous_focus(true, window, cx);
-        } else {
-            self.previous_focus_handle.take();
-        }
-        self.serialize(cx);
-        cx.notify();
-    }
-
-    fn restore_previous_focus(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let focus_handle = if clear {
-            self.previous_focus_handle.take()
-        } else {
-            self.previous_focus_handle.clone()
-        };
-
-        match focus_handle.filter(|focus_handle| focus_handle.is_rendered(window)) {
-            Some(previous_focus) => previous_focus.focus(window, cx),
-            None => self.focus_active_workspace(window, cx),
-        }
     }
 
     pub fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
@@ -531,12 +196,7 @@ impl MultiWorkspace {
                             .cloned();
                         let old_key =
                             ProjectGroupKey::from_worktree_paths(old_worktree_paths, host);
-                        this.handle_project_group_key_change(
-                            &workspace,
-                            &old_key,
-                            old_worktree_paths,
-                            cx,
-                        );
+                        this.handle_project_group_key_change(&workspace, &old_key, cx);
                     }
                 }
                 _ => {}
@@ -556,7 +216,6 @@ impl MultiWorkspace {
         &mut self,
         workspace: &Entity<Workspace>,
         old_key: &ProjectGroupKey,
-        old_worktree_paths: &WorktreePaths,
         cx: &mut Context<Self>,
     ) {
         if !self.is_workspace_retained(workspace) {
@@ -568,13 +227,7 @@ impl MultiWorkspace {
             return;
         }
 
-        let project = workspace.read(cx).project().read(cx);
-        let new_git_worktree_paths = project.git_worktree_paths(cx);
-        let sidebar_retains_old_key = project.is_local()
-            && self.sidebar.as_ref().is_some_and(|sidebar| {
-                sidebar.retains_project_group(old_worktree_paths, &new_git_worktree_paths, cx)
-            });
-        self.rekey_project_group(old_key, &new_key, sidebar_retains_old_key, cx);
+        self.rekey_project_group(old_key, &new_key, cx);
         self.serialize(cx);
         cx.notify();
     }
@@ -632,12 +285,11 @@ impl MultiWorkspace {
     /// group always wins. Otherwise the old key's state is preserved
     /// — it represents the group the user or system just acted on.
     /// The losing group is removed, and the winner is re-keyed in
-    /// place to preserve sidebar order.
+    /// place to preserve their order.
     fn rekey_project_group(
         &mut self,
         old_key: &ProjectGroupKey,
         new_key: &ProjectGroupKey,
-        sidebar_retains_old_key: bool,
         cx: &App,
     ) {
         if old_key == new_key {
@@ -660,25 +312,6 @@ impl MultiWorkspace {
             .held
             .iter()
             .any(|held| held.pinned && held.workspace.read(cx).project_group_key(cx) == *old_key);
-        if sidebar_retains_old_key && !other_workspace_needs_old_key {
-            let old_group = self
-                .project_groups
-                .iter()
-                .enumerate()
-                .find(|(_, group)| group.key == *old_key)
-                .map(|(index, group)| (index, group.expanded));
-            if !new_key_exists && let Some((old_index, expanded)) = old_group {
-                self.project_groups.insert(
-                    old_index,
-                    ProjectGroupState {
-                        key: new_key.clone(),
-                        expanded,
-                    },
-                );
-            }
-            return;
-        }
-
         if new_key_exists {
             let active_key = self.workspace().read(cx).project_group_key(cx);
             if active_key == *new_key {
@@ -755,18 +388,8 @@ impl MultiWorkspace {
         Self::subscribe_to_workspace(workspace, window, cx);
         let weak_self = cx.weak_entity();
         let active_workspace_id = self.active_workspace_id.clone();
-        workspace.update(cx, |workspace, cx| {
-            workspace.set_multi_workspace(weak_self, active_workspace_id, cx);
-        });
-
-        let entity = cx.entity();
-        cx.defer({
-            let workspace = workspace.clone();
-            move |cx| {
-                entity.update(cx, |this, cx| {
-                    this.sync_sidebar_to_workspace(&workspace, cx);
-                })
-            }
+        workspace.update(cx, |workspace, _| {
+            workspace.set_multi_workspace(weak_self, active_workspace_id);
         });
     }
 
@@ -1283,7 +906,7 @@ impl MultiWorkspace {
 
     /// Adds a workspace to this window as persistent without changing which
     /// workspace is active. Unlike `activate()`, this always inserts into the
-    /// persistent list regardless of sidebar state — it's used for system-
+    /// persistent list in every case — it's used for system-
     /// initiated additions like deserialization and worktree discovery.
     pub fn add(&mut self, workspace: Entity<Workspace>, window: &Window, cx: &mut Context<Self>) {
         if self.is_workspace_retained(&workspace) {
@@ -1350,7 +973,7 @@ impl MultiWorkspace {
 
     /// Promotes the currently active workspace to persistent if it is
     /// transient, so it is retained across workspace switches even when
-    /// the sidebar is closed. No-op if the workspace is already persistent.
+    /// workspaces are not kept. No-op if the workspace is already persistent.
     pub fn retain_active_workspace(&mut self, cx: &mut Context<Self>) {
         let index = self.displayed_index();
         if self.held[index].pinned {
@@ -1393,15 +1016,6 @@ impl MultiWorkspace {
         }
     }
 
-    fn sync_sidebar_to_workspace(&self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
-        if self.sidebar_open() {
-            let sidebar_focus_handle = self.sidebar.as_ref().map(|s| s.focus_handle(cx));
-            workspace.update(cx, |workspace, _| {
-                workspace.set_sidebar_focus_handle(sidebar_focus_handle);
-            });
-        }
-    }
-
     pub fn serialize(&mut self, cx: &mut Context<Self>) {
         self._serialize_task = Some(cx.spawn(async move |this, cx| {
             let Ok(task) = this.update(cx, |this, cx| this.serialize_now(cx)) else {
@@ -1424,8 +1038,7 @@ impl MultiWorkspace {
                     )
                 })
                 .collect::<Vec<_>>(),
-            sidebar_open: self.sidebar_open,
-            sidebar_state: self.sidebar.as_ref().and_then(|s| s.serialized_state(cx)),
+            sidebar_open: self.keeps_workspaces,
         };
         let window_id = self.window_id;
         let kvp = db::kvp::KeyValueStore::global(cx);
@@ -2001,76 +1614,6 @@ impl MultiWorkspace {
 
 impl Render for MultiWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let multi_workspace_enabled = self.multi_workspace_enabled();
-        let sidebar_side = self.sidebar_side(cx);
-        let sidebar_on_right = sidebar_side == SidebarSide::Right;
-
-        let sidebar: Option<AnyElement> = if multi_workspace_enabled && self.sidebar_open() {
-            self.sidebar.as_ref().map(|sidebar_handle| {
-                let weak = cx.weak_entity();
-
-                let sidebar_width = sidebar_handle.width(cx);
-                let resize_handle = deferred(
-                    div()
-                        .id("sidebar-resize-handle")
-                        .absolute()
-                        .when(!sidebar_on_right, |el| {
-                            el.right(-SIDEBAR_RESIZE_HANDLE_SIZE / 2.)
-                        })
-                        .when(sidebar_on_right, |el| {
-                            el.left(-SIDEBAR_RESIZE_HANDLE_SIZE / 2.)
-                        })
-                        .top(px(0.))
-                        .h_full()
-                        .w(SIDEBAR_RESIZE_HANDLE_SIZE)
-                        .cursor_col_resize()
-                        .on_drag(DraggedSidebar, |dragged, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.new(|_| dragged.clone())
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_up(MouseButton::Left, move |event, _, cx| {
-                            if event.click_count == 2 {
-                                weak.update(cx, |this, cx| {
-                                    if let Some(sidebar) = this.sidebar.as_mut() {
-                                        sidebar.set_width(None, cx);
-                                    }
-                                    this.serialize(cx);
-                                })
-                                .ok();
-                                cx.stop_propagation();
-                            } else {
-                                weak.update(cx, |this, cx| {
-                                    this.serialize(cx);
-                                })
-                                .ok();
-                            }
-                        })
-                        .occlude(),
-                );
-
-                div()
-                    .id("sidebar-container")
-                    .relative()
-                    .h_full()
-                    .w(sidebar_width)
-                    .flex_shrink_0()
-                    .child(sidebar_handle.to_any())
-                    .child(resize_handle)
-                    .into_any_element()
-            })
-        } else {
-            None
-        };
-
-        let (left_sidebar, right_sidebar) = if sidebar_on_right {
-            (None, sidebar)
-        } else {
-            (sidebar, None)
-        };
-
         let ui_font = theme_settings::setup_ui_font(window, cx);
         let text_color = cx.theme().colors().text;
 
@@ -2085,10 +1628,10 @@ impl Render for MultiWorkspace {
             )
         };
         let rounded_corners = Corners {
-            top_left: has_title_bar || left_sidebar.is_some(),
-            top_right: has_title_bar || right_sidebar.is_some(),
-            bottom_right: has_status_bar || right_sidebar.is_some(),
-            bottom_left: has_status_bar || left_sidebar.is_some(),
+            top_left: has_title_bar,
+            top_right: has_title_bar,
+            bottom_right: has_status_bar,
+            bottom_left: has_status_bar,
         };
 
         client_side_decorations_with_rounded_corners(
@@ -2098,27 +1641,6 @@ impl Render for MultiWorkspace {
                 .font(ui_font)
                 .text_color(text_color)
                 .on_action(cx.listener(Self::close_window))
-                .when(
-                    self.sidebar_open() && self.multi_workspace_enabled(),
-                    |this| {
-                        this.on_drag_move(cx.listener(
-                            move |this: &mut Self,
-                                  e: &DragMoveEvent<DraggedSidebar>,
-                                  window,
-                                  cx| {
-                                if let Some(sidebar) = &this.sidebar {
-                                    let new_width = if sidebar_on_right {
-                                        window.viewport_size().width - e.event.position.x
-                                    } else {
-                                        e.event.position.x
-                                    };
-                                    sidebar.set_width(Some(new_width), cx);
-                                }
-                            },
-                        ))
-                    },
-                )
-                .children(left_sidebar)
                 .child(
                     div()
                         .flex()
@@ -2127,21 +1649,7 @@ impl Render for MultiWorkspace {
                         .overflow_hidden()
                         .child(self.workspace().clone()),
                 )
-                .children(right_sidebar)
                 .child(self.workspace().read(cx).modal_layer.clone())
-                .children(self.sidebar_overlay.as_ref().map(|view| {
-                    deferred(div().absolute().size_full().inset_0().occlude().child(
-                        v_flex().h(px(0.0)).top_20().items_center().child(
-                            h_flex().occlude().child(view.clone()).on_mouse_down(
-                                MouseButton::Left,
-                                |_, _, cx| {
-                                    cx.stop_propagation();
-                                },
-                            ),
-                        ),
-                    ))
-                    .with_priority(2)
-                }))
                 .children(
                     self.pending_bindings_popup
                         .clone()

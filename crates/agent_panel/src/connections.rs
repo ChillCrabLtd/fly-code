@@ -1,22 +1,25 @@
 //! Runs the agents of a workspace and answers what they ask outside of a session.
 
+use crate::question::Question;
 use acp_thread::{
-    AcpThread, AgentConnection, AgentSessionInfo, AgentSessionListRequest, AuthRequired,
-    ElicitationEntryId, ElicitationStatus, ElicitationStore, ElicitationStoreEvent, auth_methods,
+    AcpThread, AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
+    AuthRequired, CursorUse, ElicitationStoreEvent, ExistingSession, auth_methods,
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::{AgentServer, AgentServerDelegate, CustomAgentServer};
 use anyhow::{Context as _, Result, anyhow};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use futures::{FutureExt as _, future::Shared};
 use gpui::{
-    AnyWindowHandle, App, Context, Entity, EventEmitter, PromptLevel, SharedString, Subscription,
+    AnyWindowHandle, App, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription,
     Task, WeakEntity, Window,
 };
 use project::{AgentId, Project, agent_server_store::AgentServersUpdated};
-use std::rc::Rc;
-use util::ResultExt as _;
+use std::{path::PathBuf, rc::Rc};
 use workspace::Workspace;
+
+/// How many pages of earlier sessions are asked for. Agents decide how long a page is.
+const MAX_HISTORY_PAGES: usize = 10;
 
 /// Why an agent or a session could not be started.
 #[derive(Clone, Debug)]
@@ -88,17 +91,32 @@ pub(crate) enum ConnectionsEvent {
 
 pub(crate) struct AgentConnections {
     workspace: WeakEntity<Workspace>,
-    window: AnyWindowHandle,
+    pub(crate) window: AnyWindowHandle,
     project: Entity<Project>,
     connections: HashMap<AgentId, ConnectionTask>,
     open: HashMap<AgentId, OpenConnection>,
+    /// Questions that belong to no session, oldest first.
+    pub(crate) questions: Vec<(AgentId, Entity<Question>)>,
 }
 
 struct OpenConnection {
     connection: Rc<dyn AgentConnection>,
     past_sessions: Vec<AgentSessionInfo>,
+    history: HistoryState,
+    _load_history: Task<()>,
     _elicitations: Option<Subscription>,
     _session_updates: Option<Task<()>>,
+}
+
+/// How far the list of an agent's earlier sessions has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryState {
+    /// The agent does not keep sessions, or does not list them.
+    Unsupported,
+    /// Nothing was loaded yet. When the list is loaded again, the old one stays until then.
+    Loading,
+    Loaded,
+    Failed(SharedString),
 }
 
 impl EventEmitter<ConnectionsEvent> for AgentConnections {}
@@ -136,6 +154,7 @@ impl AgentConnections {
             project,
             connections: HashMap::default(),
             open: HashMap::default(),
+            questions: Vec::new(),
         }
     }
 
@@ -226,15 +245,13 @@ impl AgentConnections {
         cx: &mut Context<Self>,
     ) {
         let elicitations = connection.request_elicitations().map(|store| {
-            cx.subscribe(&store, |this, store, event, cx| {
-                if let ElicitationStoreEvent::ElicitationRequested(id) = event {
-                    answer_elicitation(
-                        ElicitationOwner::Connection(store),
-                        id.clone(),
-                        this.window,
-                        cx,
-                    );
+            let agent = agent.clone();
+            cx.subscribe(&store, move |this, store, event, cx| match event {
+                ElicitationStoreEvent::ElicitationRequested(id) => {
+                    this.add_question(agent.clone(), store, id.clone(), cx);
                 }
+                ElicitationStoreEvent::ElicitationResponded(id) => this.remove_question(id, cx),
+                ElicitationStoreEvent::ElicitationUpdated(_) => {}
             })
         });
         let session_updates = connection
@@ -259,6 +276,8 @@ impl AgentConnections {
             OpenConnection {
                 connection,
                 past_sessions: Vec::new(),
+                history: HistoryState::Unsupported,
+                _load_history: Task::ready(()),
                 _elicitations: elicitations,
                 _session_updates: session_updates,
             },
@@ -269,15 +288,91 @@ impl AgentConnections {
     /// Forgets a connection, so that the next session starts the agent again.
     pub(crate) fn disconnect(&mut self, agent: &AgentId) {
         self.connections.remove(agent);
+        self.questions.retain(|(owner, _)| owner != agent);
         if let Some(open) = self.open.remove(agent) {
             open.connection.shutdown();
         }
     }
 
-    /// Whether the agent can list earlier sessions and open them again.
-    pub(crate) fn supports_history(&self, agent: &AgentId, cx: &mut App) -> bool {
+    /// The agents that run at the moment, with what is known about their earlier sessions.
+    pub(crate) fn histories(&self) -> impl Iterator<Item = (&AgentId, &HistoryState)> {
+        self.open.iter().map(|(agent, open)| (agent, &open.history))
+    }
+
+    /// Whether the agent keeps the names that the user gives to sessions.
+    pub(crate) fn supports_rename(&self, agent: &AgentId) -> bool {
+        self.open
+            .get(agent)
+            .is_some_and(|open| open.connection.supports_set_title())
+    }
+
+    /// Whether the agent can delete sessions for good.
+    pub(crate) fn supports_delete(&self, agent: &AgentId, cx: &mut App) -> bool {
         self.open.get(agent).is_some_and(|open| {
-            open.connection.supports_session_history() && open.connection.session_list(cx).is_some()
+            open.connection
+                .session_list(cx)
+                .is_some_and(|sessions| sessions.supports_delete())
+        })
+    }
+
+    /// Gives a session that is not open another name.
+    pub(crate) fn rename_past_session(
+        &mut self,
+        agent: &AgentId,
+        session: acp_v2::SessionId,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let Some(request) = self
+            .open
+            .get(agent)
+            .and_then(|open| open.connection.set_title(&session, title, cx))
+        else {
+            return Task::ready(Err(anyhow!("The agent does not rename sessions")));
+        };
+        let agent = agent.clone();
+        cx.spawn(async move |this, cx| {
+            let stored = request.await?;
+            this.update(cx, |this, cx| {
+                let past_sessions = this
+                    .open
+                    .get_mut(&agent)
+                    .map(|open| open.past_sessions.as_mut_slice())
+                    .unwrap_or_default();
+                for past in past_sessions {
+                    if past.session_id == session {
+                        past.title = Some(stored.clone());
+                    }
+                }
+                cx.notify();
+            })
+        })
+    }
+
+    pub(crate) fn delete_session(
+        &mut self,
+        agent: &AgentId,
+        session: acp_v2::SessionId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let Some(sessions) = self
+            .open
+            .get(agent)
+            .and_then(|open| open.connection.session_list(cx))
+            .filter(|sessions| sessions.supports_delete())
+        else {
+            return Task::ready(Err(anyhow!("The agent does not delete sessions")));
+        };
+        let request = sessions.delete_session(&session, cx);
+        let agent = agent.clone();
+        cx.spawn(async move |this, cx| {
+            request.await?;
+            this.update(cx, |this, cx| {
+                if let Some(open) = this.open.get_mut(&agent) {
+                    open.past_sessions.retain(|past| past.session_id != session);
+                }
+                cx.notify();
+            })
         })
     }
 
@@ -289,7 +384,13 @@ impl AgentConnections {
     }
 
     pub(crate) fn refresh_past_sessions(&mut self, agent: &AgentId, cx: &mut Context<Self>) {
-        let Some(open) = self.open.get(agent) else {
+        let cwd = self
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
+        let Some(open) = self.open.get_mut(agent) else {
             return;
         };
         if !open.connection.supports_session_history() {
@@ -298,36 +399,33 @@ impl AgentConnections {
         let Some(list) = open.connection.session_list(cx) else {
             return;
         };
-        let cwd = self
-            .project
-            .read(cx)
-            .visible_worktrees(cx)
-            .next()
-            .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
-        let sessions = list.list_sessions(
-            AgentSessionListRequest {
-                cwd,
-                ..Default::default()
-            },
-            cx,
-        );
+        if open.history != HistoryState::Loaded {
+            open.history = HistoryState::Loading;
+        }
         let agent = agent.clone();
-        cx.spawn(async move |this, cx| {
-            let Some(mut response) = sessions.await.log_err() else {
-                return;
-            };
-            response
-                .sessions
-                .sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        open._load_history = cx.spawn(async move |this, cx| {
+            let sessions = load_history(list, cwd, cx).await;
             this.update(cx, |this, cx| {
-                if let Some(open) = this.open.get_mut(&agent) {
-                    open.past_sessions = response.sessions;
-                    cx.notify();
+                let Some(open) = this.open.get_mut(&agent) else {
+                    return;
+                };
+                match sessions {
+                    Ok(sessions) => {
+                        open.past_sessions = sessions;
+                        open.history = HistoryState::Loaded;
+                    }
+                    Err(error) => {
+                        log::error!("Listing the sessions of {agent} failed: {error:#}");
+                        if open.history != HistoryState::Loaded {
+                            open.history = HistoryState::Failed(format!("{error:#}").into());
+                        }
+                    }
                 }
+                cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        cx.notify();
     }
 
     /// Starts the agent if needed, and opens a new session or the given earlier one.
@@ -376,6 +474,49 @@ impl AgentConnections {
         })
     }
 
+    /// Starts a session that knows the first `entry_count` entries of another one, or all of it.
+    pub(crate) fn fork_session(
+        &mut self,
+        agent: &AgentId,
+        source: Entity<AcpThread>,
+        entry_count: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<AcpThread>, StartError>> {
+        let connection = source.read(cx).connection().clone();
+        let cursor =
+            entry_count.and_then(|count| source.read(cx).cursor_at(count, CursorUse::Fork));
+        if entry_count.is_some() && cursor.is_none() {
+            let error = StartError::Failed("The agent cannot fork the session here.".into());
+            return Task::ready(Err(error));
+        }
+        let work_dirs = source
+            .read(cx)
+            .work_dirs()
+            .cloned()
+            .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
+        let title = source.read(cx).title();
+        let fork = connection
+            .clone()
+            .fork_session(&source, cursor, work_dirs.clone(), cx);
+        let agent = agent.clone();
+        cx.spawn(async move |this, cx| {
+            let fork = fork
+                .await
+                .map_err(|error| StartError::from_agent(error, connection.as_ref()))?;
+            match fork {
+                ExistingSession::Active(thread) => Ok(thread),
+                ExistingSession::ById(id) => {
+                    let mut session = AgentSessionInfo::new(id);
+                    session.work_dirs = Some(work_dirs);
+                    session.title = title;
+                    this.update(cx, |this, cx| this.open_session(&agent, Some(session), cx))
+                        .map_err(StartError::from)?
+                        .await
+                }
+            }
+        })
+    }
+
     pub(crate) fn authenticate(
         &mut self,
         agent: &AgentId,
@@ -413,80 +554,29 @@ impl AgentConnections {
     }
 }
 
-/// Where an agent's question is kept until it is answered.
-pub(crate) enum ElicitationOwner {
-    Session(Entity<AcpThread>),
-    Connection(Entity<ElicitationStore>),
-}
-
-impl ElicitationOwner {
-    fn pending_url(&self, id: &ElicitationEntryId, cx: &App) -> Option<(String, url::Url)> {
-        let (_, elicitation) = match self {
-            Self::Session(thread) => thread.read(cx).elicitation(id)?,
-            Self::Connection(store) => store.read(cx).elicitation(id)?,
+/// Asks for all pages of the earlier sessions, up to [`MAX_HISTORY_PAGES`]. The latest come first.
+async fn load_history(
+    list: Rc<dyn AgentSessionList>,
+    cwd: Option<PathBuf>,
+    cx: &mut AsyncApp,
+) -> Result<Vec<AgentSessionInfo>> {
+    let mut sessions = Vec::new();
+    let mut cursor = None;
+    for _ in 0..MAX_HISTORY_PAGES {
+        let request = AgentSessionListRequest {
+            cwd: cwd.clone(),
+            cursor: cursor.take(),
+            ..Default::default()
         };
-        if !matches!(elicitation.status, ElicitationStatus::Pending { .. }) {
-            return None;
-        }
-        let acp_v2::ElicitationMode::Url(mode) = &elicitation.request.mode else {
-            return None;
-        };
-        let url = url::Url::parse(&mode.url).log_err()?;
-        matches!(url.scheme(), "http" | "https").then(|| (elicitation.request.message.clone(), url))
-    }
-
-    fn respond(&self, id: &ElicitationEntryId, action: acp_v2::ElicitationAction, cx: &mut App) {
-        let response = acp_v2::CreateElicitationResponse::new(action);
-        match self {
-            Self::Session(thread) => thread.update(cx, |thread, cx| {
-                thread.respond_to_elicitation(id, response, cx)
-            }),
-            Self::Connection(store) => store.update(cx, |store, cx| {
-                store.respond_to_elicitation(id, response, cx)
-            }),
+        let page = cx.update(|cx| list.list_sessions(request, cx)).await?;
+        sessions.extend(page.sessions);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
         }
     }
-}
-
-/// Answers a question from the agent that is not about a permission.
-///
-/// Asking to open a web page, which agents do to sign in, is put to the user in a dialog.
-/// Forms are declined, as the panel has no way to fill them in.
-pub(crate) fn answer_elicitation(
-    owner: ElicitationOwner,
-    id: ElicitationEntryId,
-    window: AnyWindowHandle,
-    cx: &mut App,
-) {
-    let Some((message, url)) = owner.pending_url(&id, cx) else {
-        cx.defer(move |cx| owner.respond(&id, acp_v2::ElicitationAction::Decline, cx));
-        return;
-    };
-    cx.spawn(async move |cx| {
-        let answer = window.update(cx, |_, window, cx| {
-            window.prompt(
-                PromptLevel::Info,
-                &message,
-                Some(&format!("The agent asks to open this page:\n\n{url}")),
-                &["Open", "Cancel"],
-                cx,
-            )
-        });
-        let accepted = match answer {
-            Ok(answer) => answer.await == Ok(0),
-            Err(_) => false,
-        };
-        cx.update(|cx| {
-            if accepted {
-                cx.open_url(url.as_str());
-            }
-            let action = if accepted {
-                acp_v2::ElicitationAction::Accept(Default::default())
-            } else {
-                acp_v2::ElicitationAction::Cancel
-            };
-            owner.respond(&id, action, cx);
-        });
-    })
-    .detach();
+    let mut seen = HashSet::default();
+    sessions.retain(|session: &AgentSessionInfo| seen.insert(session.session_id.clone()));
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+    Ok(sessions)
 }

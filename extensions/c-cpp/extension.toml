@@ -1,10 +1,10 @@
 id = "c-cpp"
 name = "C/C++"
-description = "C and C++ support for Fly Code, with clangd."
+description = "C and C++, with clangd."
 version = "0.1.0"
 schema_version = 1
 authors = ["Fly Code contributors"]
-repository = "https://github.com/fly-code/fly-code"
+repository = "https://github.com/ChillCrabLtd/fly-code"
 
 [language_servers.clangd]
 name = "clangd"

@@ -288,6 +288,7 @@ impl StatusItemView for CursorPosition {
             self.update_position(&editor, None, window, cx);
         } else {
             self.position = None;
+            self.update_position = Task::ready(());
             self._observe_active_editor = None;
         }
 

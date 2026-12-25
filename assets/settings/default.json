@@ -30,7 +30,7 @@
     // "calt": false
   },
   // The default font size for text in the editor
-  "buffer_font_size": 15,
+  "buffer_font_size": 13,
   // The weight of the editor font in standard CSS units from 100 to 900.
   "buffer_font_weight": 400,
   // Set the buffer's line height.
@@ -74,9 +74,6 @@
     // Values are clamped to the [0.0, 1.0] range.
     "inactive_opacity": 1.0,
   },
-  // Layout mode of the bottom dock. Defaults to "contained"
-  //   choices: contained, full, left_aligned, right_aligned
-  "bottom_dock_layout": "contained",
   // The direction that you want to split panes horizontally. Defaults to "down"
   "pane_split_direction_horizontal": "down",
   // The direction that you want to split panes vertically. Defaults to "right"
@@ -150,7 +147,7 @@
   // an explicit `-e` (existing window) or `-n` (new window) flag.
   //
   // May take 2 values:
-  //  1. Open directories as a new workspace in the current Fly Code window's sidebar
+  //  1. Open directories in the current Fly Code window
   //         "cli_default_open_behavior": "existing_window"
   //  2. Open paths in a new window, unless they are subpaths of an existing project
   //         "cli_default_open_behavior": "new_window"
@@ -158,7 +155,7 @@
   // The default behavior when opening projects from the UI.
   //
   // May take 2 values:
-  //  1. Open projects as a new workspace in the current Fly Code window's sidebar
+  //  1. Open projects in the current Fly Code window
   //         "default_open_behavior": "existing_window"
   //  2. Open projects in a new window
   //         "default_open_behavior": "new_window"
@@ -198,12 +195,12 @@
   // May take 3 values:
   //  1. Show an empty untitled buffer
   //         "on_new_window": "empty_tab"
-  //  2. Show the launchpad with recent projects
-  //         "on_new_window": "launchpad"
+  //  2. Show the start page with recent projects
+  //         "on_new_window": "start_page"
   //  3. Open a root-level README in a preview tab when the project has no open items.
   //     Leave the pane empty if no README is found.
   //         "on_new_window": "readme"
-  "on_new_window": "launchpad",
+  "on_new_window": "start_page",
   // What to do when the last window is closed.
   // May take 2 values:
   //  1. Use the current platform's convention
@@ -222,12 +219,6 @@
   "text_rendering_mode": "platform_default",
   // Whether to render windows using the Display P3 color space (macOS only).
   "use_display_p3": false,
-  // Whether to show padding for zoomed panels.
-  // When enabled, zoomed center panels (e.g. code editor) will have padding all around,
-  // while zoomed bottom/left/right panels will have padding to the top/right/left (respectively).
-  //
-  // Default: true
-  "zoomed_padding": true,
   // Window title template.
   // Available variables are ${projectName}, ${fileName}, ${filePath},
   // ${relativePath}, ${fileStem}, ${remoteName}, ${remoteHost},
@@ -746,7 +737,7 @@
   "search_wrap": true,
   // Search options to enable by default when opening new project and buffer searches.
   "search": {
-    // Whether to show the project search button in the status bar.
+    // Whether to show the project search button above the docked panels.
     "button": true,
     // Whether to only match on whole words.
     "whole_word": false,
@@ -809,16 +800,16 @@
   },
   // Whether to resize all the panels in a dock when resizing the dock.
   // Can be a combination of "left", "right" and "bottom".
-  "resize_all_panels_in_dock": ["left"],
+  "resize_all_panels_in_dock": ["left", "right", "bottom"],
   "project_panel": {
-    // Whether to show the project panel button in the status bar
+    // Whether to show the project panel button above the docked panels
     "button": true,
     // Whether to hide the gitignore entries in the project panel.
     "hide_gitignore": false,
     // Delay in milliseconds before tooltips appear for project panel titles.
     "title_tooltip_delay": "default",
     // Default width of the project panel.
-    "default_width": 240,
+    "default_width": 260,
     // Spacing between worktree entries in the project panel. Can be 'comfortable' or 'standard'.
     "entry_spacing": "comfortable",
     // Whether to show file icons in the project panel.
@@ -941,16 +932,16 @@
     },
   },
   "agent_panel": {
-    // Whether to show the agent panel button in the status bar.
+    // Whether to show the agent panel button above the docked panels.
     "button": true,
     // Default width of the agent panel.
     "default_width": 380,
   },
   "outline_panel": {
-    // Whether to show the outline panel button in the status bar
+    // Whether to show the outline panel button above the docked panels
     "button": true,
     // Default width of the outline panel.
-    "default_width": 300,
+    "default_width": 260,
     // Whether to show file icons in the outline panel.
     "file_icons": true,
     // What to show for directories in the outline panel.
@@ -1015,52 +1006,18 @@
     "date_style": "absolute",
   },
   "git_panel": {
-    // Show "relative" or "absolute" dates in commit history.
-    "date_style": "relative",
-    // Whether to show the git panel button in the status bar.
+    // Whether to show the git panel button above the docked panels.
     "button": true,
     // Default width of the git panel.
-    "default_width": 280,
-    // Style of the git status indicator in the panel.
-    //
-    // Choices: label_color, icon
-    // Default: icon
-    "status_style": "icon",
-    // Whether to show file icons in the git panel.
-    //
-    // Default: false
-    "file_icons": false,
-    // What to show for directories in the git panel.
-    //
-    // 1. A folder icon:
-    //   "icon"
-    // 2. A disclosure chevron:
-    //   "chevron"
-    // 3. A disclosure chevron followed by a folder icon:
-    //   "both"
-    //
-    // Default: icon
-    "folder_indicator": "both",
+    "default_width": 260,
     // What branch name to use if `init.defaultBranch` is not set
     //
     // Default: main
     "fallback_branch_name": "main",
-    // How to sort entries in the git panel.
-    //
-    // Default: path
-    "sort_by": "path",
-    // How to group entries in the git panel.
-    //
-    // Default: status
-    "group_by": "status",
     // Whether to collapse untracked files in the diff panel.
     //
     // Default: false
     "collapse_untracked_diff": false,
-    // Whether to show entries with tree or flat view in the panel
-    //
-    // Default: false
-    "tree_view": false,
     // Whether the git panel should open on startup.
     //
     // Default: false
@@ -1069,32 +1026,11 @@
     //
     // Default: false
     "show_count_badge": false,
-    "scrollbar": {
-      // When to show the scrollbar in the git panel.
-      //
-      // Choices: always, auto, never, system
-      // Default: inherits editor scrollbar settings
-      // "show": null
-    },
-    // Whether to show the addition/deletion change count next to each file in the Git panel.
-    //
-    // Default: true
-    "diff_stats": true,
     // Maximum length of the commit message title before a warning is shown.
     // Set to 0 to disable.
     //
     // Default: 0
     "commit_title_max_length": 0,
-    // Default action when clicking a changed file in the Git panel.
-    //
-    // Choices: project_diff, file_diff, view_file
-    // Default: project_diff
-    "entry_primary_click_action": "project_diff",
-    // Whether the commit message editor is shown in the git panel by default.
-    //
-    // Choices: expanded, collapsed
-    // Default: expanded
-    "commit_editor": "expanded",
   },
   "agent": {
     // Whether to keep the system awake while agent threads are running.
@@ -1176,7 +1112,7 @@
     // One of: ["right", "left"]
     "close_position": "right",
     // Whether to show the file icon for a tab.
-    "file_icons": false,
+    "file_icons": true,
     // Controls the appearance behavior of the tab's close button.
     //
     // 1. Show it just upon hovering the tab. (default)
@@ -1736,7 +1672,7 @@
     // instead, and hyperlinks can still be opened with shift-cmd-click
     // (shift-ctrl-click).
     "open_links_in_mouse_mode": true,
-    // Whether to show the terminal button in the status bar
+    // Whether to show the terminal button above the docked panels
     "button": true,
     // Any key-value pairs added to this list will be added to the terminal's
     // environment. Use `:` to separate multiple values.
@@ -1945,10 +1881,8 @@
     "path": null,
     "npm_path": null,
   },
-  // The extensions that Fly Code should automatically install on startup.
-  //
-  // If you don't want any of these extensions, add this field to your settings
-  // and change the value to `false`.
+  // The official extensions that Fly Code installs when it starts, by their IDs,
+  // such as { "swift": true }.
   "auto_install_extensions": {},
   // The capabilities granted to extensions.
   //
@@ -2475,7 +2409,7 @@
   "debugger": {
     "stepping_granularity": "line",
     "timeout": 2000,
-    "default_height": 300,
+    "default_height": 320,
     "log_dap_communications": true,
     "format_dap_log_messages": true,
     "button": true,

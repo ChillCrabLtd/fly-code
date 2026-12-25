@@ -1,21 +1,20 @@
-use anyhow::anyhow;
-use commit_modal::CommitModal;
 use editor::{Editor, actions::DiffClipboardWithSelectionData};
 
 use workspace::{Toast, notifications::NotificationId};
 
+mod agent_context;
 mod blame_ui;
 pub mod clone;
 
 use git::{
-    Oid, normalize_branch_name,
+    Oid,
     operation::GitOperation,
-    repository::{Branch, CommitDetails, Upstream, UpstreamTracking, UpstreamTrackingStatus},
+    repository::CommitDetails,
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
+    SharedString, Subscription, Task, WeakEntity, Window,
 };
 use menu::{Cancel, Confirm};
 use notifications::status_toast::StatusToast;
@@ -23,9 +22,8 @@ use project::git_store::{
     Repository,
     diff_buffer_list::{DiffBase, DiffBufferList},
 };
-use project_diff::ProjectDiff;
 use time::OffsetDateTime;
-use ui::{ButtonLike, ContextMenu, ElevationIndex, PopoverMenuHandle, TintColor, prelude::*};
+use ui::{ButtonLike, ElevationIndex, TintColor, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     ModalView, Workspace,
@@ -35,7 +33,7 @@ use workspace::{
 use crate::{
     commit_view::CommitView,
     git_operations::{GitContext, modal_field, modal_footer},
-    git_panel::{GitPanel, GitStatusEntry, RemoteOperationKind},
+    git_panel::{GitPanel, GitStatusEntry},
     solo_diff_view::SoloDiffView,
     text_diff_view::TextDiffView,
 };
@@ -45,13 +43,14 @@ pub mod branch_picker;
 mod commit_context_menu;
 mod commit_details_pane;
 mod commit_files;
-mod commit_modal;
 pub mod commit_tooltip;
 pub mod commit_view;
 mod conflict_view;
 mod diff_multibuffer;
 mod file_diff_pane;
 mod file_tree;
+mod filter_field;
+pub mod finish_worktree;
 pub mod git_graph;
 mod git_operations;
 pub mod git_panel;
@@ -60,21 +59,22 @@ pub mod git_picker;
 mod git_runtime_diagnostics;
 mod git_timestamp;
 mod git_workflow;
+mod hunk_renderers;
 mod image_diff_view;
 mod interactive_rebase;
 mod local_changes;
 pub mod multi_diff_view;
 pub mod picker_prompt;
-pub mod project_diff;
 mod refs_sidebar;
 pub(crate) mod remote_output;
+mod renames;
 pub mod repository_selector;
 pub mod solo_diff_view;
-pub mod staged_diff;
 pub mod stash_picker;
 mod statistics;
 pub mod text_diff_view;
-pub mod unstaged_diff;
+mod tree;
+mod working_copy;
 
 pub use blame_ui::GitBlameStatus;
 
@@ -123,11 +123,7 @@ pub fn init(cx: &mut App) {
     .detach();
 
     cx.observe_new(|workspace: &mut Workspace, _, cx| {
-        ProjectDiff::register(workspace, cx);
-        staged_diff::StagedDiff::register(workspace, cx);
-        unstaged_diff::UnstagedDiff::register(workspace, cx);
         branch_diff::BranchDiff::register(workspace, cx);
-        CommitModal::register(workspace);
         git_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
@@ -225,9 +221,7 @@ pub fn init(cx: &mut App) {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
                 return;
             };
-            panel.update(cx, |panel, cx| {
-                panel.push(true, false, window, cx);
-            });
+            panel.update(cx, |panel, cx| panel.ask_to_force_push(window, cx));
         });
         workspace.register_action(|workspace, _: &git::Pull, window, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
@@ -269,36 +263,36 @@ pub fn init(cx: &mut App) {
                 panel.stash_tracked(action, window, cx);
             });
         });
-        workspace.register_action(|workspace, action: &git::StashPop, window, cx| {
+        workspace.register_action(|workspace, _: &git::StashPop, _, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
                 return;
             };
             panel.update(cx, |panel, cx| {
-                panel.stash_pop(action, window, cx);
+                panel.stash_pop(cx);
             });
         });
-        workspace.register_action(|workspace, action: &git::StashApply, window, cx| {
+        workspace.register_action(|workspace, _: &git::StashApply, _, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
                 return;
             };
             panel.update(cx, |panel, cx| {
-                panel.stash_apply(action, window, cx);
+                panel.stash_apply(cx);
             });
         });
-        workspace.register_action(|workspace, action: &git::StageAll, window, cx| {
+        workspace.register_action(|workspace, _: &git::StageAll, _, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
                 return;
             };
             panel.update(cx, |panel, cx| {
-                panel.stage_all(action, window, cx);
+                panel.stage_all(cx);
             });
         });
-        workspace.register_action(|workspace, action: &git::UnstageAll, window, cx| {
+        workspace.register_action(|workspace, _: &git::UnstageAll, _, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
                 return;
             };
             panel.update(cx, |panel, cx| {
-                panel.unstage_all(action, window, cx);
+                panel.unstage_all(cx);
             });
         });
         workspace.register_action(|workspace, _: &git::Uncommit, window, cx| {
@@ -308,14 +302,6 @@ pub fn init(cx: &mut App) {
             panel.update(cx, |panel, cx| {
                 panel.uncommit(window, cx);
             })
-        });
-        workspace.register_action(|workspace, _action: &git::Init, window, cx| {
-            let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
-                return;
-            };
-            panel.update(cx, |panel, cx| {
-                panel.git_init(window, cx);
-            });
         });
         workspace.register_action(|workspace, _action: &git::Clone, window, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
@@ -462,117 +448,6 @@ pub fn git_status_icon(status: FileStatus) -> impl IntoElement {
     GitStatusIcon::new(status)
 }
 
-struct RenameBranchModal {
-    current_branch: SharedString,
-    editor: Entity<Editor>,
-    repo: Entity<Repository>,
-    _editor_subscription: Subscription,
-}
-
-impl RenameBranchModal {
-    fn new(
-        current_branch: String,
-        repo: Entity<Repository>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_text(current_branch.clone(), window, cx);
-            editor
-        });
-        let editor_subscription = cx.subscribe(&editor, |_, _, event, cx| {
-            if let editor::EditorEvent::BufferEdited = event {
-                cx.notify();
-            }
-        });
-        Self {
-            current_branch: current_branch.into(),
-            editor,
-            repo,
-            _editor_subscription: editor_subscription,
-        }
-    }
-
-    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(DismissEvent);
-    }
-
-    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
-        if new_name.is_empty() || new_name == self.current_branch.as_ref() {
-            cx.emit(DismissEvent);
-            return;
-        }
-
-        let repo = self.repo.clone();
-        let current_branch = self.current_branch.to_string();
-        cx.spawn(async move |_, cx| {
-            match repo
-                .update(cx, |repo, _| {
-                    repo.rename_branch(current_branch, new_name.clone())
-                })
-                .await
-            {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err(anyhow!("Operation was canceled")),
-            }
-        })
-        .detach_and_prompt_err("Failed to rename branch", window, cx, |_, _, _| None);
-        cx.emit(DismissEvent);
-    }
-}
-
-impl EventEmitter<DismissEvent> for RenameBranchModal {}
-impl ModalView for RenameBranchModal {}
-impl Focusable for RenameBranchModal {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
-    }
-}
-
-impl Render for RenameBranchModal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
-        v_flex()
-            .key_context("RenameBranchModal")
-            .on_action(cx.listener(Self::cancel))
-            .on_action(cx.listener(Self::confirm))
-            .elevation_2(cx)
-            .w(rems(34.))
-            .child(
-                h_flex()
-                    .px_3()
-                    .pt_2()
-                    .pb_1()
-                    .w_full()
-                    .gap_1p5()
-                    .child(Icon::new(IconName::GitBranch).size(IconSize::XSmall))
-                    .child(
-                        Headline::new(format!("Rename Branch ({})", self.current_branch))
-                            .size(HeadlineSize::XSmall),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .px_3()
-                    .pb_3()
-                    .w_full()
-                    .gap_2()
-                    .child(self.editor.clone())
-                    .child(
-                        Label::new(new_name)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .single_line()
-                            .truncate(),
-                    ),
-            )
-            .child(modal_footer("Rename", self.editor.focus_handle(cx), cx))
-    }
-}
-
 struct CreateTagModal {
     commit: Oid,
     at_head: bool,
@@ -595,11 +470,13 @@ impl CreateTagModal {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("Tag name", window, cx);
+            editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
             editor
         });
         let message = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("Optional, creates an annotated tag", window, cx);
+            editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
             editor
         });
         Self {
@@ -679,7 +556,8 @@ impl CreateTagModal {
             Ok(())
         })
         .detach_and_prompt_err("Failed to create tag", window, cx, |error, _, _| {
-            Some(error.to_string())
+            let error = error.to_string();
+            Some(git_operations::describe_obstacle(&error).unwrap_or(error))
         });
         cx.emit(DismissEvent);
     }
@@ -717,7 +595,7 @@ impl Render for CreateTagModal {
                     .pt_2()
                     .w_full()
                     .gap_1p5()
-                    .child(Icon::new(IconName::GitCommit).size(IconSize::XSmall))
+                    .child(Icon::new(IconName::Tag).size(IconSize::XSmall))
                     .child(Headline::new(title).size(HeadlineSize::XSmall)),
             )
             .child(modal_field("Name", &self.editor))
@@ -731,27 +609,22 @@ fn rename_current_branch(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+    let Some(repository) = workspace.project().read(cx).active_repository(cx) else {
         return;
     };
-    let current_branch: Option<String> = panel.update(cx, |panel, cx| {
-        let repo = panel.active_repository.as_ref()?;
-        let repo = repo.read(cx);
-        repo.branch.as_ref().map(|branch| branch.name().to_string())
-    });
-
-    let Some(current_branch_name) = current_branch else {
+    let Some(branch) = repository
+        .read(cx)
+        .branch
+        .as_ref()
+        .map(|branch| SharedString::from(branch.name().to_string()))
+    else {
         return;
     };
-
-    let repo = panel.read(cx).active_repository.clone();
-    let Some(repo) = repo else {
-        return;
+    let git = GitContext {
+        repository: repository.downgrade(),
+        workspace: cx.weak_entity(),
     };
-
-    workspace.toggle_modal(window, cx, |window, cx| {
-        RenameBranchModal::new(current_branch_name, repo, window, cx)
-    });
+    window.defer(cx, move |window, cx| git.rename_branch(branch, window, cx));
 }
 
 fn create_tag_at_head(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -815,7 +688,8 @@ impl RefPickerModal {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Enter git ref...", window, cx);
+            editor.set_placeholder_text("Enter a git ref…", window, cx);
+            editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
             editor
         });
 
@@ -1030,343 +904,6 @@ fn show_ref_picker(
     });
 }
 
-fn render_remote_button(
-    id: impl Into<SharedString>,
-    branch: &Branch,
-    keybinding_target: FocusHandle,
-    menu_key_context: Option<KeyContext>,
-    in_progress_operation: Option<RemoteOperationKind>,
-    menu_handle: PopoverMenuHandle<ContextMenu>,
-) -> impl IntoElement {
-    let id = id.into();
-    let upstream = branch.upstream.as_ref();
-    let right = remote_button::render_git_action_menu(
-        format!("split-button-right-{}", id),
-        keybinding_target.clone(),
-        menu_key_context,
-        menu_handle,
-    )
-    .into_any_element();
-
-    match upstream {
-        Some(Upstream {
-            tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus { ahead, behind }),
-            ..
-        }) => match (*ahead, *behind) {
-            (0, 0) => remote_button::render_fetch_button(
-                keybinding_target,
-                id,
-                in_progress_operation,
-                right,
-            ),
-            (ahead, 0) => remote_button::render_push_button(
-                keybinding_target,
-                id,
-                ahead,
-                in_progress_operation,
-                right,
-            ),
-            (ahead, behind) => remote_button::render_pull_button(
-                keybinding_target,
-                id,
-                ahead,
-                behind,
-                in_progress_operation,
-                right,
-            ),
-        },
-        Some(Upstream {
-            tracking: UpstreamTracking::Gone,
-            ..
-        }) => remote_button::render_republish_button(
-            keybinding_target,
-            id,
-            in_progress_operation,
-            right,
-        ),
-        None => remote_button::render_publish_button(
-            keybinding_target,
-            id,
-            in_progress_operation,
-            right,
-        ),
-    }
-}
-
-mod remote_button {
-    use crate::git_panel::RemoteOperationKind;
-    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle, KeyContext};
-    use ui::{
-        ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, PopoverMenu,
-        PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
-    };
-
-    pub fn render_fetch_button(
-        keybinding_target: FocusHandle,
-        id: SharedString,
-        in_progress_operation: Option<RemoteOperationKind>,
-        right: AnyElement,
-    ) -> SplitButton {
-        split_button(
-            id,
-            "Fetch",
-            0,
-            0,
-            Some(IconName::ArrowCircle),
-            in_progress_operation,
-            right,
-            move |_, window, cx| {
-                window.dispatch_action(Box::new(git::Fetch), cx);
-            },
-            move |_window, cx| {
-                Tooltip::with_meta_in(
-                    "Fetch updates from remote",
-                    Some(&git::Fetch),
-                    "git fetch",
-                    &keybinding_target,
-                    cx,
-                )
-            },
-        )
-    }
-
-    pub fn render_push_button(
-        keybinding_target: FocusHandle,
-        id: SharedString,
-        ahead: u32,
-        in_progress_operation: Option<RemoteOperationKind>,
-        right: AnyElement,
-    ) -> SplitButton {
-        split_button(
-            id,
-            "Push",
-            ahead as usize,
-            0,
-            None,
-            in_progress_operation,
-            right,
-            move |_, window, cx| {
-                window.dispatch_action(Box::new(git::Push), cx);
-            },
-            move |_window, cx| {
-                Tooltip::with_meta_in(
-                    "Push committed changes to remote",
-                    Some(&git::Push),
-                    "git push",
-                    &keybinding_target,
-                    cx,
-                )
-            },
-        )
-    }
-
-    pub fn render_pull_button(
-        keybinding_target: FocusHandle,
-        id: SharedString,
-        ahead: u32,
-        behind: u32,
-        in_progress_operation: Option<RemoteOperationKind>,
-        right: AnyElement,
-    ) -> SplitButton {
-        split_button(
-            id,
-            "Pull",
-            ahead as usize,
-            behind as usize,
-            None,
-            in_progress_operation,
-            right,
-            move |_, window, cx| {
-                window.dispatch_action(Box::new(git::Pull), cx);
-            },
-            move |_window, cx| {
-                Tooltip::with_meta_in("Pull", Some(&git::Pull), "git pull", &keybinding_target, cx)
-            },
-        )
-    }
-
-    pub fn render_publish_button(
-        keybinding_target: FocusHandle,
-        id: SharedString,
-        in_progress_operation: Option<RemoteOperationKind>,
-        right: AnyElement,
-    ) -> SplitButton {
-        split_button(
-            id,
-            "Publish",
-            0,
-            0,
-            Some(IconName::ExpandUp),
-            in_progress_operation,
-            right,
-            move |_, window, cx| {
-                window.dispatch_action(Box::new(git::Push), cx);
-            },
-            move |_window, cx| {
-                Tooltip::with_meta_in(
-                    "Publish branch to remote",
-                    Some(&git::Push),
-                    "git push --set-upstream",
-                    &keybinding_target,
-                    cx,
-                )
-            },
-        )
-    }
-
-    pub fn render_republish_button(
-        keybinding_target: FocusHandle,
-        id: SharedString,
-        in_progress_operation: Option<RemoteOperationKind>,
-        right: AnyElement,
-    ) -> SplitButton {
-        split_button(
-            id,
-            "Republish",
-            0,
-            0,
-            Some(IconName::ExpandUp),
-            in_progress_operation,
-            right,
-            move |_, window, cx| {
-                window.dispatch_action(Box::new(git::Push), cx);
-            },
-            move |_window, cx| {
-                Tooltip::with_meta_in(
-                    "Re-publish branch to remote",
-                    Some(&git::Push),
-                    "git push --set-upstream",
-                    &keybinding_target,
-                    cx,
-                )
-            },
-        )
-    }
-
-    fn in_progress_tooltip(operation: RemoteOperationKind) -> &'static str {
-        match operation {
-            RemoteOperationKind::Fetch => "Fetch in Progress…",
-            RemoteOperationKind::Pull => "Pull in Progress…",
-            RemoteOperationKind::Push => "Push in Progress…",
-        }
-    }
-
-    pub(super) fn render_git_action_menu(
-        id: impl Into<ElementId>,
-        keybinding_target: FocusHandle,
-        menu_key_context: Option<KeyContext>,
-        menu_handle: PopoverMenuHandle<ContextMenu>,
-    ) -> impl IntoElement {
-        let menu_open = menu_handle.is_deployed();
-
-        PopoverMenu::new(id.into())
-            .trigger(crate::render_split_button_chevron_trigger(
-                "split-button-right",
-                menu_open,
-            ))
-            .with_handle(menu_handle)
-            .menu(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |context_menu, _, _| {
-                    context_menu
-                        .when_some(menu_key_context.clone(), |menu, menu_key_context| {
-                            menu.parent_key_context(menu_key_context)
-                        })
-                        .context(keybinding_target.clone())
-                        .action("Fetch", git::Fetch.boxed_clone())
-                        .action("Fetch From", git::FetchFrom.boxed_clone())
-                        .action("Pull", git::Pull.boxed_clone())
-                        .action("Pull (Rebase)", git::PullRebase.boxed_clone())
-                        .separator()
-                        .action("Push", git::Push.boxed_clone())
-                        .action("Push To", git::PushTo.boxed_clone())
-                        .action("Force Push", git::ForcePush.boxed_clone())
-                }))
-            })
-            .anchor(Anchor::TopRight)
-            .offset(gpui::Point {
-                x: px(0.),
-                y: px(2.),
-            })
-    }
-
-    fn split_button(
-        id: SharedString,
-        left_label: impl Into<SharedString>,
-        ahead_count: usize,
-        behind_count: usize,
-        left_icon: Option<IconName>,
-        in_progress_operation: Option<RemoteOperationKind>,
-        right: AnyElement,
-        left_on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-        tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
-    ) -> SplitButton {
-        fn count(count: usize) -> impl IntoElement {
-            h_flex()
-                .ml_neg_px()
-                .h(rems(0.875))
-                .overflow_hidden()
-                .px_0p5()
-                .child(
-                    Label::new(count.to_string())
-                        .size(LabelSize::XSmall)
-                        .line_height_style(LineHeightStyle::UiLabel),
-                )
-        }
-
-        let should_render_counts = left_icon.is_none() && (ahead_count > 0 || behind_count > 0);
-        let is_in_progress = in_progress_operation.is_some();
-
-        let left = ButtonLike::new_rounded_left(format!("split-button-left-{}", id))
-            .layer(ElevationIndex::ModalSurface)
-            .size(ButtonSize::Compact)
-            .disabled(is_in_progress)
-            .when(should_render_counts, |this| {
-                this.child(
-                    h_flex()
-                        .ml_neg_0p5()
-                        .when(behind_count > 0, |this| {
-                            this.child(Icon::new(IconName::ArrowDown).size(IconSize::XSmall))
-                                .child(count(behind_count))
-                        })
-                        .when(ahead_count > 0, |this| {
-                            this.child(Icon::new(IconName::ArrowUp).size(IconSize::XSmall))
-                                .child(count(ahead_count))
-                        }),
-                )
-            })
-            .when_some(left_icon, |this, left_icon| {
-                this.map(|this| {
-                    if is_in_progress {
-                        this.child(
-                            Icon::new(IconName::LoadCircle)
-                                .size(IconSize::XSmall)
-                                .color(Color::Disabled)
-                                .with_rotate_animation(2),
-                        )
-                    } else {
-                        this.child(Icon::new(left_icon).size(IconSize::XSmall))
-                    }
-                })
-            })
-            .child(
-                Label::new(left_label)
-                    .size(LabelSize::Small)
-                    .when(is_in_progress, |this| this.color(Color::Disabled))
-                    .mr_0p5(),
-            )
-            .on_click(left_on_click)
-            .tooltip(move |window, cx| {
-                if let Some(operation) = in_progress_operation {
-                    Tooltip::simple(in_progress_tooltip(operation), cx)
-                } else {
-                    tooltip(window, cx)
-                }
-            });
-
-        SplitButton::new(left, right)
-    }
-}
-
 pub(crate) fn render_split_button_chevron_trigger(
     id: impl Into<ElementId>,
     menu_open: bool,
@@ -1403,14 +940,16 @@ impl RenderOnce for GitStatusIcon {
         let status = self.status;
 
         let (icon_name, color) = if status.is_conflicted() {
-            (
-                IconName::Warning,
-                cx.theme().colors().version_control_conflict,
-            )
+            (IconName::Warning, cx.theme().status().conflict)
         } else if status.is_deleted() {
             (
                 IconName::SquareMinus,
                 cx.theme().colors().version_control_deleted,
+            )
+        } else if status.is_renamed() {
+            (
+                IconName::SquareArrow,
+                cx.theme().colors().version_control_renamed,
             )
         } else if status.is_modified() {
             (
@@ -1449,6 +988,7 @@ impl Component for GitStatusIcon {
         let modified = tracked_file_status(StatusCode::Modified);
         let added = tracked_file_status(StatusCode::Added);
         let deleted = tracked_file_status(StatusCode::Deleted);
+        let renamed = tracked_file_status(StatusCode::Renamed);
         let conflict = UnmergedStatus {
             first_head: UnmergedStatusCode::Updated,
             second_head: UnmergedStatusCode::Updated,
@@ -1461,6 +1001,7 @@ impl Component for GitStatusIcon {
                 single_example("Modified", GitStatusIcon::new(modified).into_any_element()),
                 single_example("Added", GitStatusIcon::new(added).into_any_element()),
                 single_example("Deleted", GitStatusIcon::new(deleted).into_any_element()),
+                single_example("Renamed", GitStatusIcon::new(renamed).into_any_element()),
                 single_example(
                     "Conflicted",
                     GitStatusIcon::new(conflict).into_any_element(),
@@ -1481,6 +1022,7 @@ impl GitCloneModal {
         let repo_input = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("Enter repository URL…", window, cx);
+            editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
             editor
         });
         let focus_handle = repo_input.focus_handle(cx);
@@ -1784,7 +1326,6 @@ mod view_commit_tests {
                     sha: selected_commit,
                     tag_names: Vec::new(),
                 },
-                commit_context_menu::CommitContextMenuSource::GitPanel,
                 None,
                 focus_handle,
                 None,

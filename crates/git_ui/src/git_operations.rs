@@ -1,7 +1,10 @@
 //! Runs git operations for menus, the refs sidebar and the command palette, and tells the user
 //! how they went.
 
-use crate::{create_tag_at_commit, interactive_rebase::InteractiveRebaseModal, picker_prompt};
+use crate::{
+    branch_diff::BranchDiff, create_tag_at_commit, git_panel::show_local_changes,
+    interactive_rebase::InteractiveRebaseModal, picker_prompt, working_copy::WorkingCopy,
+};
 use anyhow::{Context as _, Result, anyhow};
 use askpass::AskPassDelegate;
 use editor::Editor;
@@ -14,6 +17,7 @@ use git::{
     repository::{Branch, FetchOptions, PushOptions, Remote, ResetMode},
     stash::StashEntry,
 };
+pub(crate) use git_ui_core::worktree_losses::list_names;
 use git_ui_core::{askpass_modal::AskPassModal, notifications::show_error_toast};
 use gpui::{
     Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
@@ -62,6 +66,12 @@ impl GitContext {
         })
     }
 
+    pub(crate) fn working_copy(&self, cx: &mut App) -> Option<Entity<WorkingCopy>> {
+        let repository = self.repository.upgrade()?;
+        let project = self.workspace.upgrade()?.read(cx).project().clone();
+        Some(WorkingCopy::of(&repository, &project, cx))
+    }
+
     pub(crate) fn current_branch(&self, cx: &App) -> Option<SharedString> {
         let repository = self.repository.upgrade()?;
         let branch = repository.read(cx).branch.as_ref()?;
@@ -88,17 +98,17 @@ impl GitContext {
         stashes.iter().find(|stash| stash.oid == commit).cloned()
     }
 
-    /// Lists the remotes that branches are known of.
+    /// Lists the remotes.
     fn remotes(&self, cx: &App) -> Vec<SharedString> {
         let Some(repository) = self.repository.upgrade() else {
             return Vec::new();
         };
+        let mut remotes = WorkingCopy::remotes(&repository, cx);
         let repository = repository.read(cx);
-        let mut remotes = repository
-            .branch_list
-            .iter()
-            .filter_map(|branch| Some(SharedString::from(branch.remote_name()?.to_string())))
-            .collect::<Vec<_>>();
+        let of_branches = repository.branch_list.iter();
+        remotes.extend(
+            of_branches.filter_map(|branch| Some(branch.remote_name()?.to_string().into())),
+        );
         if repository.remote_origin_url.is_some() {
             remotes.push("origin".into());
         }
@@ -184,24 +194,31 @@ impl GitContext {
             ),
             Ok(GitOperationOutcome::Stopped { message, .. }) => {
                 log::info!("{name} stopped: {message}");
-                self.show_toast(
-                    format!("{name} has stopped. Change the commit, then continue"),
-                    IconName::Info,
-                    Color::Info,
-                    cx,
-                )
+                let is_empty =
+                    message.contains("is now empty") || message.contains("nothing to commit");
+                let advice = if is_empty {
+                    format!("{name}: the changes are here already, so skip it")
+                } else {
+                    format!("{name} has stopped. Change the commit, then continue")
+                };
+                self.show_toast(advice, IconName::Info, Color::Info, cx)
             }
             Err(error) => self.show_error(name, error, cx),
         }
     }
 
+    /// Says that something went wrong. If the user can do something about it, that is said instead of
+    /// showing what git has printed.
     pub(crate) fn show_error(&self, name: &'static str, error: anyhow::Error, cx: &mut App) {
-        if let Some(workspace) = self.workspace.upgrade() {
+        if let Some(advice) = describe_obstacle(&format!("{error:#}")) {
+            log::warn!("{name} failed: {error:#}");
+            self.show_toast(advice, IconName::Warning, Color::Warning, cx);
+        } else if let Some(workspace) = self.workspace.upgrade() {
             show_error_toast(workspace, name, error, cx);
         }
     }
 
-    fn show_toast(
+    pub(crate) fn show_toast(
         &self,
         message: impl Into<SharedString>,
         icon: IconName,
@@ -315,6 +332,28 @@ impl GitContext {
         self.finish("fetch", message, task, cx).detach();
     }
 
+    /// Shows what the working copy changes compared with where it diverged from a revision.
+    fn show_changes_since(&self, revision: String, window: &mut Window, cx: &mut App) {
+        let Some(repository) = self.repository.upgrade() else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                let project = workspace.project().clone();
+                BranchDiff::deploy_branch_diff_with_base_ref(
+                    workspace,
+                    project,
+                    repository,
+                    revision.into(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+    }
+
     fn checkout_branch(&self, branch: &Branch, cx: &mut App) {
         let name = branch.name().to_string();
         let message = match name.split_once('/') {
@@ -358,69 +397,125 @@ impl GitContext {
         self.finish("push", message, task, cx).detach();
     }
 
-    /// Deletes a local branch. If it has commits that no other branch has, git refuses that, and
-    /// the user is asked.
-    pub(crate) fn delete_branch(&self, branch: SharedString, window: &mut Window, cx: &mut App) {
+    /// Asks, then deletes a stash. By then it can have another index than now.
+    /// Applies a stash, or the latest one, to the working copy. If it is dropped too, that only
+    /// happens once it has been applied without conflicts.
+    pub(crate) fn take_stash(&self, commit: Option<Oid>, drops: bool, cx: &mut App) {
+        let (name, message) = if drops {
+            ("stash pop", "Popped the stash")
+        } else {
+            ("stash apply", "Applied the stash")
+        };
+        self.update(name, message, cx, |repository, cx| {
+            let mut stashes = repository.stash_entries.entries.iter();
+            let index = match commit {
+                Some(commit) => stashes.find(|stash| stash.oid == commit),
+                None => stashes.next(),
+            }
+            .map(|stash| stash.index);
+            let task = match index {
+                None => Task::ready(Err(anyhow!("the stash does not exist anymore"))),
+                Some(_) if drops => repository.stash_pop(index, cx),
+                Some(_) => repository.stash_apply(index, cx),
+            };
+            spawn_receiver(task, cx)
+        });
+    }
+
+    pub(crate) fn drop_stash(&self, stash: StashEntry, window: &mut Window, cx: &mut App) {
+        let branch = stash.branch.as_ref();
+        let detail = match branch {
+            Some(branch) => format!("The changes that were put aside on “{branch}” are lost."),
+            None => "The changes that were put aside are lost.".to_string(),
+        };
         let response = window.prompt(
             PromptLevel::Warning,
-            &format!("Delete the branch “{branch}”?"),
-            None,
-            &["Delete", "Cancel"],
+            &format!("Drop the stash “{}”?", stash.message),
+            Some(&detail),
+            &["Drop", "Cancel"],
             cx,
         );
+        let git = self.clone();
+        cx.spawn(async move |cx| {
+            if response.await != Ok(0) {
+                return;
+            }
+            cx.update(|cx| {
+                let Some(StashEntry { index, .. }) = git.stash_at(stash.oid, cx) else {
+                    let error = anyhow!("the stash does not exist anymore");
+                    git.show_error("stash drop", error, cx);
+                    return;
+                };
+                git.update("stash drop", "Dropped the stash", cx, |repository, cx| {
+                    repository.stash_drop(Some(index), cx)
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Says which tracked files have changes that a hard reset throws away.
+    fn describe_reset(&self, commit: Oid, cx: &App) -> (String, String) {
+        let target = match self.current_branch(cx) {
+            Some(branch) => format!("“{branch}”"),
+            None => "HEAD".to_string(),
+        };
+        let paths = self.repository.upgrade().map_or(Vec::new(), |repository| {
+            let statuses = repository.read(cx).cached_status();
+            let tracked = statuses.filter(|entry| !entry.status.is_untracked());
+            tracked
+                .map(|entry| entry.repo_path.as_unix_str().to_string())
+                .collect()
+        });
+        let changes = if paths.is_empty() {
+            "There are no uncommitted changes to tracked files.".to_string()
+        } else {
+            format!(
+                "The uncommitted changes to these files are lost: {}.",
+                list_names(&paths)
+            )
+        };
+        (
+            format!("Hard reset {target} to {}?", commit.display_short()),
+            format!(
+                "{changes} Commits after {} stay only where another branch or tag has them.",
+                commit.display_short()
+            ),
+        )
+    }
+
+    /// Asks, then deletes a local branch.
+    pub(crate) fn delete_branch(&self, branch: SharedString, window: &mut Window, cx: &mut App) {
+        let Some(repository) = self.repository.upgrade() else {
+            return;
+        };
+        let lost = lost_commits(&repository, branch.to_string(), cx);
         let this = self.clone();
         window
             .spawn(cx, async move |cx| {
-                if response.await != Ok(0) {
-                    return;
-                }
-                let async_cx = cx.clone();
-                let delete = |force| {
-                    let branch = branch.to_string();
-                    this.repository
-                        .update(&mut async_cx.clone(), |repository, _| {
-                            repository.delete_branch(false, branch, force)
-                        })
+                let detail = lost.await;
+                let level = match &detail {
+                    Some(_) => PromptLevel::Critical,
+                    None => PromptLevel::Info,
                 };
-                let Some(receiver) = delete(false).log_err() else {
-                    return;
-                };
-                let mut result = receiver.await.unwrap_or_else(|error| Err(error.into()));
-                if let Err(error) = &result
-                    && error.to_string().contains("not fully merged")
-                {
-                    let response = cx.update(|window, cx| {
-                        window.prompt(
-                            PromptLevel::Critical,
-                            &format!("“{branch}” has commits that are not merged"),
-                            Some("They are lost if you delete the branch anyway."),
-                            &["Delete Anyway", "Cancel"],
-                            cx,
-                        )
-                    });
-                    let Some(response) = response.log_err() else {
-                        return;
-                    };
-                    if response.await != Ok(0) {
-                        return;
-                    }
-                    let Some(receiver) = delete(true).log_err() else {
-                        return;
-                    };
-                    result = receiver.await.unwrap_or_else(|error| Err(error.into()));
+                let detail = detail.unwrap_or_else(|| {
+                    "Its commits are also on other branches or tags, so nothing is lost.".into()
+                });
+                let response = cx.update(|window, cx| {
+                    let question = format!("Delete the branch “{branch}”?");
+                    window.prompt(level, &question, Some(&detail), &["Delete", "Cancel"], cx)
+                })?;
+                if response.await == Ok(0) {
+                    cx.update(|_, cx| {
+                        let message = format!("Deleted {branch}");
+                        this.update("delete branch", message, cx, |repository, _| {
+                            repository.delete_branch(false, branch.to_string(), true)
+                        });
+                    })?;
                 }
-                cx.update(|_, cx| match result {
-                    Ok(()) => this.show_toast(
-                        format!("Deleted {branch}"),
-                        IconName::Check,
-                        Color::Success,
-                        cx,
-                    ),
-                    Err(error) => this.show_error("delete branch", error, cx),
-                })
-                .log_err();
+                anyhow::Ok(())
             })
-            .detach();
+            .detach_and_log_err(cx);
     }
 
     /// Asks for the name of a branch.
@@ -514,7 +609,9 @@ impl GitContext {
                     let editor = cx.new(|cx| {
                         let mut editor = Editor::single_line(window, cx);
                         editor.set_placeholder_text(placeholder, window, cx);
+                        editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
                         editor.set_text(initial_text, window, cx);
+                        editor.select_all(&editor::actions::SelectAll, window, cx);
                         editor
                     });
                     NameModal {
@@ -545,7 +642,7 @@ impl GitContext {
         });
     }
 
-    fn rename_branch(&self, branch: SharedString, window: &mut Window, cx: &mut App) {
+    pub(crate) fn rename_branch(&self, branch: SharedString, window: &mut Window, cx: &mut App) {
         let title = format!("Rename {branch}");
         let current_name = branch.clone();
         self.ask_for_name(title, &current_name, window, cx, move |name, git, _, cx| {
@@ -742,6 +839,14 @@ impl GitRef {
             if let Some(current_branch) = &current_branch {
                 menu = self.add_integration_entries(menu.separator(), current_branch, git);
             }
+        }
+        if !self.is_checked_out() {
+            menu = menu
+                .separator()
+                .entry(format!("Changes Since “{}”", self.name()), None, {
+                    let (this, git) = (self.clone(), git.clone());
+                    move |window, cx| git.show_changes_since(this.revision(), window, cx)
+                });
         }
         menu = menu
             .separator()
@@ -1005,22 +1110,15 @@ pub(crate) fn add_stash_entries(
     stash: &StashEntry,
     git: &GitContext,
 ) -> ContextMenu {
+    let commit = stash.oid;
     let index = stash.index;
     menu.entry("Apply", None, {
         let git = git.clone();
-        move |_, cx| {
-            git.update("apply stash", "Applied the stash", cx, |repository, cx| {
-                spawn_receiver(repository.stash_apply(Some(index), cx), cx)
-            })
-        }
+        move |_, cx| git.take_stash(Some(commit), false, cx)
     })
     .entry("Pop", None, {
         let git = git.clone();
-        move |_, cx| {
-            git.update("pop stash", "Popped the stash", cx, |repository, cx| {
-                spawn_receiver(repository.stash_pop(Some(index), cx), cx)
-            })
-        }
+        move |_, cx| git.take_stash(Some(commit), true, cx)
     })
     .entry("Create Branch from Stash…", None, {
         let git = git.clone();
@@ -1034,28 +1132,111 @@ pub(crate) fn add_stash_entries(
     })
     .separator()
     .entry("Drop…", None, {
-        let (message, git) = (stash.message.clone(), git.clone());
-        move |window, cx| {
-            let response = window.prompt(
-                PromptLevel::Warning,
-                "Drop this stash?",
-                Some(&message),
-                &["Drop", "Cancel"],
-                cx,
-            );
-            let git = git.clone();
-            cx.spawn(async move |cx| {
-                if response.await == Ok(0) {
-                    cx.update(|cx| {
-                        git.update("drop stash", "Dropped the stash", cx, |repository, cx| {
-                            repository.stash_drop(Some(index), cx)
-                        })
-                    });
-                }
-            })
-            .detach();
+        let (stash, git) = (stash.clone(), git.clone());
+        move |window, cx| git.drop_stash(stash.clone(), window, cx)
+    })
+}
+
+/// Says which commits are lost if a local branch is deleted, unless others have all of them.
+pub(crate) fn lost_commits(
+    repository: &Entity<Repository>,
+    branch: String,
+    cx: &mut App,
+) -> Task<Option<String>> {
+    let subjects = repository.update(cx, |repository, _| repository.commits_only_on(branch));
+    cx.background_spawn(async move {
+        let subjects = match subjects.await {
+            Ok(Ok(Some(subjects))) => subjects,
+            _ => return Some("Commits that are only on this branch are lost.".into()),
+        };
+        let names = subjects
+            .iter()
+            .map(|subject| format!("“{subject}”"))
+            .collect::<Vec<_>>();
+        match names.as_slice() {
+            [] => None,
+            [name] => Some(format!(
+                "The commit {name} is only on this branch and is lost."
+            )),
+            _ => Some(format!(
+                "{} commits are only on this branch and are lost: {}.",
+                names.len(),
+                list_names(&names)
+            )),
         }
     })
+}
+
+/// Says what stands in the way of an operation, if git has refused it because of the working copy.
+pub(crate) fn describe_obstacle(error: &str) -> Option<String> {
+    if error.contains("CONFLICT (") && error.contains("stash") {
+        return Some(
+            "The stash conflicts with the files here. Resolve the conflicts in Local Changes. The \
+             stash is kept."
+                .into(),
+        );
+    }
+    let list_files = |files: Vec<&str>| {
+        let first = files.first()?.to_string();
+        Some(match files.len() {
+            1 => format!("“{first}”"),
+            count => format!("“{first}” and {} more", count - 1),
+        })
+    };
+    if error.contains("would be overwritten by") {
+        let files = error
+            .lines()
+            .skip_while(|line| !line.contains("would be overwritten by"))
+            .skip(1)
+            .map_while(|line| line.strip_prefix('\t'))
+            .collect::<Vec<_>>();
+        let has = if files.len() == 1 { "has" } else { "have" };
+        let files = list_files(files)?;
+        return Some(if error.contains("untracked working tree files") {
+            format!("{files} would be overwritten. Move or commit new files first.")
+        } else {
+            format!("{files} {has} changes that would be lost. Commit or stash them first.")
+        });
+    }
+    if [
+        "resolve your current index first",
+        ": needs merge",
+        "you have unmerged files",
+    ]
+    .iter()
+    .any(|text| error.contains(text))
+    {
+        return Some("Resolve the conflicts in Local Changes first.".into());
+    }
+    if error.contains("reference already exists")
+        && let Some((_, tag)) = error.split_once("'refs/tags/")
+        && let Some((tag, _)) = tag.split_once('\'')
+    {
+        return Some(format!("A tag named '{tag}' already exists"));
+    }
+    let refused_name = error.lines().find_map(|line| {
+        let (_, reason) = line.trim().split_once("fatal: ")?;
+        let is_about_name =
+            reason.ends_with(" already exists") || reason.contains("is not a valid");
+        is_about_name.then_some(reason)
+    });
+    if let Some(reason) = refused_name {
+        let mut characters = reason.chars();
+        let first = characters.next()?;
+        return Some(first.to_uppercase().chain(characters).collect());
+    }
+    if error.contains("already exists, no checkout") {
+        let files = error
+            .lines()
+            .filter_map(|line| line.strip_suffix(" already exists, no checkout"));
+        let files = files.map(str::trim).collect::<Vec<_>>();
+        let exist = if files.len() == 1 { "exists" } else { "exist" };
+        let files = list_files(files)?;
+        return Some(format!(
+            "{files} {exist} already, so the new files of the stash cannot be restored."
+        ));
+    }
+    None
 }
 
 /// Turns a task into the kind of result that the other functions of a repository have.
@@ -1085,6 +1266,10 @@ pub(crate) fn add_commit_entries(
         }
     };
     let sha = commit.to_string();
+    let is_last_commit = git.repository.upgrade().is_some_and(|repository| {
+        let head = &repository.read(cx).head_commit;
+        head.as_ref().is_some_and(|head| head.sha == sha)
+    });
     let branch = git.current_branch(cx);
     let branch_label = match &branch {
         Some(branch) => format!("“{branch}”"),
@@ -1133,6 +1318,9 @@ pub(crate) fn add_commit_entries(
                 commit: sha.clone(),
             }),
         )
+        .when(is_last_commit, |menu| {
+            menu.action("Undo Commit", git::Uncommit.boxed_clone())
+        })
         .entry(
             format!("Rebase {branch_label} onto This Commit"),
             None,
@@ -1173,10 +1361,11 @@ fn add_reset_entries(menu: ContextMenu, commit: Oid, git: &GitContext) -> Contex
         .entry("Hard: Discard All Changes…", None, {
             let git = git.clone();
             move |window, cx| {
+                let (question, detail) = git.describe_reset(commit, cx);
                 git.run_if_confirmed(
-                    &format!("Reset to {short_sha} and discard all changes?"),
-                    "Uncommitted changes to tracked files are lost.",
-                    "Discard and Reset",
+                    &question,
+                    &detail,
+                    "Hard Reset",
                     GitOperation::ResetHard {
                         commit: commit.to_string(),
                     },
@@ -1192,6 +1381,7 @@ fn add_reset_entries(menu: ContextMenu, commit: Oid, git: &GitContext) -> Contex
 pub(crate) fn render_operation_in_progress(
     repository: &Entity<Repository>,
     workspace: &WeakEntity<Workspace>,
+    offers_changes: bool,
     cx: &App,
 ) -> Option<impl IntoElement + use<>> {
     let git = GitContext {
@@ -1210,10 +1400,24 @@ pub(crate) fn render_operation_in_progress(
     if let Some((step, steps)) = operation.progress {
         title.push_str(&format!(" ({step}/{steps})"));
     }
+    let has_staged_changes = repository
+        .cached_status()
+        .any(|file| file.status.staging().has_staged());
+    let is_empty = matches!(kind, InProgressKind::CherryPick | InProgressKind::Revert)
+        && conflicts == 0
+        && !has_staged_changes;
+    let obstacle = if conflicts > 0 {
+        Some("Resolve the conflicts and stage the files first")
+    } else if is_empty {
+        Some("There is nothing to commit. Skip it instead")
+    } else {
+        None
+    };
     let detail = match conflicts {
-        0 => "All conflicts are resolved.".to_string(),
-        1 => "1 file has conflicts.".to_string(),
-        count => format!("{count} files have conflicts."),
+        0 if is_empty => "The changes are here already".to_string(),
+        0 => "No conflicts are left".to_string(),
+        1 => "1 file has conflicts".to_string(),
+        count => format!("{count} files have conflicts"),
     };
     let button = |id: &'static str, label: &'static str, operation: GitOperation| {
         let git = git.clone();
@@ -1226,34 +1430,54 @@ pub(crate) fn render_operation_in_progress(
     };
 
     Some(
-        v_flex()
+        h_flex()
             .id("git-operation-in-progress")
             .w_full()
-            .p_2()
+            .flex_none()
+            .flex_wrap()
+            .px_2()
+            .py_1p5()
             .gap_1()
             .bg(cx.theme().status().warning_background.opacity(0.5))
             .border_b_1()
             .border_color(cx.theme().colors().border)
             .child(
                 h_flex()
+                    .flex_grow_1()
+                    .min_w_0()
                     .gap_1p5()
                     .child(
                         Icon::new(IconName::Warning)
                             .size(IconSize::Small)
                             .color(Color::Warning),
                     )
-                    .child(Label::new(title).size(LabelSize::Small).truncate()),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
+                    .child(Label::new(title).size(LabelSize::Small).truncate())
                     .child(
                         Label::new(detail)
                             .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(div().flex_1())
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .when(offers_changes && conflicts > 0, |this| {
+                        let git = git.clone();
+                        this.child(
+                            Button::new("show-conflicts", "Show Conflicts")
+                                .label_size(LabelSize::Small)
+                                .tooltip(Tooltip::text("Resolve them in the local changes"))
+                                .on_click(move |_, window, cx| {
+                                    git.workspace
+                                        .update(cx, |workspace, cx| {
+                                            show_local_changes(workspace, window, cx)
+                                        })
+                                        .log_err();
+                                }),
+                        )
+                    })
                     .child(
                         button(
                             "continue-git-operation",
@@ -1261,11 +1485,9 @@ pub(crate) fn render_operation_in_progress(
                             GitOperation::Continue(kind),
                         )
                         .style(ButtonStyle::Filled)
-                        .disabled(conflicts > 0)
-                        .when(conflicts > 0, |button| {
-                            button.tooltip(Tooltip::text(
-                                "Resolve the conflicts and stage the files first",
-                            ))
+                        .disabled(obstacle.is_some())
+                        .when_some(obstacle, |button, obstacle| {
+                            button.tooltip(Tooltip::text(obstacle))
                         }),
                     )
                     .when(kind.can_skip(), |this| {
@@ -1289,7 +1511,7 @@ pub(crate) fn render_operation_in_progress(
 fn abort(kind: InProgressKind, git: &GitContext, window: &mut Window, cx: &mut App) {
     git.run_if_confirmed(
         &format!("Abort the {}?", kind.label().to_lowercase()),
-        "The conflicts you have resolved are lost.",
+        "Everything goes back to how it was before. The conflicts you have resolved are lost.",
         "Abort",
         GitOperation::Abort(kind),
         window,
@@ -1438,12 +1660,14 @@ impl AddRemoteModal {
         let name = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("Name", window, cx);
+            editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
             editor.set_text(initial_name, window, cx);
             editor
         });
         let url = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("https://… or git@…", window, cx);
+            editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
             editor
         });
         Self {
@@ -1542,9 +1766,11 @@ pub(crate) fn modal_footer(
 ) -> impl IntoElement + use<> {
     let button = |label: &'static str, action: Box<dyn Action>| {
         let focus_handle = focus_handle.clone();
-        Button::new(label, label).on_click(move |_, window, cx| {
-            focus_handle.dispatch_action(action.as_ref(), window, cx);
-        })
+        Button::new(label, label)
+            .label_size(LabelSize::Small)
+            .on_click(move |_, window, cx| {
+                focus_handle.dispatch_action(action.as_ref(), window, cx);
+            })
     };
     let confirm_key = KeyBinding::for_action_in(&Confirm, &focus_handle, cx);
     h_flex()
@@ -1556,6 +1782,16 @@ pub(crate) fn modal_footer(
         .border_color(cx.theme().colors().border_variant)
         .child(button("Cancel", Box::new(Cancel)))
         .child(button(confirm_label, Box::new(Confirm)).key_binding(confirm_key))
+}
+
+impl NameModal {
+    /// Returns what the title says that is done, such as "Rename".
+    fn confirm_label(&self) -> &'static str {
+        ["Create", "Rename", "Start", "Track"]
+            .into_iter()
+            .find(|verb| self.title.starts_with(verb))
+            .unwrap_or("OK")
+    }
 }
 
 type ConfirmName = Box<dyn FnOnce(String, &GitContext, &mut Window, &mut App)>;
@@ -1619,7 +1855,11 @@ impl Render for NameModal {
                     .child(Headline::new(self.title.clone()).size(HeadlineSize::XSmall)),
             )
             .child(div().px_3().pb_2().w_full().child(self.editor.clone()))
-            .child(modal_footer("OK", self.editor.focus_handle(cx), cx))
+            .child(modal_footer(
+                self.confirm_label(),
+                self.editor.focus_handle(cx),
+                cx,
+            ))
     }
 }
 

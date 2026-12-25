@@ -1,4 +1,4 @@
-use flycode_actions::{Quit, debug_panel, dev, git_panel, project_panel};
+use flycode_actions::{Quit, agent_manager, debug_panel, dev, git_panel, project_panel};
 use gpui::{App, Menu, MenuItem, OsAction};
 use release_channel::ReleaseChannel;
 use terminal_view::terminal_panel;
@@ -18,31 +18,31 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             flycode_actions::ResetBufferFontSize { persist: false },
         ),
         MenuItem::separator(),
-        MenuItem::action("Toggle Left Dock", workspace::ToggleLeftDock),
-        MenuItem::action("Toggle Right Dock", workspace::ToggleRightDock),
-        MenuItem::action("Toggle Bottom Dock", workspace::ToggleBottomDock),
-        MenuItem::action("Toggle All Docks", workspace::ToggleAllDocks),
+        MenuItem::action("Show or Hide Left Panel", workspace::ToggleLeftDock),
+        MenuItem::action("Show or Hide Right Panel", workspace::ToggleRightDock),
+        MenuItem::action("Show or Hide Bottom Panel", workspace::ToggleBottomDock),
+        MenuItem::action("Show or Hide All Panels", workspace::ToggleAllDocks),
         MenuItem::submenu(Menu {
-            name: "Editor Layout".into(),
+            name: "Split Editor".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Split Up", workspace::SplitUp::default()),
-                MenuItem::action("Split Down", workspace::SplitDown::default()),
-                MenuItem::action("Split Left", workspace::SplitLeft::default()),
-                MenuItem::action("Split Right", workspace::SplitRight::default()),
+                MenuItem::action("Up", workspace::SplitUp::default()),
+                MenuItem::action("Down", workspace::SplitDown::default()),
+                MenuItem::action("Left", workspace::SplitLeft::default()),
+                MenuItem::action("Right", workspace::SplitRight::default()),
             ],
         }),
         MenuItem::separator(),
-        MenuItem::action("Project Panel", project_panel::ToggleFocus),
-        MenuItem::action("Git Panel", git_panel::ToggleFocus),
-        MenuItem::action("Agent Panel", agent_panel::ToggleFocus),
-        MenuItem::action("Outline Panel", outline_panel::ToggleFocus),
-        MenuItem::action("Terminal Panel", terminal_panel::Toggle),
-        MenuItem::action("Debugger Panel", debug_panel::ToggleFocus),
+        MenuItem::action("Project", project_panel::ToggleFocus),
+        MenuItem::action("Git", git_panel::ToggleFocus),
+        MenuItem::action("Agent", agent_panel::ToggleFocus),
+        MenuItem::action("Outline", outline_panel::ToggleFocus),
+        MenuItem::action("Terminal", terminal_panel::Toggle),
+        MenuItem::action("Debugger", debug_panel::ToggleFocus),
         MenuItem::separator(),
-        MenuItem::action("Diagnostics", diagnostics::Deploy),
+        MenuItem::action("Problems", diagnostics::Deploy),
         MenuItem::action(
-            "Toggle Light/Dark Theme",
+            "Switch Between Light and Dark",
             flycode_actions::theme::ToggleMode,
         ),
     ];
@@ -62,30 +62,17 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("About Fly Code", flycode_actions::About),
                 MenuItem::separator(),
-                MenuItem::submenu(Menu::new("Settings").items([
-                    MenuItem::action("Open Settings", flycode_actions::OpenSettings),
-                    MenuItem::action("Open Settings File", super::OpenSettingsFile),
-                    MenuItem::action(
-                        "Open Project Settings",
-                        flycode_actions::OpenProjectSettings,
-                    ),
-                    MenuItem::action("Open Project Settings File", super::OpenProjectSettingsFile),
-                    MenuItem::action("Open Default Settings", super::OpenDefaultSettings),
-                    MenuItem::separator(),
-                    MenuItem::action("Open Keymap", flycode_actions::OpenKeymap),
-                    MenuItem::action("Open Keymap File", flycode_actions::OpenKeymapFile),
-                    MenuItem::action(
-                        "Open Default Key Bindings",
-                        flycode_actions::OpenDefaultKeymap,
-                    ),
-                ])),
+                MenuItem::action("Settings…", flycode_actions::OpenSettings),
+                MenuItem::action("Project Settings…", flycode_actions::OpenProjectSettings),
+                MenuItem::action("Keymap…", flycode_actions::OpenKeymap),
+                MenuItem::action("Extensions…", flycode_actions::Extensions::default()),
+                MenuItem::action("Agents…", agent_manager::Open::default()),
                 MenuItem::separator(),
                 #[cfg(target_os = "macos")]
                 MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("Extensions", flycode_actions::Extensions::default()),
                 #[cfg(not(target_os = "windows"))]
-                MenuItem::action("Install CLI", install_cli::InstallCliBinary),
+                MenuItem::action("Install Command Line Tool…", install_cli::InstallCliBinary),
                 MenuItem::separator(),
                 #[cfg(target_os = "macos")]
                 MenuItem::action("Hide Fly Code", super::Hide),
@@ -101,7 +88,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             name: "File".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("New", workspace::NewFile),
+                MenuItem::action("New File", workspace::NewFile),
                 MenuItem::action("New Window", workspace::NewWindow),
                 MenuItem::separator(),
                 #[cfg(not(target_os = "macos"))]
@@ -122,7 +109,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Save All", workspace::SaveAll { save_intent: None }),
                 MenuItem::separator(),
                 MenuItem::action(
-                    "Close Editor",
+                    "Close Tab",
                     workspace::CloseActiveItem {
                         save_intent: None,
                         close_pinned: true,
@@ -141,7 +128,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::os_action("Cut", editor::actions::Cut, OsAction::Cut),
                 MenuItem::os_action("Copy", editor::actions::Copy, OsAction::Copy),
-                MenuItem::action("Copy and Trim", editor::actions::CopyAndTrim),
                 MenuItem::os_action("Paste", editor::actions::Paste, OsAction::Paste),
                 MenuItem::separator(),
                 MenuItem::action("Find", search::buffer_search::Deploy::find()),
@@ -164,11 +150,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 ),
                 MenuItem::action("Expand Selection", editor::actions::SelectLargerSyntaxNode),
                 MenuItem::action("Shrink Selection", editor::actions::SelectSmallerSyntaxNode),
-                MenuItem::action("Select Next Sibling", editor::actions::SelectNextSyntaxNode),
-                MenuItem::action(
-                    "Select Previous Sibling",
-                    editor::actions::SelectPreviousSyntaxNode,
-                ),
                 MenuItem::separator(),
                 MenuItem::action(
                     "Add Cursor Above",
@@ -238,8 +219,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     "Find All References",
                     editor::actions::FindAllReferences::default(),
                 ),
-                MenuItem::action("Show Incoming Calls", call_hierarchy::ShowIncomingCalls),
-                MenuItem::action("Show Outgoing Calls", call_hierarchy::ShowOutgoingCalls),
+                MenuItem::action("Show Callers", call_hierarchy::ShowIncomingCalls),
                 MenuItem::separator(),
                 MenuItem::action("Next Problem", editor::actions::GoToDiagnostic::default()),
                 MenuItem::action(
@@ -285,7 +265,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             name: "Help".into(),
             disabled: false,
             items: vec![MenuItem::action(
-                "View Dependency Licenses",
+                "Licenses of Included Software",
                 flycode_actions::OpenLicenses,
             )],
         },

@@ -1,34 +1,50 @@
 //! One session with an agent: its transcript, what it waits for, and the composer.
 
 use crate::{
-    connections::{ElicitationOwner, StartError, answer_elicitation},
-    transcript::Fold,
+    changes::ChangeTracker,
+    comments::SavedComment,
+    composer::{Composer, Draft, render_composer},
+    connections::{AgentConnections, StartError},
+    context_button::ContextButton,
+    follow::Follow,
+    overlap::Overlap,
+    question::Question,
+    restore::PendingRestore,
+    rows::{Row, lay_out},
+    snapshots::Snapshots,
+    transcript::{SentMessage, message_text},
 };
 use acp_thread::{
-    AcpThread, AcpThreadEvent, AgentSessionInfo, AgentThreadEntry, MentionUri, PermissionOptions,
-    PermissionRequest, PermissionRequestId, RetryStatus, SelectedPermissionOutcome, ThreadStatus,
-    ToolCallContent,
+    AcpThread, AcpThreadEvent, AgentSessionInfo, AgentThreadEntry, AssistantMessageChunk,
+    MentionUri, RetryStatus, ThreadStatus, ToolCall, ToolCallContent,
 };
 use agent_client_protocol::v2::schema as acp_v2;
-use anyhow::{Context as _, Result};
+use chrono::{DateTime, Utc};
 use collections::HashMap;
 use editor::{Editor, EditorMode, SizingBehavior};
 use gpui::{
-    AnyElement, App, Context, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, FollowMode, KeyContext, ListAlignment, ListState, SharedString, Subscription, Task,
+    AnyElement, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, FollowMode,
+    KeyContext, KeyDownEvent, ListAlignment, ListState, SharedString, Subscription, Task,
     WeakEntity, Window, list, px,
 };
 use language::Point;
 use multi_buffer::MultiBuffer;
 use project::{AgentId, Project};
-use std::{path::PathBuf, time::Duration};
-use ui::{Callout, KeyBinding, SpinnerLabel, Tooltip, WithScrollbar as _, prelude::*};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use ui::{Tooltip, WithScrollbar as _, prelude::*};
 use util::ResultExt as _;
 use workspace::{OpenOptions, OpenVisible, Workspace};
 
 /// How often the transcript is drawn again while the agent works. Streamed text and the output
 /// of commands grow without the session reporting it.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(60);
+/// How close to its end the transcript counts as being there.
+const NEAR_END: Pixels = px(24.);
 /// How long the transcript is still refreshed after a turn, for text that is not shown yet.
 const REFRESH_AFTER_TURN: Duration = Duration::from_millis(1000);
 
@@ -39,89 +55,186 @@ pub(crate) enum ThreadViewEvent {
     Reconnect,
     AuthRequired(StartError),
     TurnEnded,
+    /// The user wants to continue an earlier session.
+    OpenSession(AgentSessionInfo),
+    /// The user wants to go on in a copy of this session, which knows its first entries or all of
+    /// them.
+    Fork {
+        entry_count: Option<usize>,
+    },
+    /// The user wants to start over with the last message in a worktree.
+    MoveToWorktree,
+}
+
+/// A part of the transcript that the user can open or close.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Fold {
+    Message(usize),
+    Thought { entry: usize, chunk: usize },
+    ToolCall(acp_v2::ToolCallId),
+    Output(EntityId),
+    Compaction(usize),
+    Group(usize),
+}
+
+/// A turn that the user started while this view was open.
+pub(crate) struct Turn {
+    pub sent_at: SharedString,
+    pub outcome: Option<TurnOutcome>,
+    /// The number of the turn in the [`ChangeTracker`].
+    pub files: Option<usize>,
+}
+
+pub(crate) struct TurnOutcome {
+    pub ended_at: SharedString,
+    pub duration: Option<Duration>,
+    pub was_stopped: bool,
+}
+
+/// When the agent started a thought, and how long it took once it is over.
+pub(crate) struct ThoughtTime {
+    started_at: Instant,
+    pub duration: Option<Duration>,
 }
 
 pub(crate) struct ThreadView {
     agent: AgentId,
     pub(crate) agent_name: SharedString,
     pub(crate) thread: Entity<AcpThread>,
+    pub(crate) connections: Entity<AgentConnections>,
     pub(crate) workspace: WeakEntity<Workspace>,
     pub(crate) project: Entity<Project>,
+    /// Has one item per entry, and one more for the line that ends the transcript.
     pub(crate) list: ListState,
-    pub(crate) editor: Entity<Editor>,
-    pub(crate) files: Vec<PathBuf>,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) composer: Entity<Composer>,
+    pub(crate) context_button: Entity<ContextButton>,
+    /// Messages that were written while the agent worked, in the order in which they are sent.
+    pub(crate) queue: Vec<Draft>,
+    /// The latest message that was sent in this window.
+    pub(crate) last_sent: Option<Draft>,
+    /// The other session that worked in the same folder when the current turn started.
+    pub(crate) overlap: Option<Overlap>,
+    /// Whether the queue goes on after the turn that is being stopped.
+    sends_queue_after_stop: bool,
     pub(crate) folds: HashMap<Fold, bool>,
     /// Editors that show the diffs of tool calls, by the ID of the diff or of the hunk's buffer.
     pub(crate) diff_editors: HashMap<EntityId, Entity<Editor>>,
+    /// The messages of the user, by the index of their entry.
+    pub(crate) messages: HashMap<usize, SentMessage>,
+    /// The turns by the index of the message that started them.
+    pub(crate) turns: BTreeMap<usize, Turn>,
+    /// Thoughts by the index of their entry and of the chunk in it.
+    pub(crate) thoughts: HashMap<(usize, usize), ThoughtTime>,
     pub(crate) is_plan_expanded: bool,
-    is_at_end: bool,
-    error: Option<SharedString>,
-    retry: Option<RetryStatus>,
+    pub(crate) changes: Entity<ChangeTracker>,
+    pub(crate) is_changes_expanded: bool,
+    /// The number of the turn that starts with the message that is being sent.
+    starting_turn: Option<usize>,
+    pub(crate) pending_restore: Option<PendingRestore>,
+    /// What the agent asks in this session, oldest first.
+    pub(crate) questions: Vec<Entity<Question>>,
+    /// Comments on changes that were not sent before their review was closed.
+    pub(crate) unsent_comments: Vec<SavedComment>,
+    /// The title and the description of something that went wrong here, not in the agent.
+    pub(crate) problem: Option<(SharedString, SharedString)>,
+    pub(crate) error: Option<SharedString>,
+    pub(crate) retry: Option<RetryStatus>,
     is_disconnected: bool,
+    /// When a turn has started or ended here last.
+    pub(crate) active_at: DateTime<Utc>,
+    pub(crate) follow: Follow,
     refresh_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ThreadViewEvent> for ThreadView {}
 
+/// What a session needs from the panel.
+pub(crate) struct ThreadViewParams {
+    pub agent: AgentId,
+    pub agent_name: SharedString,
+    pub thread: Entity<AcpThread>,
+    pub connections: Entity<AgentConnections>,
+    pub composer: Entity<Composer>,
+    pub queue: Vec<Draft>,
+    pub snapshots: Rc<Snapshots>,
+    pub workspace: WeakEntity<Workspace>,
+    pub project: Entity<Project>,
+}
+
 impl ThreadView {
     pub(crate) fn new(
-        agent: AgentId,
-        agent_name: SharedString,
-        thread: Entity<AcpThread>,
-        workspace: WeakEntity<Workspace>,
-        project: Entity<Project>,
+        params: ThreadViewParams,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editor = cx.new(|cx| {
-            let mut editor = Editor::auto_height(2, 12, window, cx);
-            editor.set_placeholder_text(&format!("Message {agent_name}"), window, cx);
-            editor.set_soft_wrap();
-            editor.set_show_indent_guides(false, cx);
-            editor.set_show_completions_on_input(Some(false));
-            editor
-        });
-        let list = ListState::new(0, ListAlignment::Top, px(512.));
+        let ThreadViewParams {
+            agent,
+            agent_name,
+            thread,
+            connections,
+            composer,
+            queue,
+            snapshots,
+            workspace,
+            project,
+        } = params;
+        let action_log = thread.read(cx).action_log().clone();
+        let changes = cx.new(|cx| ChangeTracker::new(project.clone(), snapshots, action_log, cx));
+        let list = ListState::new(1, ListAlignment::Top, px(512.));
         list.set_follow_mode(FollowMode::Tail);
-        list.set_scroll_handler({
-            let this = cx.weak_entity();
-            move |event, _, cx| {
-                let is_at_end = event.is_following_tail;
-                this.update(cx, |this, cx| {
-                    if this.is_at_end != is_at_end {
-                        this.is_at_end = is_at_end;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
-        });
         let subscriptions = vec![
             cx.subscribe_in(&thread, window, Self::handle_thread_event),
             cx.observe(&thread, |_, _, cx| cx.notify()),
-            cx.observe(&editor, |_, _, cx| cx.notify()),
+            cx.observe(&composer, |_, _, cx| cx.notify()),
+            cx.observe(&changes, |_, _, cx| cx.notify()),
+            cx.observe(&connections, |_, _, cx| cx.notify()),
         ];
+        let active_at = thread
+            .read(cx)
+            .session_info()
+            .updated_at
+            .unwrap_or_else(Utc::now);
+        let context_button = cx.new(|cx| ContextButton::new(&thread, &project, &workspace, cx));
         let mut this = Self {
             agent,
             agent_name,
             thread,
+            connections,
             workspace,
             project,
             list,
-            editor,
-            files: Vec::new(),
+            rows: Vec::new(),
+            composer,
+            context_button,
+            queue,
+            last_sent: None,
+            overlap: None,
+            sends_queue_after_stop: false,
             folds: HashMap::default(),
             diff_editors: HashMap::default(),
+            messages: HashMap::default(),
+            turns: BTreeMap::new(),
+            thoughts: HashMap::default(),
             is_plan_expanded: false,
-            is_at_end: true,
+            changes,
+            is_changes_expanded: false,
+            starting_turn: None,
+            pending_restore: None,
+            questions: Vec::new(),
+            unsent_comments: Vec::new(),
+            problem: None,
             error: None,
             retry: None,
             is_disconnected: false,
+            active_at,
+            follow: Follow::default(),
             refresh_task: None,
             _subscriptions: subscriptions,
         };
         this.sync_entries(window, cx);
+        this.sync_composer(cx);
         this.refresh_while_running(cx);
         this
     }
@@ -145,11 +258,51 @@ impl ThreadView {
     }
 
     pub(crate) fn title(&self, cx: &App) -> SharedString {
+        let first_line = |text: &str| {
+            let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+            Some(SharedString::from(line.to_string()))
+        };
         self.thread
             .read(cx)
             .title()
-            .filter(|title| !title.trim().is_empty())
+            .and_then(|title| first_line(&title))
+            .or_else(|| first_line(&self.messages.get(&0)?.text))
             .unwrap_or_else(|| "New Session".into())
+    }
+
+    /// Whether the agent keeps a name that the user gives to this session.
+    pub(crate) fn can_rename(&self, cx: &App) -> bool {
+        !self.is_disconnected && self.thread.read(cx).connection().supports_set_title()
+    }
+
+    /// Gives the session another name. If the agent refuses it, the old one comes back.
+    pub(crate) fn rename(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        let previous = self.session_info(cx).title;
+        let renamed = self
+            .thread
+            .update(cx, |thread, cx| thread.set_title(title.clone(), cx));
+        cx.spawn(async move |this, cx| {
+            let Err(error) = renamed.await else { return };
+            this.update(cx, |this, cx| {
+                this.thread.update(cx, |thread, cx| {
+                    if thread.session_info().title.as_ref() == Some(&title) {
+                        let previous = previous.map(|title| title.to_string());
+                        thread.update_session_info(
+                            acp_v2::SessionInfoUpdate::new().title(previous),
+                            cx,
+                        );
+                    }
+                });
+                this.problem = Some((
+                    "The session was not renamed".into(),
+                    format!("{error:#}").into(),
+                ));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn is_running(&self, cx: &App) -> bool {
@@ -162,11 +315,18 @@ impl ThreadView {
 
     /// Whether nothing was said in this session yet.
     pub(crate) fn is_unused(&self, cx: &App) -> bool {
-        !self.is_disconnected && self.thread.read(cx).entries().is_empty()
+        !self.is_disconnected
+            && self.thread.read(cx).entries().is_empty()
+            && self.changed_files(cx).is_empty()
     }
 
     pub(crate) fn pending_permissions(&self, cx: &App) -> usize {
         self.thread.read(cx).pending_permission_requests().count()
+    }
+
+    /// Whether the agent cannot go on before the user has decided or answered something.
+    pub(crate) fn waits_for_user(&self, cx: &App) -> bool {
+        self.pending_permissions(cx) + self.pending_questions(cx) > 0
     }
 
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
@@ -205,25 +365,43 @@ impl ThreadView {
             AcpThreadEvent::NewEntry => {
                 self.retry = None;
                 self.sync_entries(window, cx);
+                self.note_turn_start(cx);
             }
             AcpThreadEvent::EntryUpdated(index) => {
                 self.retry = None;
                 if *index < self.list.item_count() {
                     self.list.remeasure_items(*index..*index + 1);
                 }
+                self.sync_message(*index, cx);
                 self.sync_diff_editors(*index, window, cx);
             }
             AcpThreadEvent::EntriesRemoved(range) => {
-                let end = range.end.min(self.list.item_count());
+                let end = range.end.min(self.list.item_count().saturating_sub(1));
                 self.list.splice(range.start.min(end)..end, 0);
+                self.messages.retain(|index, _| *index < range.start);
+                self.turns.retain(|index, _| *index < range.start);
+                self.thoughts.retain(|(index, _), _| *index < range.start);
                 self.sync_entries(window, cx);
             }
+            AcpThreadEvent::PromptCapabilitiesUpdated
+            | AcpThreadEvent::AvailableCommandsUpdated(_) => self.sync_composer(cx),
             AcpThreadEvent::Retry(status) => self.retry = Some(status.clone()),
             AcpThreadEvent::Refusal => {
                 self.error = Some("The agent refused to answer.".into());
             }
-            AcpThreadEvent::Stopped { stop_reason, .. } => {
+            AcpThreadEvent::Stopped {
+                stop_reason,
+                activity_duration,
+                ..
+            } => {
                 self.retry = None;
+                let was_stopped = matches!(stop_reason, Some(acp_v2::StopReason::Cancelled));
+                self.note_turn_end(*activity_duration, was_stopped, cx);
+                let is_done = matches!(stop_reason, Some(acp_v2::StopReason::EndTurn) | None);
+                if is_done || (was_stopped && self.sends_queue_after_stop) {
+                    self.send_queue_soon(window, cx);
+                }
+                self.sends_queue_after_stop = false;
                 match stop_reason {
                     Some(acp_v2::StopReason::MaxTokens) => {
                         self.error = Some("The agent reached its token limit.".into());
@@ -238,6 +416,8 @@ impl ThreadView {
             }
             AcpThreadEvent::Error => {
                 self.retry = None;
+                self.sends_queue_after_stop = false;
+                self.note_turn_end(None, false, cx);
                 if let Some(error) = thread.read(cx).local_execution_error() {
                     self.error = Some(format!("{error:#}").into());
                 }
@@ -246,28 +426,49 @@ impl ThreadView {
                 self.disconnected(Some(error.to_string().into()), cx);
             }
             AcpThreadEvent::ConnectionLost => self.disconnected(None, cx),
-            AcpThreadEvent::ElicitationRequested(id) => answer_elicitation(
-                ElicitationOwner::Session(thread.clone()),
-                id.clone(),
-                window.window_handle(),
-                cx,
-            ),
+            AcpThreadEvent::LocationChanged(location) => {
+                self.agent_moved(location.clone(), window, cx);
+            }
+            AcpThreadEvent::ElicitationRequested(id) => self.add_question(id.clone(), window, cx),
+            AcpThreadEvent::ElicitationResponded(id) => self.remove_question(id, window, cx),
             _ => {}
         }
+        self.sync_rows(cx);
         self.refresh_while_running(cx);
         cx.notify();
     }
 
     fn disconnected(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
         self.is_disconnected = true;
+        self.changes.update(cx, |changes, cx| changes.end_turn(cx));
         self.retry = None;
         self.error = error;
         cx.emit(ThreadViewEvent::Disconnected);
     }
 
-    /// Gives the list one item per entry, and shows the diffs of new entries.
+    /// Tells the composer what the agent offers and accepts.
+    fn sync_composer(&mut self, cx: &mut Context<Self>) {
+        let thread = self.thread.read(cx);
+        let accepts_images = thread.prompt_capabilities().image.is_some();
+        let commands = thread
+            .available_commands()
+            .iter()
+            .map(|command| crate::composer::AgentCommand {
+                name: command.name().to_string().into(),
+                description: command.description().to_string().into(),
+            })
+            .collect();
+        let agent_name = self.agent_name.clone();
+        self.composer.update(cx, |composer, cx| {
+            composer.set_agent_name(agent_name);
+            composer.commands = commands;
+            composer.set_accepts_images(accepts_images, cx);
+        });
+    }
+
+    /// Gives the list one item per entry, and prepares new entries for drawing.
     fn sync_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let old_count = self.list.item_count();
+        let old_count = self.list.item_count().saturating_sub(1);
         let count = self.thread.read(cx).entries().len();
         if count > old_count {
             self.list.splice(old_count..old_count, count - old_count);
@@ -275,8 +476,90 @@ impl ThreadView {
             self.list.splice(count..old_count, 0);
         }
         for index in old_count.min(count)..count {
+            self.sync_message(index, cx);
             self.sync_diff_editors(index, window, cx);
         }
+        self.sync_rows(cx);
+    }
+
+    /// Lays the entries out again, and measures those that are drawn differently now.
+    fn sync_rows(&mut self, cx: &mut Context<Self>) {
+        let is_running = self.is_running(cx);
+        let entries = self.thread.read(cx).entries();
+        let kinds = entries
+            .iter()
+            .map(|entry| self.entry_kind(entry, cx))
+            .collect::<Vec<_>>();
+        let last_thought = is_running
+            .then(|| match entries.last()? {
+                AgentThreadEntry::AssistantMessage(message) => match message.chunks.last()? {
+                    AssistantMessageChunk::Thought { .. } => {
+                        Some((entries.len() - 1, message.chunks.len() - 1))
+                    }
+                    AssistantMessageChunk::Message { .. } => None,
+                },
+                _ => None,
+            })
+            .flatten();
+        for (position, time) in &mut self.thoughts {
+            if time.duration.is_none() && Some(*position) != last_thought {
+                time.duration = Some(time.started_at.elapsed());
+            }
+        }
+        if let Some(position) = last_thought {
+            self.thoughts
+                .entry(position)
+                .or_insert_with(|| ThoughtTime {
+                    started_at: Instant::now(),
+                    duration: None,
+                });
+        }
+
+        let rows = lay_out(&kinds, is_running);
+        for (index, row) in rows.iter().enumerate() {
+            if self.rows.get(index) != Some(row) && index < self.list.item_count() {
+                self.list.remeasure_items(index..index + 1);
+            }
+        }
+        self.rows = rows;
+    }
+
+    fn note_turn_start(&mut self, cx: &Context<Self>) {
+        let entries = self.thread.read(cx).entries();
+        let Some(index) = entries.len().checked_sub(1) else {
+            return;
+        };
+        if matches!(entries[index], AgentThreadEntry::UserMessage(_)) {
+            let files = self.starting_turn.take();
+            self.active_at = Utc::now();
+            self.turns.entry(index).or_insert_with(|| Turn {
+                sent_at: local_time(),
+                outcome: None,
+                files,
+            });
+        }
+    }
+
+    fn note_turn_end(
+        &mut self,
+        duration: Option<Duration>,
+        was_stopped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.forget_agent_location(cx);
+        self.active_at = Utc::now();
+        self.overlap = None;
+        self.changes.update(cx, |changes, cx| changes.end_turn(cx));
+        if let Some(turn) = self.turns.values_mut().next_back()
+            && turn.outcome.is_none()
+        {
+            turn.outcome = Some(TurnOutcome {
+                ended_at: local_time(),
+                duration,
+                was_stopped,
+            });
+        }
+        self.thread.update(cx, |thread, cx| thread.clear_plan(cx));
     }
 
     fn sync_diff_editors(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,6 +590,28 @@ impl ThreadView {
         }
     }
 
+    /// The editors that show the changes of a tool call.
+    pub(crate) fn diff_editors_of<'a>(
+        &'a self,
+        call: &'a ToolCall,
+    ) -> impl Iterator<Item = &'a Entity<Editor>> {
+        call.content()
+            .iter()
+            .flat_map(|content| match content {
+                ToolCallContent::Diff(diff) | ToolCallContent::LegacyDiff { diff, .. } => {
+                    vec![diff.entity_id()]
+                }
+                ToolCallContent::DiffPatch { render, .. } => render
+                    .files
+                    .iter()
+                    .flat_map(|file| &file.hunks)
+                    .map(|hunk| hunk.buffer.entity_id())
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .filter_map(|id| self.diff_editors.get(&id))
+    }
+
     fn refresh_while_running(&mut self, cx: &mut Context<Self>) {
         if self.refresh_task.is_some() || !self.is_running(cx) {
             return;
@@ -329,42 +634,78 @@ impl ThreadView {
         }));
     }
 
+    /// Sends what is in the composer, or queues it while the agent works.
     pub(crate) fn send_message(
         &mut self,
         _: &crate::SendMessage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_disconnected || self.is_running(cx) {
+        if self.composer.read(cx).is_choosing_mention(cx) {
+            cx.propagate();
             return;
         }
-        let text = self.editor.read(cx).text(cx).trim().to_string();
-        if text.is_empty() && self.files.is_empty() {
+        if self.is_disconnected {
             return;
         }
-        let mut content = Vec::new();
-        if !text.is_empty() {
-            content.push(acp_v2::ContentBlock::from(text.clone()));
+        if self.composer.read(cx).is_empty(cx) {
+            if !self.is_running(cx) {
+                self.send_next_queued(window, cx);
+            }
+            return;
         }
-        for path in &self.files {
-            match file_link(path) {
-                Ok(link) => content.push(acp_v2::ContentBlock::ResourceLink(link)),
-                Err(error) => {
-                    self.set_error(SharedString::from(format!("{error:#}")), cx);
-                    return;
-                }
+        let draft = self
+            .composer
+            .update(cx, |composer, cx| composer.take(window, cx));
+        self.send_or_queue(draft, window, cx);
+    }
+
+    /// Sends a message, or queues it while the agent works.
+    pub(crate) fn send_or_queue(
+        &mut self,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_running(cx) || self.is_disconnected {
+            self.queue.push(draft);
+            cx.notify();
+        } else {
+            self.send(draft, window, cx);
+        }
+    }
+
+    pub(crate) fn send(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        let thread = self.thread.read(cx);
+        let embeds_text = thread.prompt_capabilities().embedded_context.is_some();
+        let connection = thread.connection().clone();
+        let mut content = draft
+            .attachments
+            .iter()
+            .map(|attachment| attachment.to_block(embeds_text))
+            .collect::<Vec<_>>();
+        if !draft.text.is_empty() {
+            let text = acp_v2::ContentBlock::from(draft.text.clone());
+            if draft.text.starts_with('/') {
+                content.insert(0, text);
+            } else {
+                content.push(text);
             }
         }
-        let files = std::mem::take(&mut self.files);
         self.error = None;
-        self.editor
-            .update(cx, |editor, cx| editor.clear(window, cx));
+        self.problem = None;
         self.scroll_to_end(cx);
+        self.last_sent = Some(draft.clone());
+        self.note_overlap(cx);
 
-        let connection = self.thread.read(cx).connection().clone();
+        self.pending_restore = None;
+        let (turn, ready) = self
+            .changes
+            .update(cx, |changes, cx| changes.start_turn(cx));
+        self.starting_turn = Some(turn);
         let submission = self
             .thread
-            .update(cx, |thread, cx| thread.send(content, cx));
+            .update(cx, |thread, cx| thread.send_after(ready, content, cx));
         cx.spawn_in(window, async move |this, cx| {
             let Err(error) = submission.await else {
                 return;
@@ -378,10 +719,9 @@ impl ThreadView {
                     }
                     error => cx.emit(ThreadViewEvent::AuthRequired(error)),
                 }
-                if this.editor.read(cx).is_empty(cx) && this.files.is_empty() {
-                    this.files = files;
-                    this.editor
-                        .update(cx, |editor, cx| editor.set_text(text, window, cx));
+                if this.composer.read(cx).is_empty(cx) {
+                    this.composer
+                        .update(cx, |composer, cx| composer.set_draft(draft, window, cx));
                 }
                 cx.notify();
             })
@@ -392,10 +732,90 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn retry_turn(&mut self, cx: &mut Context<Self>) {
+    /// Sends the next message of the queue once the turn that just ended is settled.
+    fn send_queue_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.queue.is_empty() {
+            cx.defer_in(window, |this, window, cx| this.send_next_queued(window, cx));
+        }
+    }
+
+    pub(crate) fn send_next_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.queue.is_empty() && !self.is_disconnected && !self.is_running(cx) {
+            let draft = self.queue.remove(0);
+            self.send(draft, window, cx);
+        }
+    }
+
+    /// Sends a queued message now. If the agent works, it is stopped first.
+    pub(crate) fn send_queued_now(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.queue.len() {
+            return;
+        }
+        let draft = self.queue.remove(index);
+        self.queue.insert(0, draft);
+        if self.is_running(cx) {
+            self.sends_queue_after_stop = true;
+            self.cancel_turn(cx);
+        } else {
+            self.send_next_queued(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Brings back what the user wrote before: a queued message, or one that was sent.
+    fn recall(&mut self, earlier: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.composer.clone();
+        if composer.read(cx).is_choosing_mention(cx) {
+            cx.propagate();
+            return;
+        }
+        if earlier
+            && composer.read(cx).is_empty(cx)
+            && let Some(draft) = self.queue.pop()
+        {
+            composer.update(cx, |composer, cx| composer.set_draft(draft, window, cx));
+            cx.notify();
+            return;
+        }
+        let mut messages = self
+            .thread
+            .read(cx)
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                AgentThreadEntry::UserMessage(message) => Some(message_text(&message.content)),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>();
+        messages.dedup();
+        let recalled = composer.update(cx, |composer, cx| {
+            composer.recall(earlier, &messages, window, cx)
+        });
+        if !recalled {
+            cx.propagate();
+        }
+    }
+
+    pub(crate) fn retry_turn(&mut self, cx: &mut Context<Self>) {
         self.error = None;
-        let submission = self.thread.update(cx, |thread, cx| thread.retry(cx));
+        let (_, ready) = self
+            .changes
+            .update(cx, |changes, cx| changes.start_turn(cx));
         cx.spawn(async move |this, cx| {
+            ready.await;
+            let Ok(submission) = this.update(cx, |this, cx| {
+                let submission = this.thread.update(cx, |thread, cx| thread.retry(cx));
+                this.refresh_while_running(cx);
+                submission
+            }) else {
+                return;
+            };
             if let Err(error) = submission.await {
                 this.update(cx, |this, cx| {
                     this.set_error(SharedString::from(format!("{error:#}")), cx)
@@ -404,7 +824,6 @@ impl ThreadView {
             }
         })
         .detach();
-        self.refresh_while_running(cx);
         cx.notify();
     }
 
@@ -414,10 +833,18 @@ impl ThreadView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_running(cx) {
+        if self.is_asking_to_restore() {
+            self.cancel_restore(cx);
+            return;
+        }
+        if !self.is_running(cx) || self.composer.read(cx).is_choosing_mention(cx) {
             cx.propagate();
             return;
         }
+        self.cancel_turn(cx);
+    }
+
+    pub(crate) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
         self.thread
             .update(cx, |thread, cx| thread.cancel(cx))
             .detach_and_log_err(cx);
@@ -426,7 +853,6 @@ impl ThreadView {
 
     pub(crate) fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
         self.list.set_follow_mode(FollowMode::Tail);
-        self.is_at_end = true;
         cx.notify();
     }
 
@@ -454,7 +880,11 @@ impl ThreadView {
             Some((path, line)) => {
                 Self::open_file(&workspace.downgrade(), path, line, window, cx);
             }
-            None => cx.open_url(url),
+            None if is_web_address(url) => cx.open_url(url),
+            None => workspace.update(cx, |workspace, cx| {
+                let url = crate::prose::visible(&util::truncate_and_trailoff(url, 200));
+                workspace.show_error(format!("Links like {url} are not opened"), cx)
+            }),
         }
     }
 
@@ -505,325 +935,50 @@ impl ThreadView {
             .detach_and_log_err(cx);
     }
 
-    fn answer_permission(
+    /// Typing after a click into the transcript goes to the composer.
+    fn type_into_composer(
         &mut self,
-        id: PermissionRequestId,
-        option: acp_v2::PermissionOptionId,
+        event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.thread.update(cx, |thread, cx| {
-            let Some(request) = thread.permission_request(id) else {
-                return;
-            };
-            let Some(options) = request.legacy_options() else {
-                thread.select_permission_option(id, option, cx);
-                return;
-            };
-            if let Some(kind) = options
-                .option_for_id(&option)
-                .map(|option| option.kind.clone())
-            {
-                thread.authorize_permission_request(
-                    id,
-                    SelectedPermissionOutcome::new(option, kind),
-                    cx,
-                );
-            }
-        });
-        self.editor.focus_handle(cx).focus(window, cx);
-        cx.notify();
-    }
-
-    /// Answers the oldest permission request with its first option that allows or rejects.
-    fn answer_first_permission(
-        &mut self,
-        allow: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let choice = self
-            .thread
-            .read(cx)
-            .pending_permission_requests()
-            .next()
-            .and_then(|request| {
-                permission_options(request)
-                    .into_iter()
-                    .find(|option| is_allowed(&option.kind) == Some(allow))
-                    .map(|option| (request.id, option.option_id))
-            });
-        match choice {
-            Some((id, option)) => self.answer_permission(id, option, window, cx),
-            None => cx.propagate(),
+        let focus = self.composer.focus_handle(cx);
+        let modifiers = event.keystroke.modifiers;
+        if focus.contains_focused(window, cx)
+            || self.is_answering(window, cx)
+            || modifiers.platform
+            || modifiers.control
+            || modifiers.function
+        {
+            return;
         }
-    }
-
-    fn render_permission(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let thread = self.thread.read(cx);
-        let request = thread.pending_permission_requests().next()?;
-        let count = self.pending_permissions(cx);
-        let (title, description) = match request.generic_request() {
-            Some(generic) => (generic.title.clone(), generic.description.clone()),
-            None => (
-                request
-                    .legacy_tool_call_id()
-                    .and_then(|id| thread.tool_call(id))
-                    .map(|(_, call)| crate::transcript::tool_title(call, cx).to_string())
-                    .unwrap_or_default(),
-                None,
-            ),
+        let Some(text) = event.keystroke.key_char.clone().filter(|text| {
+            text.chars()
+                .all(|character| !character.is_whitespace() && !character.is_control())
+        }) else {
+            return;
         };
-        let id = request.id;
-        let mut has_allow_key = false;
-        let mut has_reject_key = false;
-        let focus = self.editor.focus_handle(cx);
-        let buttons = permission_options(request)
-            .into_iter()
-            .enumerate()
-            .map(|(index, option)| {
-                let allowed = is_allowed(&option.kind);
-                let key: Option<Box<dyn gpui::Action>> = match allowed {
-                    Some(true) if !std::mem::replace(&mut has_allow_key, true) => {
-                        Some(Box::new(crate::AllowPermission))
-                    }
-                    Some(false) if !std::mem::replace(&mut has_reject_key, true) => {
-                        Some(Box::new(crate::RejectPermission))
-                    }
-                    _ => None,
-                };
-                let is_primary = allowed == Some(true) && key.is_some();
-                let option_id = option.option_id.clone();
-                Button::new(("permission-option", index), option.name)
-                    .label_size(LabelSize::Small)
-                    .style(if is_primary {
-                        ButtonStyle::Tinted(ui::TintColor::Accent)
-                    } else {
-                        ButtonStyle::Outlined
-                    })
-                    .key_binding(key.map(|action| {
-                        KeyBinding::for_action_in(action.as_ref(), &focus, cx)
-                            .size(rems_from_px(11_f32))
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.answer_permission(id, option_id.clone(), window, cx);
-                    }))
-            })
-            .collect::<Vec<_>>();
-        Some(
-            v_flex()
-                .w_full()
-                .flex_none()
-                .p_2()
-                .gap_2()
-                .border_t_1()
-                .border_color(cx.theme().status().warning_border)
-                .bg(cx.theme().status().warning_background.opacity(0.4))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .items_start()
-                        .child(
-                            h_flex().h_5().flex_none().child(
-                                Icon::new(IconName::Warning)
-                                    .size(IconSize::Small)
-                                    .color(Color::Warning),
-                            ),
-                        )
-                        .child(
-                            v_flex()
-                                .id("permission-text")
-                                .flex_1()
-                                .min_w_0()
-                                .max_h_32()
-                                .overflow_y_scroll()
-                                .gap_0p5()
-                                .child(
-                                    Label::new(format!("{} asks for permission", self.agent_name))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .when(!title.is_empty(), |this| this.child(Label::new(title)))
-                                .children(description.map(|description| {
-                                    Label::new(description)
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                })),
-                        )
-                        .when(count > 1, |this| {
-                            this.child(
-                                Label::new(format!("1 of {count}"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                        }),
-                )
-                .child(h_flex().flex_wrap().gap_1().children(buttons))
-                .into_any_element(),
-        )
-    }
-
-    fn render_notices(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let thread = self.thread.read(cx);
-        let mut notices = thread
-            .notices()
-            .iter()
-            .map(|(id, notice)| {
-                let id = *id;
-                let (severity, icon) = match notice.severity {
-                    acp_v2::NoticeSeverity::Warning => (Severity::Warning, IconName::Warning),
-                    acp_v2::NoticeSeverity::Error => (Severity::Error, IconName::XCircle),
-                    _ => (Severity::Info, IconName::Info),
-                };
-                Callout::new()
-                    .severity(severity)
-                    .icon(icon)
-                    .title(notice.title.clone())
-                    .when_some(notice.description.clone(), |this, description| {
-                        this.description(description)
-                    })
-                    .dismiss_action(dismiss_button(("dismiss-notice", id)).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.thread
-                                .update(cx, |thread, cx| thread.dismiss_notice(id, cx));
-                        },
-                    )))
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
-
-        if let Some(retry) = &self.retry {
-            notices.push(
-                Callout::new()
-                    .severity(Severity::Warning)
-                    .icon(IconName::Warning)
-                    .title(format!(
-                        "Retrying ({} of {})…",
-                        retry.attempt, retry.max_attempts
-                    ))
-                    .description(retry.last_error.clone())
-                    .into_any_element(),
-            );
-        }
-        if self.is_disconnected {
-            notices.push(
-                Callout::new()
-                    .severity(Severity::Error)
-                    .icon(IconName::Disconnected)
-                    .title(format!("{} has stopped", self.agent_name))
-                    .when_some(self.error.clone(), |this, error| this.description(error))
-                    .actions_slot(
-                        Button::new("reconnect", "Restart")
-                            .label_size(LabelSize::Small)
-                            .style(ButtonStyle::Outlined)
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(ThreadViewEvent::Reconnect);
-                            })),
-                    )
-                    .into_any_element(),
-            );
-        } else if let Some(error) = self.error.clone() {
-            let can_retry = !self.is_running(cx) && thread.can_retry(cx);
-            notices.push(
-                Callout::new()
-                    .severity(Severity::Error)
-                    .icon(IconName::XCircle)
-                    .title("Something went wrong")
-                    .description(error)
-                    .when(can_retry, |this| {
-                        this.actions_slot(
-                            Button::new("retry-turn", "Try Again")
-                                .label_size(LabelSize::Small)
-                                .style(ButtonStyle::Outlined)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.retry_turn(cx);
-                                })),
-                        )
-                    })
-                    .dismiss_action(
-                        dismiss_button("dismiss-error")
-                            .on_click(cx.listener(|this, _, _, cx| this.set_error(None, cx))),
-                    )
-                    .into_any_element(),
-            );
-        }
-        notices
-    }
-
-    fn render_activity(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        if !self.is_running(cx) || self.pending_permissions(cx) > 0 {
-            return None;
-        }
-        let seconds = self
-            .thread
-            .read(cx)
-            .activity_started_at()
-            .map(|started_at| started_at.elapsed().as_secs())
-            .unwrap_or_default();
-        let elapsed = match seconds {
-            0 => String::new(),
-            1..60 => format!("{seconds}s"),
-            _ => format!("{}m {}s", seconds / 60, seconds % 60),
-        };
-        Some(
-            h_flex()
-                .w_full()
-                .flex_none()
-                .px_3()
-                .pb_1()
-                .gap_1p5()
-                .child(
-                    SpinnerLabel::new()
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(
-                    Label::new("Working…")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(
-                    Label::new(elapsed)
-                        .size(LabelSize::Small)
-                        .color(Color::Placeholder),
-                ),
-        )
+        cx.stop_propagation();
+        focus.focus(window, cx);
+        let editor = self.composer.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| editor.handle_input(&text, window, cx));
     }
 
     fn render_transcript(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.thread.read(cx).entries().is_empty() {
-            return v_flex()
-                .flex_1()
-                .min_h_0()
-                .p_4()
-                .gap_1()
-                .items_center()
-                .justify_center()
-                .child(Label::new(format!(
-                    "Start working with {}",
-                    self.agent_name
-                )))
-                .child(
-                    Label::new("Ask a question or describe a change to this project.")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .text_center(),
-                )
-                .into_any_element();
+            return self.render_welcome(cx);
         }
+        let distance =
+            self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y;
+        let is_at_end = self.list.is_following_tail() || distance < NEAR_END;
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(
-                list(self.list.clone(), cx.processor(Self::render_entry))
-                    .size_full()
-                    .py_2(),
-            )
+            .child(list(self.list.clone(), cx.processor(Self::render_entry)).size_full())
             .vertical_scrollbar_for(&self.list, window, cx)
-            .when(!self.is_at_end, |this| {
+            .when(!is_at_end, |this| {
                 this.child(
                     h_flex()
                         .absolute()
@@ -833,13 +988,16 @@ impl ThreadView {
                         .justify_center()
                         .child(
                             div()
-                                .rounded_md()
+                                .rounded_full()
                                 .border_1()
                                 .border_color(cx.theme().colors().border)
                                 .bg(cx.theme().colors().elevated_surface_background)
+                                .shadow_md()
+                                .p_0p5()
                                 .child(
                                     IconButton::new("scroll-to-end", IconName::ArrowDown)
                                         .icon_size(IconSize::Small)
+                                        .style(ButtonStyle::Transparent)
                                         .aria_label("Scroll to End")
                                         .tooltip(Tooltip::text("Scroll to End"))
                                         .on_click(
@@ -853,54 +1011,16 @@ impl ThreadView {
     }
 }
 
-/// The options of a request, in the order in which the agent offers them.
-fn permission_options(request: &PermissionRequest) -> Vec<acp_v2::PermissionOption> {
-    if let Some(generic) = request.generic_request() {
-        return generic.options.clone();
-    }
-    match request.legacy_options() {
-        Some(PermissionOptions::Flat(options)) => options.clone(),
-        Some(
-            PermissionOptions::Dropdown(choices)
-            | PermissionOptions::DropdownWithPatterns { choices, .. },
-        ) => choices
-            .iter()
-            .flat_map(|choice| [choice.allow.clone(), choice.deny.clone()])
-            .collect(),
-        None => Vec::new(),
-    }
+/// Whether a link leads to a page. Other addresses can start any program that has registered for
+/// them, with whatever the agent has written into the link.
+fn is_web_address(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
 }
 
-fn is_allowed(kind: &acp_v2::PermissionOptionKind) -> Option<bool> {
-    match kind {
-        acp_v2::PermissionOptionKind::AllowOnce | acp_v2::PermissionOptionKind::AllowAlways => {
-            Some(true)
-        }
-        acp_v2::PermissionOptionKind::RejectOnce | acp_v2::PermissionOptionKind::RejectAlways => {
-            Some(false)
-        }
-        _ => None,
-    }
-}
-
-fn dismiss_button(id: impl Into<ElementId>) -> IconButton {
-    IconButton::new(id, IconName::Close)
-        .icon_size(IconSize::Small)
-        .icon_color(Color::Muted)
-        .aria_label("Dismiss")
-        .tooltip(Tooltip::text("Dismiss"))
-}
-
-fn file_link(path: &PathBuf) -> Result<acp_v2::ResourceLink> {
-    let uri = url::Url::from_file_path(path)
-        .ok()
-        .with_context(|| format!("{path:?} is not an absolute path"))?;
-    let name = path
-        .file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned();
-    Ok(acp_v2::ResourceLink::new(name, uri.to_string()))
+fn local_time() -> SharedString {
+    let now = time::OffsetDateTime::now_utc();
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    time_format::format_time(now.to_offset(offset)).into()
 }
 
 fn diff_editor(
@@ -925,6 +1045,7 @@ fn diff_editor(
     editor.set_expand_all_diff_hunks(cx);
     editor.set_text_style_refinement(gpui::TextStyleRefinement {
         font_size: Some(TextSize::Small.rems(cx).into()),
+        font_features: Some(gpui::FontFeatures::disable_ligatures()),
         ..Default::default()
     });
     editor
@@ -932,7 +1053,7 @@ fn diff_editor(
 
 impl Focusable for ThreadView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
+        self.composer.focus_handle(cx)
     }
 }
 
@@ -940,13 +1061,44 @@ impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut key_context = KeyContext::default();
         key_context.add("AgentSession");
+        let placeholder = if self.is_running(cx) {
+            "Add a message to the queue"
+        } else {
+            crate::PLACEHOLDER
+        };
+        self.composer.update(cx, |composer, cx| {
+            composer.set_placeholder(placeholder, window, cx);
+        });
+        let options = self.render_options(cx);
+        let actions = self.render_actions(cx);
         v_flex()
             .key_context(key_context)
             .flex_1()
             .min_h_0()
             .w_full()
+            .on_key_down(cx.listener(Self::type_into_composer))
             .on_action(cx.listener(Self::send_message))
             .on_action(cx.listener(Self::stop))
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                if this.is_answering(window, cx) {
+                    this.composer.focus_handle(cx).focus(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::ReviewChanges, window, cx| {
+                this.open_review(None, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::RecallPreviousMessage, window, cx| {
+                    this.recall(true, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::RecallNextMessage, window, cx| {
+                    this.recall(false, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &crate::AllowPermission, window, cx| {
                 this.answer_first_permission(true, window, cx)
             }))
@@ -955,17 +1107,39 @@ impl Render for ThreadView {
                     this.answer_first_permission(false, window, cx)
                 }),
             )
-            .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                style.bg(cx.theme().colors().drop_target_background)
-            })
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.add_files(paths.paths().to_vec(), cx);
-            }))
             .child(self.render_transcript(window, cx))
-            .children(self.render_activity(cx))
-            .children(self.render_plan(window, cx))
-            .children(self.render_notices(cx))
-            .children(self.render_permission(cx))
-            .child(self.render_composer(window, cx))
+            .child(self.render_tray(window, cx))
+            .child(render_composer(
+                &self.composer,
+                options,
+                actions,
+                window,
+                cx,
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_links_only_open_pages() {
+        for url in [
+            "https://example.com/a?b",
+            "HTTP://example.com",
+            "mailto:a@example.com",
+        ] {
+            assert!(is_web_address(url), "{url}");
+        }
+        for url in [
+            "shortcuts://run-shortcut?name=x",
+            "flycode://settings",
+            "ssh://a",
+            "a b",
+            "",
+        ] {
+            assert!(!is_web_address(url), "{url}");
+        }
     }
 }

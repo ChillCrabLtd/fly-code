@@ -13,46 +13,19 @@ path = "src/extensions_ui.rs"
 doctest = false
 
 [dependencies]
-agent_servers.workspace = true
 anyhow.workspace = true
-command_palette_hooks.workspace = true
-component.workspace = true
+collections.workspace = true
 db.workspace = true
 editor.workspace = true
-extension.workspace = true
 extension_host.workspace = true
-fs.workspace = true
-fuzzy.workspace = true
-git.workspace = true
+file_icons.workspace = true
+flycode_actions.workspace = true
 gpui.workspace = true
-language.workspace = true
 log.workspace = true
-markdown.workspace = true
-picker.workspace = true
+menu.workspace = true
 project.workspace = true
-release_channel.workspace = true
-semver.workspace = true
 schemars.workspace = true
 serde.workspace = true
-settings.workspace = true
-theme_settings.workspace = true
 ui.workspace = true
 util.workspace = true
 workspace.workspace = true
-flycode_actions.workspace = true
-
-[dev-dependencies]
-db = { workspace = true, features = ["test-support"] }
-editor = { workspace = true, features = ["test-support"] }
-fs = { workspace = true, features = ["test-support"] }
-gpui = { workspace = true, features = ["test-support"] }
-http_client = { workspace = true, features = ["test-support"] }
-language = { workspace = true, features = ["test-support"] }
-paths.workspace = true
-project = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true
-theme.workspace = true
-workspace = { workspace = true, features = ["test-support"] }
-
-[package.metadata.cargo-shear]
-ignored = ["component"]

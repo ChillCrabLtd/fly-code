@@ -1,9 +1,9 @@
 id = "proto"
 name = "Proto"
-description = "Protocol Buffers support."
-version = "0.3.4"
+description = "Protocol Buffers, with Buf or Protols."
+version = "0.1.0"
 schema_version = 1
-authors = ["Zed Industries <support@zed.dev>"]
+authors = ["Fly Code contributors"]
 repository = "https://github.com/ChillCrabLtd/fly-code"
 
 [grammars.proto]

@@ -13,8 +13,8 @@ use ui::{
 use workspace::{ModalView, Workspace, pane};
 
 use crate::branch_picker::{
-    self, BranchList, CycleBranchFilter, DeleteBranch, ForceDeleteBranch, ShowAllBranches,
-    ShowLocalBranches, ShowRemoteBranches,
+    self, BranchList, CycleBranchFilter, DeleteBranch, ShowAllBranches, ShowLocalBranches,
+    ShowRemoteBranches,
 };
 use crate::stash_picker::{self, DropStashItem, ShowStashItem, StashList};
 
@@ -236,6 +236,7 @@ impl GitPicker {
             )
             .label_size(LabelSize::Default)
             .style(ToggleButtonGroupStyle::Outlined)
+            .label_size(LabelSize::Small)
             .auto_width()
             .selected_index(match self.tab {
                 GitPickerTab::Branches => 0,
@@ -267,21 +268,12 @@ impl GitPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.tab {
-            GitPickerTab::Branches => {
-                if let Some(branch_list) = &self.branch_list {
-                    branch_list.update(cx, |list, cx| {
-                        list.handle_modifiers_changed(ev, window, cx);
-                    });
-                }
-            }
-            GitPickerTab::Stashes => {
-                if let Some(stash_list) = &self.stash_list {
-                    stash_list.update(cx, |list, cx| {
-                        list.handle_modifiers_changed(ev, window, cx);
-                    });
-                }
-            }
+        if self.tab == GitPickerTab::Stashes
+            && let Some(stash_list) = &self.stash_list
+        {
+            stash_list.update(cx, |list, cx| {
+                list.handle_modifiers_changed(ev, window, cx);
+            });
         }
     }
 
@@ -294,19 +286,6 @@ impl GitPicker {
         if let Some(branch_list) = &self.branch_list {
             branch_list.update(cx, |list, cx| {
                 list.handle_delete(&DeleteBranch, window, cx);
-            });
-        }
-    }
-
-    fn handle_force_delete_branch(
-        &mut self,
-        _: &ForceDeleteBranch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(branch_list) = &self.branch_list {
-            branch_list.update(cx, |list, cx| {
-                list.handle_force_delete(&ForceDeleteBranch, window, cx);
             });
         }
     }
@@ -470,7 +449,6 @@ impl Render for GitPicker {
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .when(self.tab == GitPickerTab::Branches, |el| {
                 el.on_action(cx.listener(Self::handle_delete_branch))
-                    .on_action(cx.listener(Self::handle_force_delete_branch))
                     .on_action(cx.listener(Self::handle_show_all_branches))
                     .on_action(cx.listener(Self::handle_show_local_branches))
                     .on_action(cx.listener(Self::handle_show_remote_branches))

@@ -179,6 +179,16 @@ impl FileStatus {
         }
     }
 
+    pub fn is_renamed(self) -> bool {
+        matches!(
+            self,
+            FileStatus::Tracked(TrackedStatus {
+                index_status: StatusCode::Renamed,
+                ..
+            })
+        )
+    }
+
     pub fn is_created(self) -> bool {
         match self {
             FileStatus::Tracked(tracked) => matches!(

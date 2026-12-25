@@ -1,10 +1,13 @@
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
-use collections::{BTreeMap, HashMap};
+use collections::{BTreeMap, HashMap, HashSet};
 use fs::MTime;
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{App, AppContext, AsyncApp, Context, Entity, Subscription, Task, WeakEntity};
-use language::{Anchor, Buffer, BufferEvent, Point, ToOffset, ToPoint};
+use language::{
+    Anchor, Buffer, BufferEditSource, BufferEvent, BufferSnapshot, LineEnding, OffsetRangeExt as _,
+    Point, ToOffset, ToPoint,
+};
 use project::{Project, ProjectItem, lsp_store::OpenLspBufferHandle};
 use std::{
     cmp,
@@ -13,29 +16,40 @@ use std::{
     sync::Arc,
 };
 use text::{Edit, Patch, Rope};
-use util::{RangeExt, ResultExt as _};
+use util::RangeExt;
 
 /// Stores undo information for a single buffer's rejected edits
 #[derive(Clone)]
 pub struct PerBufferUndo {
-    pub buffer: WeakEntity<Buffer>,
-    pub edits_to_restore: Vec<(Range<Anchor>, String)>,
+    /// Is kept open, because a file that was deleted exists nowhere else.
+    pub buffer: Entity<Buffer>,
+    pub edits_to_restore: Vec<EditToRestore>,
     pub status: UndoBufferStatus,
+}
+
+/// A change of the agent that was rejected.
+#[derive(Clone)]
+pub struct EditToRestore {
+    pub range: Range<Anchor>,
+    /// What the agent wrote.
+    pub text: String,
+    /// What the range contains since the change was rejected. If it contains something else, the
+    /// user has worked on it, and it is left alone.
+    pub rejected_text: String,
 }
 
 /// Tracks the buffer status for undo purposes
 #[derive(Clone, Debug)]
 pub enum UndoBufferStatus {
     Modified,
-    /// Buffer was created by the agent.
-    /// - `had_existing_content: true` - Agent overwrote an existing file. On reject, the
-    ///   original content was restored. Undo is supported: we restore the agent's content.
-    /// - `had_existing_content: false` - Agent created a new file that didn't exist before.
-    ///   On reject, the file was deleted. Undo is not supported, as it would require
-    ///   recreating the file.
+    /// The agent created the file.
+    /// - `had_existing_content: true`: it replaced an existing file, whose content was restored.
+    /// - `had_existing_content: false`: there was no such file, so it was deleted.
     Created {
         had_existing_content: bool,
     },
+    /// The agent deleted the file, which was brought back.
+    Deleted,
 }
 
 /// Stores undo information for the most recent reject operation
@@ -59,6 +73,39 @@ pub struct ActionLog {
     last_reject_undo: Option<LastRejectUndo>,
     /// Tracks the last time files were read by the agent, to detect external modifications
     file_read_times: HashMap<PathBuf, MTime>,
+    /// Whether files that another program changes on disk count as changed by the agent.
+    follows_disk: bool,
+    edited_by_user: HashSet<Entity<Buffer>>,
+}
+
+/// What was not reviewed yet at some point, to return to it with [`ActionLog::set_review_state`].
+#[derive(Clone, Default)]
+pub struct ReviewState {
+    buffers: HashMap<Entity<Buffer>, SavedBuffer>,
+}
+
+#[derive(Clone)]
+struct SavedBuffer {
+    diff_base: Rope,
+    status: TrackedBufferStatus,
+    has_user_edits: bool,
+    user_ranges: Vec<Range<Anchor>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+/// What came of rejecting changes.
+#[derive(Default)]
+pub struct RejectOutcome {
+    /// Files with changes that were kept, because the user has edited the same lines, or a file
+    /// that the agent created.
+    pub kept: Vec<Entity<Buffer>>,
+    pub errors: Vec<anyhow::Error>,
 }
 
 impl ActionLog {
@@ -70,7 +117,41 @@ impl ActionLog {
             linked_action_log: None,
             last_reject_undo: None,
             file_read_times: HashMap::default(),
+            follows_disk: false,
+            edited_by_user: HashSet::default(),
         }
+    }
+
+    /// Agents may write files without asking the editor. While one works, what changes on disk is
+    /// taken for its work.
+    pub fn set_follows_disk(&mut self, follows_disk: bool) {
+        self.follows_disk = follows_disk;
+    }
+
+    /// The files that the user has edited since this was asked last.
+    pub fn take_edited_by_user(&mut self) -> HashSet<Entity<Buffer>> {
+        std::mem::take(&mut self.edited_by_user)
+    }
+
+    /// The buffer right after another program has last changed or deleted the file. An agent that
+    /// writes the file knows that version, and not the one that it has read before.
+    pub fn disk_snapshot(&self, buffer: &Entity<Buffer>) -> Option<&BufferSnapshot> {
+        self.tracked_buffers.get(buffer)?.disk_snapshot.as_ref()
+    }
+
+    /// What the agent has done to a file.
+    pub fn change_kind(&self, buffer: &Entity<Buffer>) -> Option<ChangeKind> {
+        Some(match self.tracked_buffers.get(buffer)?.status {
+            TrackedBufferStatus::Created {
+                existing_file_content: None,
+            } => ChangeKind::Created,
+            TrackedBufferStatus::Deleted => ChangeKind::Deleted,
+            _ => ChangeKind::Modified,
+        })
+    }
+
+    pub fn is_tracked(&self, buffer: &Entity<Buffer>) -> bool {
+        self.tracked_buffers.contains_key(buffer)
     }
 
     pub fn with_linked_action_log(mut self, linked_action_log: Entity<ActionLog>) -> Self {
@@ -145,69 +226,206 @@ impl ActionLog {
             TrackedBufferStatus::Modified
         };
 
+        if !self.tracked_buffers.contains_key(&buffer) {
+            let text_snapshot = buffer.read(cx).text_snapshot();
+            let diff_base;
+            let unreviewed_edits;
+            if is_created {
+                if let TrackedBufferStatus::Created {
+                    existing_file_content: Some(existing_content),
+                } = &status
+                {
+                    diff_base = existing_content.clone();
+                    unreviewed_edits = Patch::new(vec![Edit {
+                        old: 0..existing_content.max_point().row + 1,
+                        new: 0..text_snapshot.max_point().row + 1,
+                    }]);
+                } else {
+                    diff_base = Rope::default();
+                    unreviewed_edits = Patch::new(vec![Edit {
+                        old: 0..1,
+                        new: 0..text_snapshot.max_point().row + 1,
+                    }]);
+                }
+            } else {
+                diff_base = buffer.read(cx).as_rope().clone();
+                unreviewed_edits = Patch::default();
+            }
+            self.insert_tracked_buffer(
+                &buffer,
+                status,
+                diff_base,
+                unreviewed_edits,
+                text_snapshot,
+                cx,
+            );
+        }
         let tracked_buffer = self
             .tracked_buffers
-            .entry(buffer.clone())
-            .or_insert_with(|| {
-                let open_lsp_handle = self.project.update(cx, |project, cx| {
-                    project.register_buffer_with_language_servers(&buffer, cx)
-                });
-
-                let text_snapshot = buffer.read(cx).text_snapshot();
-                let language = buffer.read(cx).language().cloned();
-                let language_registry = buffer.read(cx).language_registry();
-                let diff = cx.new(|cx| {
-                    let mut diff = BufferDiff::new(&text_snapshot, language, language_registry, cx);
-                    diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
-                    diff
-                });
-                let (diff_update_tx, diff_update_rx) = mpsc::unbounded();
-                let diff_base;
-                let unreviewed_edits;
-                if is_created {
-                    if let TrackedBufferStatus::Created {
-                        existing_file_content: Some(existing_content),
-                    } = &status
-                    {
-                        diff_base = existing_content.clone();
-                        unreviewed_edits = Patch::new(vec![Edit {
-                            old: 0..existing_content.max_point().row + 1,
-                            new: 0..text_snapshot.max_point().row + 1,
-                        }]);
-                    } else {
-                        diff_base = Rope::default();
-                        unreviewed_edits = Patch::new(vec![Edit {
-                            old: 0..1,
-                            new: 0..text_snapshot.max_point().row + 1,
-                        }]);
-                    }
-                } else {
-                    diff_base = buffer.read(cx).as_rope().clone();
-                    unreviewed_edits = Patch::default();
-                }
-                TrackedBuffer {
-                    buffer: buffer.clone(),
-                    diff_base,
-                    unreviewed_edits,
-                    snapshot: text_snapshot,
-                    status,
-                    version: buffer.read(cx).version(),
-                    diff,
-                    diff_update: diff_update_tx,
-                    _open_lsp_handle: open_lsp_handle,
-                    _maintain_diff: cx.spawn({
-                        let buffer = buffer.clone();
-                        async move |this, cx| {
-                            Self::maintain_diff(this, buffer, diff_update_rx, cx)
-                                .await
-                                .ok();
-                        }
-                    }),
-                    _subscription: cx.subscribe(&buffer, Self::handle_buffer_event),
-                }
-            });
+            .get_mut(&buffer)
+            .expect("the buffer was tracked above");
         tracked_buffer.version = buffer.read(cx).version();
         tracked_buffer
+    }
+
+    fn insert_tracked_buffer(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        status: TrackedBufferStatus,
+        diff_base: Rope,
+        unreviewed_edits: Patch<u32>,
+        snapshot: text::BufferSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let open_lsp_handle = self.project.update(cx, |project, cx| {
+            project.register_buffer_with_language_servers(buffer, cx)
+        });
+        let language = buffer.read(cx).language().cloned();
+        let language_registry = buffer.read(cx).language_registry();
+        let diff = cx.new(|cx| {
+            let mut diff = BufferDiff::new(&snapshot, language, language_registry, cx);
+            diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
+            diff
+        });
+        let (diff_update_tx, diff_update_rx) = mpsc::unbounded();
+        let tracked_buffer = TrackedBuffer {
+            buffer: buffer.clone(),
+            diff_base,
+            line_ending: buffer.read(cx).line_ending(),
+            unreviewed_edits,
+            version: snapshot.version().clone(),
+            snapshot,
+            status,
+            has_user_edits: false,
+            user_ranges: Vec::new(),
+            seen_version: buffer.read(cx).version(),
+            keeps_user_edits: false,
+            disk_snapshot: None,
+            agent_writes: 0,
+            expects_reload: false,
+            diff,
+            diff_update: diff_update_tx,
+            _open_lsp_handle: open_lsp_handle,
+            _maintain_diff: cx.spawn({
+                let buffer = buffer.clone();
+                async move |this, cx| {
+                    Self::maintain_diff(this, buffer, diff_update_rx, cx)
+                        .await
+                        .ok();
+                }
+            }),
+            _subscription: cx.subscribe(buffer, Self::handle_buffer_event),
+        };
+        self.tracked_buffers.insert(buffer.clone(), tracked_buffer);
+    }
+
+    /// Tracks a file that has just been opened, without anything to review in it so far.
+    pub fn follow_from(
+        &mut self,
+        buffer: Entity<Buffer>,
+        opened_as: text::BufferSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_tracked(&buffer) {
+            let line_ending = buffer.read(cx).line_ending();
+            let base = opened_as.as_rope().clone();
+            self.changed_on_disk(buffer, Some((base, line_ending)), opened_as, cx);
+        }
+    }
+
+    /// Tracks a file that the agent has created, changed or deleted without asking the editor.
+    /// `base` is its content before that, if it existed, and `opened_as` what the buffer
+    /// contained when it was opened. Edits since then were made by the user. A file that is
+    /// tracked since it was opened only gets another base.
+    pub fn changed_on_disk(
+        &mut self,
+        buffer: Entity<Buffer>,
+        base: Option<(Rope, LineEnding)>,
+        opened_as: text::BufferSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let line_ending = base.as_ref().map(|(_, line_ending)| *line_ending);
+        let base = base.map(|(text, _)| text);
+        if let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) {
+            let is_first_look = !tracked_buffer.has_user_edits
+                && matches!(tracked_buffer.status, TrackedBufferStatus::Modified)
+                && is_same_text(&tracked_buffer.diff_base, opened_as.as_rope());
+            if is_first_look
+                && base
+                    .as_ref()
+                    .is_none_or(|base| !is_same_text(base, opened_as.as_rope()))
+            {
+                if base.is_none() {
+                    tracked_buffer.status = TrackedBufferStatus::Created {
+                        existing_file_content: None,
+                    };
+                }
+                tracked_buffer.diff_base = base.unwrap_or_default();
+                tracked_buffer.line_ending = line_ending.unwrap_or(tracked_buffer.line_ending);
+                tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+            }
+            return;
+        }
+        let exists = buffer
+            .read(cx)
+            .file()
+            .is_some_and(|file| file.disk_state().exists());
+        let status = match (&base, exists) {
+            (None, _) => TrackedBufferStatus::Created {
+                existing_file_content: None,
+            },
+            (Some(_), true) => TrackedBufferStatus::Modified,
+            (Some(_), false) => TrackedBufferStatus::Deleted,
+        };
+        let current = buffer.read(cx).text_snapshot();
+        self.insert_tracked_buffer(
+            &buffer,
+            status,
+            base.unwrap_or_default(),
+            Patch::default(),
+            opened_as.clone(),
+            cx,
+        );
+        let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
+            return;
+        };
+        let has_user_edits = current.version().changed_since(opened_as.version());
+        tracked_buffer.version = current.version().clone();
+        tracked_buffer.line_ending = line_ending.unwrap_or(tracked_buffer.line_ending);
+        tracked_buffer.has_user_edits = has_user_edits;
+        tracked_buffer
+            .diff_update
+            .unbounded_send((ChangeAuthor::Agent, opened_as))
+            .ok();
+        if has_user_edits {
+            tracked_buffer
+                .diff_update
+                .unbounded_send((ChangeAuthor::User, current))
+                .ok();
+        }
+        cx.notify();
+    }
+
+    /// Counts the next reload of the buffer as the agent's change. It comes once the user gives up
+    /// the unsaved edits that are in the way.
+    pub fn expect_reload(&mut self, buffer: &Entity<Buffer>) {
+        if let Some(tracked_buffer) = self.tracked_buffers.get_mut(buffer) {
+            tracked_buffer.expects_reload = true;
+        }
+    }
+
+    /// Counts edits of the buffer as the agent's until [`Self::finish_agent_write`] is called,
+    /// for changes that follow from what it wrote, such as formatting.
+    pub fn start_agent_write(&mut self, buffer: &Entity<Buffer>) {
+        if let Some(tracked_buffer) = self.tracked_buffers.get_mut(buffer) {
+            tracked_buffer.agent_writes += 1;
+        }
+    }
+
+    pub fn finish_agent_write(&mut self, buffer: &Entity<Buffer>) {
+        if let Some(tracked_buffer) = self.tracked_buffers.get_mut(buffer) {
+            tracked_buffer.agent_writes = tracked_buffer.agent_writes.saturating_sub(1);
+        }
     }
 
     fn handle_buffer_event(
@@ -217,7 +435,8 @@ impl ActionLog {
         cx: &mut Context<Self>,
     ) {
         match event {
-            BufferEvent::Edited { .. } => {
+            BufferEvent::Edited { source } => {
+                let follows_disk = self.follows_disk;
                 let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
                     return;
                 };
@@ -225,7 +444,33 @@ impl ActionLog {
                 if !buffer_version.changed_since(&tracked_buffer.version) {
                     return;
                 }
-                self.handle_buffer_edited(buffer, cx);
+                let is_reload = *source == BufferEditSource::Disk;
+                let is_agent = tracked_buffer.agent_writes > 0
+                    || (is_reload && (follows_disk || tracked_buffer.expects_reload));
+                if is_reload {
+                    tracked_buffer.expects_reload = false;
+                    tracked_buffer.disk_snapshot = Some(buffer.read(cx).snapshot());
+                }
+                if is_agent {
+                    tracked_buffer.seen_version = buffer_version.clone();
+                    tracked_buffer.version = buffer_version;
+                    tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+                    self.forget_undo_of(&buffer);
+                } else {
+                    if *source == BufferEditSource::User || is_reload {
+                        tracked_buffer.has_user_edits = true;
+                        tracked_buffer.user_ranges.extend(
+                            buffer
+                                .read(cx)
+                                .anchored_edits_since::<usize>(&tracked_buffer.seen_version)
+                                .filter(|(edit, _)| !edit.new.is_empty())
+                                .map(|(_, range)| range),
+                        );
+                        self.edited_by_user.insert(buffer.clone());
+                    }
+                    tracked_buffer.seen_version = buffer_version;
+                    self.handle_buffer_edited(buffer, cx);
+                }
             }
             BufferEvent::FileHandleChanged => {
                 self.handle_buffer_file_changed(buffer, cx);
@@ -246,27 +491,46 @@ impl ActionLog {
             return;
         };
 
+        let is_deleted = buffer
+            .read(cx)
+            .file()
+            .is_some_and(|file| file.disk_state().is_deleted());
         match tracked_buffer.status {
+            TrackedBufferStatus::Modified if is_deleted && self.follows_disk => {
+                if !buffer.read(cx).is_dirty() {
+                    tracked_buffer.status = TrackedBufferStatus::Deleted;
+                    buffer.update(cx, |buffer, cx| buffer.set_text("", cx));
+                    tracked_buffer.version = buffer.read(cx).version();
+                    tracked_buffer.seen_version = buffer.read(cx).version();
+                    tracked_buffer.disk_snapshot = Some(buffer.read(cx).snapshot());
+                    tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+                    self.forget_undo_of(&buffer);
+                }
+            }
             TrackedBufferStatus::Created { .. } | TrackedBufferStatus::Modified => {
-                if buffer
-                    .read(cx)
-                    .file()
-                    .is_some_and(|file| file.disk_state().is_deleted())
-                {
+                if is_deleted {
                     self.tracked_buffers.remove(&buffer);
                 }
-                cx.notify();
+            }
+            TrackedBufferStatus::Deleted if !is_deleted && self.follows_disk => {
+                tracked_buffer.status = TrackedBufferStatus::Modified;
             }
             TrackedBufferStatus::Deleted => {
-                if buffer
-                    .read(cx)
-                    .file()
-                    .is_some_and(|file| !file.disk_state().is_deleted())
-                {
+                if !is_deleted {
                     self.tracked_buffers.remove(&buffer);
                     self.track_buffer_internal(buffer, false, cx);
                 }
-                cx.notify();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Rejected changes cannot be brought back once the agent has changed the file again.
+    fn forget_undo_of(&mut self, buffer: &Entity<Buffer>) {
+        if let Some(undo) = &mut self.last_reject_undo {
+            undo.buffers.retain(|undo| undo.buffer != *buffer);
+            if undo.buffers.is_empty() {
+                self.last_reject_undo = None;
             }
         }
     }
@@ -515,6 +779,11 @@ impl ActionLog {
             tracked_buffer.diff_base = new_diff_base;
             tracked_buffer.snapshot = buffer_snapshot;
             tracked_buffer.unreviewed_edits = unreviewed_edits;
+            if tracked_buffer.unreviewed_edits.is_empty()
+                && tracked_buffer.snapshot.version() == &tracked_buffer.seen_version
+            {
+                tracked_buffer.user_ranges.clear();
+            }
             cx.notify();
             anyhow::Ok(())
         })?
@@ -584,13 +853,15 @@ impl ActionLog {
             self.update_file_read_time(&buffer, cx);
         }
         let new_version = buffer.read(cx).version();
-        let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
+        let tracked_buffer = self.track_buffer_internal(buffer.clone(), false, cx);
         if let TrackedBufferStatus::Deleted = tracked_buffer.status {
             tracked_buffer.status = TrackedBufferStatus::Modified;
         }
 
+        tracked_buffer.seen_version = new_version.clone();
         tracked_buffer.version = new_version;
         tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+        self.forget_undo_of(&buffer);
     }
 
     pub fn will_delete_buffer(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
@@ -715,11 +986,13 @@ impl ActionLog {
                     });
 
                     undo_info = Some(PerBufferUndo {
-                        buffer: buffer.downgrade(),
-                        edits_to_restore: vec![(
-                            Anchor::min_for_buffer(buffer_id)..Anchor::max_for_buffer(buffer_id),
-                            agent_content,
-                        )],
+                        buffer: buffer.clone(),
+                        edits_to_restore: vec![EditToRestore {
+                            range: Anchor::min_for_buffer(buffer_id)
+                                ..Anchor::max_for_buffer(buffer_id),
+                            text: agent_content,
+                            rejected_text: existing_file_content.to_string(),
+                        }],
                         status: UndoBufferStatus::Created {
                             had_existing_content: true,
                         },
@@ -728,32 +1001,24 @@ impl ActionLog {
                     self.project
                         .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
                 } else {
-                    let initial_version = tracked_buffer.version.clone();
-                    let current_version = buffer.read(cx).version();
-
-                    let current_content = buffer.read(cx).text();
-                    let tracked_content = tracked_buffer.snapshot.text();
-
-                    let is_ai_only_content =
-                        initial_version == current_version && current_content == tracked_content;
-
-                    if is_ai_only_content {
-                        let task = buffer
-                            .read(cx)
-                            .entry_id(cx)
-                            .and_then(|entry_id| {
-                                self.project
-                                    .update(cx, |project, cx| project.delete_entry(entry_id, cx))
-                            })
-                            .unwrap_or_else(|| Task::ready(Ok(())));
-
-                        cx.background_spawn(async move {
-                            task.await?;
-                            Ok(())
-                        })
-                    } else {
-                        Task::ready(Ok(()))
+                    if tracked_buffer.has_user_edits {
+                        return (Task::ready(Ok(())), None);
                     }
+                    let agent_content = buffer.read(cx).text();
+                    let buffer_id = buffer.read(cx).remote_id();
+                    undo_info = Some(PerBufferUndo {
+                        buffer: buffer.clone(),
+                        edits_to_restore: vec![EditToRestore {
+                            range: Anchor::min_for_buffer(buffer_id)
+                                ..Anchor::max_for_buffer(buffer_id),
+                            text: agent_content.clone(),
+                            rejected_text: agent_content,
+                        }],
+                        status: UndoBufferStatus::Created {
+                            had_existing_content: false,
+                        },
+                    });
+                    self.delete_file(&buffer, cx)
                 };
                 self.tracked_buffers.remove(&buffer);
                 cx.notify();
@@ -761,7 +1026,17 @@ impl ActionLog {
             }
             TrackedBufferStatus::Deleted => {
                 buffer.update(cx, |buffer, cx| {
+                    buffer.set_line_ending(tracked_buffer.line_ending, cx);
                     buffer.set_text(tracked_buffer.diff_base.to_string(), cx)
+                });
+                undo_info = Some(PerBufferUndo {
+                    buffer: buffer.clone(),
+                    edits_to_restore: vec![EditToRestore {
+                        range: Anchor::min_max_range_for_buffer(buffer.read(cx).remote_id()),
+                        text: String::new(),
+                        rejected_text: tracked_buffer.diff_base.to_string(),
+                    }],
+                    status: UndoBufferStatus::Deleted,
                 });
                 let save = self
                     .project
@@ -773,6 +1048,7 @@ impl ActionLog {
                 save
             }
             TrackedBufferStatus::Modified => {
+                let mut keeps_user_edits = false;
                 let edits_to_restore = buffer.update(cx, |buffer, cx| {
                     let mut buffer_row_ranges = buffer_ranges
                         .into_iter()
@@ -806,6 +1082,17 @@ impl ActionLog {
                             }
                         }
 
+                        if revert
+                            && tracked_buffer.user_ranges.iter().any(|range| {
+                                let range = range.to_offset(buffer);
+                                let hunk = new_range.to_offset(buffer);
+                                range.start < hunk.end && range.end > hunk.start
+                            })
+                        {
+                            keeps_user_edits = true;
+                            revert = false;
+                        }
+
                         if revert {
                             let old_range = tracked_buffer
                                 .diff_base
@@ -823,19 +1110,35 @@ impl ActionLog {
                                 new_range.start.to_offset(buffer)..new_range.end.to_offset(buffer);
                             let agent_text =
                                 buffer.text_for_range(new_range_offset).collect::<String>();
-                            edits_for_undo.push((new_range.clone(), agent_text));
+                            if agent_text == old_text {
+                                continue;
+                            }
+                            edits_for_undo.push(EditToRestore {
+                                range: new_range.clone(),
+                                text: agent_text,
+                                rejected_text: old_text.clone(),
+                            });
 
                             edits_to_revert.push((new_range, old_text));
                         }
                     }
 
+                    if edits_to_revert.len() == tracked_buffer.unreviewed_edits.edits().len()
+                        && buffer.line_ending() != tracked_buffer.line_ending
+                    {
+                        buffer.set_line_ending(tracked_buffer.line_ending, cx);
+                    }
                     buffer.edit(edits_to_revert, None, cx);
                     edits_for_undo
                 });
+                tracked_buffer.version = buffer.read(cx).version();
+                tracked_buffer.seen_version = buffer.read(cx).version();
+                tracked_buffer.schedule_diff_update(ChangeAuthor::User, cx);
 
+                tracked_buffer.keeps_user_edits = keeps_user_edits;
                 if !edits_to_restore.is_empty() {
                     undo_info = Some(PerBufferUndo {
-                        buffer: buffer.downgrade(),
+                        buffer: buffer.clone(),
                         edits_to_restore,
                         status: UndoBufferStatus::Modified,
                     });
@@ -866,40 +1169,66 @@ impl ActionLog {
         cx.notify();
     }
 
-    pub fn reject_all_edits(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        self.last_reject_undo = None;
+    fn delete_file(&self, buffer: &Entity<Buffer>, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let entry_id = buffer.read(cx).entry_id(cx);
+        entry_id
+            .and_then(|entry_id| {
+                self.project
+                    .update(cx, |project, cx| project.delete_entry(entry_id, cx))
+            })
+            .unwrap_or_else(|| Task::ready(Ok(())))
+    }
 
-        let mut undo_buffers = Vec::new();
-        let mut futures = Vec::new();
-
-        for buffer in self
+    pub fn reject_all_edits(&mut self, cx: &mut Context<Self>) -> Task<RejectOutcome> {
+        let edits = self
             .changed_buffers(cx)
-            .map(|(buffer, _)| buffer)
-            .collect::<Vec<_>>()
-        {
-            let buffer_ranges = vec![Anchor::min_max_range_for_buffer(
-                buffer.read(cx).remote_id(),
-            )];
-            let (reject_task, undo_info) = self.reject_edits_in_ranges(buffer, buffer_ranges, cx);
+            .map(|(buffer, _)| {
+                let range = Anchor::min_max_range_for_buffer(buffer.read(cx).remote_id());
+                (buffer, vec![range])
+            })
+            .collect();
+        self.reject_edits(edits, cx)
+    }
 
-            if let Some(undo) = undo_info {
-                undo_buffers.push(undo);
+    /// Rejects the changes in some ranges of some files, and remembers them, so that
+    /// [`Self::undo_last_reject`] can bring them back.
+    pub fn reject_edits(
+        &mut self,
+        edits: Vec<(Entity<Buffer>, Vec<Range<Anchor>>)>,
+        cx: &mut Context<Self>,
+    ) -> Task<RejectOutcome> {
+        let mut undo_buffers = Vec::new();
+        let mut tasks = Vec::new();
+        let mut outcome = RejectOutcome::default();
+        for (buffer, ranges) in edits {
+            if !self.is_tracked(&buffer) {
+                continue;
             }
-
-            futures.push(async move {
-                reject_task.await.log_err();
-            });
+            let (task, undo) = self.reject_edits_in_ranges(buffer.clone(), ranges, cx);
+            undo_buffers.extend(undo);
+            if self
+                .tracked_buffers
+                .get(&buffer)
+                .is_some_and(|tracked| match tracked.status {
+                    TrackedBufferStatus::Created { .. } => tracked.has_user_edits,
+                    _ => tracked.keeps_user_edits,
+                })
+            {
+                outcome.kept.push(buffer);
+            }
+            tasks.push(task);
         }
-
         if !undo_buffers.is_empty() {
             self.last_reject_undo = Some(LastRejectUndo {
                 buffers: undo_buffers,
             });
         }
-
-        let task = futures::future::join_all(futures);
-        cx.background_spawn(async move {
-            task.await;
+        cx.notify();
+        cx.foreground_executor().spawn(async move {
+            for result in futures::future::join_all(tasks).await {
+                outcome.errors.extend(result.err());
+            }
+            outcome
         })
     }
 
@@ -907,54 +1236,159 @@ impl ActionLog {
         self.last_reject_undo.is_some()
     }
 
+    /// The files whose changes [`Self::undo_last_reject`] brings back, and what has become of
+    /// them when the changes were rejected. Files that the agent created are deleted now.
+    pub fn pending_undo(&self) -> impl Iterator<Item = (&Entity<Buffer>, ChangeKind)> {
+        self.last_reject_undo
+            .iter()
+            .flat_map(|undo| &undo.buffers)
+            .map(|undo| {
+                let kind = match undo.status {
+                    UndoBufferStatus::Created {
+                        had_existing_content: false,
+                    } => ChangeKind::Deleted,
+                    UndoBufferStatus::Deleted => ChangeKind::Created,
+                    _ => ChangeKind::Modified,
+                };
+                (&undo.buffer, kind)
+            })
+    }
+
     pub fn set_last_reject_undo(&mut self, undo: LastRejectUndo) {
         self.last_reject_undo = Some(undo);
     }
 
-    /// Undoes the most recent reject operation, restoring the rejected agent changes.
-    /// This is a best-effort operation: if buffers have been closed or modified externally,
-    /// those buffers will be skipped.
-    pub fn undo_last_reject(&mut self, cx: &mut Context<Self>) -> Task<()> {
+    /// Forgets the changes that were rejected last.
+    pub fn clear_last_reject_undo(&mut self, cx: &mut Context<Self>) {
+        if self.last_reject_undo.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Brings back what was rejected last, as changes that are not reviewed. What the user has
+    /// edited since is left alone.
+    pub fn undo_last_reject(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let Some(undo) = self.last_reject_undo.take() else {
-            return Task::ready(());
+            return Task::ready(Ok(()));
         };
 
-        let mut save_tasks = Vec::with_capacity(undo.buffers.len());
-
-        for per_buffer_undo in undo.buffers {
-            let Some(buffer) = per_buffer_undo.buffer.upgrade() else {
-                continue;
-            };
-
-            buffer.update(cx, |buffer, cx| {
-                let mut valid_edits = Vec::new();
-
-                for (anchor_range, text_to_restore) in per_buffer_undo.edits_to_restore {
-                    if anchor_range.start.buffer_id == buffer.remote_id()
-                        && anchor_range.end.buffer_id == buffer.remote_id()
-                    {
-                        valid_edits.push((anchor_range, text_to_restore));
-                    }
-                }
-
-                buffer.edit(valid_edits, None, cx);
+        let mut tasks = Vec::with_capacity(undo.buffers.len());
+        for PerBufferUndo {
+            buffer,
+            edits_to_restore,
+            status,
+        } in undo.buffers
+        {
+            let edits = buffer.read_with(cx, |buffer, _| {
+                edits_to_restore
+                    .into_iter()
+                    .filter(|edit| {
+                        edit.range.start.buffer_id == buffer.remote_id()
+                            && edit.range.end.buffer_id == buffer.remote_id()
+                            && buffer
+                                .text_for_range(edit.range.clone())
+                                .collect::<String>()
+                                == edit.rejected_text
+                    })
+                    .map(|edit| (edit.range, edit.text))
+                    .collect::<Vec<_>>()
             });
-
-            if !self.tracked_buffers.contains_key(&buffer) {
-                self.buffer_edited(buffer.clone(), cx);
+            if edits.is_empty() {
+                continue;
             }
-
-            let save = self
-                .project
-                .update(cx, |project, cx| project.save_buffer(buffer, cx));
-            save_tasks.push(save);
+            match status {
+                UndoBufferStatus::Created {
+                    had_existing_content: false,
+                } => {
+                    let exists = buffer
+                        .read(cx)
+                        .file()
+                        .is_some_and(|file| file.disk_state().exists());
+                    if exists {
+                        continue;
+                    }
+                    self.tracked_buffers.remove(&buffer);
+                    self.track_buffer_internal(buffer.clone(), true, cx);
+                    self.buffer_edited(buffer.clone(), cx);
+                }
+                UndoBufferStatus::Created {
+                    had_existing_content: true,
+                }
+                | UndoBufferStatus::Modified => {
+                    buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                    self.buffer_edited(buffer.clone(), cx);
+                }
+                UndoBufferStatus::Deleted => {
+                    self.track_buffer_internal(buffer.clone(), false, cx);
+                    buffer.update(cx, |buffer, cx| buffer.set_text("", cx));
+                    if let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) {
+                        tracked_buffer.status = TrackedBufferStatus::Deleted;
+                        tracked_buffer.version = buffer.read(cx).version();
+                        tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+                    }
+                    tasks.push(self.delete_file(&buffer, cx));
+                    continue;
+                }
+            }
+            tasks.push(
+                self.project
+                    .update(cx, |project, cx| project.save_buffer(buffer, cx)),
+            );
         }
 
         cx.notify();
 
-        cx.background_spawn(async move {
-            futures::future::join_all(save_tasks).await;
+        cx.foreground_executor().spawn(async move {
+            futures::future::join_all(tasks)
+                .await
+                .into_iter()
+                .collect::<Result<()>>()
         })
+    }
+
+    pub fn review_state(&self) -> ReviewState {
+        ReviewState {
+            buffers: self
+                .tracked_buffers
+                .iter()
+                .map(|(buffer, tracked)| {
+                    let saved = SavedBuffer {
+                        diff_base: tracked.diff_base.clone(),
+                        status: tracked.status.clone(),
+                        has_user_edits: tracked.has_user_edits,
+                        user_ranges: tracked.user_ranges.clone(),
+                    };
+                    (buffer.clone(), saved)
+                })
+                .collect(),
+        }
+    }
+
+    /// Returns to an earlier review, after the files were brought back to what they were then.
+    pub fn set_review_state(&mut self, state: ReviewState, cx: &mut Context<Self>) {
+        self.last_reject_undo = None;
+        self.edited_by_user.clear();
+        self.tracked_buffers.clear();
+        for (buffer, saved) in state.buffers {
+            if matches!(saved.status, TrackedBufferStatus::Deleted) && !buffer.read(cx).is_dirty() {
+                buffer.update(cx, |buffer, cx| buffer.set_text("", cx));
+            }
+            let snapshot = buffer.read(cx).text_snapshot();
+            self.insert_tracked_buffer(
+                &buffer,
+                saved.status,
+                saved.diff_base,
+                Patch::default(),
+                snapshot,
+                cx,
+            );
+            if let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) {
+                tracked_buffer.has_user_edits = saved.has_user_edits;
+                tracked_buffer.user_ranges = saved.user_ranges;
+                tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Returns the set of buffers that contain edits that haven't been reviewed by the user.
@@ -1016,6 +1450,10 @@ impl DiffStats {
         }
         total
     }
+}
+
+fn is_same_text(a: &Rope, b: &Rope) -> bool {
+    a.len() == b.len() && a.chars().eq(b.chars())
 }
 
 fn apply_non_conflicting_edits(
@@ -1137,7 +1575,7 @@ enum ChangeAuthor {
     Agent,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum TrackedBufferStatus {
     Created { existing_file_content: Option<Rope> },
     Modified,
@@ -1147,9 +1585,29 @@ enum TrackedBufferStatus {
 pub struct TrackedBuffer {
     buffer: Entity<Buffer>,
     diff_base: Rope,
+    /// How lines ended before the agent changed the file.
+    line_ending: LineEnding,
     unreviewed_edits: Patch<u32>,
     status: TrackedBufferStatus,
     version: clock::Global,
+    /// Whether the user has edited the file since the agent created or changed it, here or in
+    /// another program.
+    has_user_edits: bool,
+    /// What the user has written in the file. It is not removed together with changes of the
+    /// agent in the same lines. Is forgotten when nothing is left to review, since the agent can
+    /// only have changed it after that.
+    user_ranges: Vec<Range<Anchor>>,
+    /// The version up to which `user_ranges` is complete.
+    seen_version: clock::Global,
+    /// Whether the last attempt to reject changes has left some of them because of that.
+    keeps_user_edits: bool,
+    /// The buffer right after the file was last changed or deleted by another program.
+    disk_snapshot: Option<BufferSnapshot>,
+    /// How many writes of the agent are in progress.
+    agent_writes: usize,
+    /// Whether the agent has changed the file on disk, but the buffer could not be reloaded yet
+    /// because of unsaved edits.
+    expects_reload: bool,
     diff: Entity<BufferDiff>,
     snapshot: text::BufferSnapshot,
     diff_update: mpsc::UnboundedSender<(ChangeAuthor, text::BufferSnapshot)>,
@@ -2799,7 +3257,8 @@ mod tests {
 
         action_log
             .update(cx, |log, cx| log.undo_last_reject(cx))
-            .await;
+            .await
+            .unwrap();
 
         cx.run_until_parked();
 

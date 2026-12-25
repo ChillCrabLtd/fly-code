@@ -1,76 +1,81 @@
+mod archive;
+mod build_extensions;
 mod capability_granter;
+mod catalog;
+mod download;
 pub mod extension_settings;
 pub mod headless_host;
+mod official;
+mod outside;
+mod package;
+mod source;
+mod staging;
 pub mod wasm_host;
 
 #[cfg(test)]
 mod extension_store_test;
 
-use anyhow::{Context as _, Result, anyhow, bail};
-use async_compression::futures::bufread::GzipDecoder;
-use async_tar::Archive;
+use anyhow::{Context as _, Result, anyhow};
 use client::{Client, proto};
 use collections::{BTreeMap, HashMap, HashSet, btree_map};
 pub use extension::ExtensionManifest;
-use extension::extension_builder::{CompileExtensionOptions, ExtensionBuilder};
-use extension::registry::{ExtensionMetadata, ExtensionProvides, GetExtensionsResponse};
+use extension::extension_builder::ExtensionBuilder;
 use extension::{
     ExtensionEvents, ExtensionGrammarProxy, ExtensionHostProxy, ExtensionLanguageIcon,
     ExtensionLanguageIconProxy, ExtensionLanguageProxy, ExtensionLanguageServerProxy,
 };
-use fs::{Fs, RemoveOptions, RenameOptions};
+use fs::{Fs, RemoveOptions};
 use futures::future::{Shared, join_all};
 use futures::{
-    AsyncReadExt as _, Future, FutureExt as _, StreamExt as _,
+    Future, FutureExt as _, StreamExt as _,
     channel::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
         oneshot,
     },
-    io::BufReader,
     select_biased,
 };
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter, Global, SharedString,
     Subscription, Task, TaskExt, UpdateGlobal as _, WeakEntity, actions,
 };
-use http_client::{AsyncBody, HttpClient};
+use http_client::HttpClient;
 use language::{
     LanguageConfig, LanguageIcon, LanguageMatcher, LanguageName, LanguageQueries, LoadedLanguage,
     QueryFile, QueryFileContents, QueryFiles, Rope,
 };
 use project::{ContextProviderWithTasks, Project};
-use release_channel::ReleaseChannel;
 use remote::{ConnectionState, RemoteClient, RemoteClientEvent};
-use semver::Version;
 use serde::{Deserialize, Serialize};
-use settings::{SemanticTokenRules, Settings, SettingsStore};
-use std::ops::RangeInclusive;
-use std::str::FromStr;
+use settings::{SemanticTokenRules, SettingsStore};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::{
     borrow::Cow,
-    cmp::{self, Ordering},
+    cmp::Ordering,
     path::{self, Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 use task::TaskTemplates;
-use url::Url;
 use util::{
     PathExt, ResultExt,
     paths::{PathStyle, RemotePathBuf},
 };
-use wasm_host::{
-    WasmExtension, WasmHost,
-    wit::{is_supported_wasm_api_version, wasm_api_version_range},
-};
+use wasm_host::{WasmExtension, WasmHost};
 
+pub use build_extensions::build_extensions;
+pub use catalog::{Catalog, CatalogExtension, CatalogVersion};
 pub use extension::{
     ExtensionLibraryKind, GrammarManifestEntry, OldExtensionManifest, SchemaVersion,
 };
 pub use extension_settings::ExtensionSettings;
+pub use official::UpdatePause;
+pub use outside::{PreparedExtension, parse_archive_address};
+pub use package::ProvidedLanguages;
+pub use source::ExtensionSource;
 
-use crate::headless_host::hash_directory_contents;
+use crate::{
+    headless_host::hash_directory_contents, official::Official, staging::remove_installed,
+};
 
 pub const RELOAD_DEBOUNCE_DURATION: Duration = Duration::from_millis(200);
 const FS_WATCH_LATENCY: Duration = Duration::from_millis(100);
@@ -105,34 +110,6 @@ fn is_suppressed(extension_id: &str) -> bool {
     extension_id == "snippets"
 }
 
-/// Returns the [`SchemaVersion`] range that is compatible with this version of Fly Code.
-pub fn schema_version_range() -> RangeInclusive<SchemaVersion> {
-    SchemaVersion::ZERO..=SchemaVersion::CURRENT
-}
-
-/// Returns whether the given extension version is compatible with this version of Fly Code.
-pub fn is_version_compatible(
-    release_channel: ReleaseChannel,
-    extension_version: &ExtensionMetadata,
-) -> bool {
-    let schema_version = extension_version.manifest.schema_version.unwrap_or(0);
-    if SchemaVersion::CURRENT.0 < schema_version {
-        return false;
-    }
-
-    if let Some(wasm_api_version) = extension_version
-        .manifest
-        .wasm_api_version
-        .as_ref()
-        .and_then(|wasm_api_version| Version::from_str(wasm_api_version).ok())
-        && !is_supported_wasm_api_version(release_channel, wasm_api_version)
-    {
-        return false;
-    }
-
-    true
-}
-
 pub struct ExtensionStore {
     pub proxy: Arc<ExtensionHostProxy>,
     pub builder: Arc<ExtensionBuilder>,
@@ -151,6 +128,12 @@ pub struct ExtensionStore {
     pub tasks: Vec<Task<()>>,
     pub(crate) remote_clients: HashMap<EntityId, RemoteClientState>,
     pub(crate) initial_index_load: Shared<Task<()>>,
+    pub(crate) official: Official,
+    pub(crate) catalog_dir: PathBuf,
+    /// Why the last attempt to install, update or build an extension failed.
+    pub(crate) failures: BTreeMap<Arc<str>, SharedString>,
+    /// Every clone of this holds back the updates of official extensions.
+    pub(crate) update_pauses: Arc<()>,
 }
 
 pub(crate) struct RemoteClientState {
@@ -188,8 +171,8 @@ pub enum Event {
     ExtensionInstalled(Arc<str>),
     ExtensionUninstalled(Arc<str>),
     ExtensionFailedToLoad(Arc<str>),
-    /// Installing or upgrading the extension failed, with the reason to show to the user.
-    ExtensionInstallFailed(Arc<str>, SharedString),
+    /// The list of official extensions was loaded, or could not be loaded.
+    CatalogUpdated,
 }
 
 impl EventEmitter<Event> for ExtensionStore {}
@@ -261,6 +244,8 @@ impl RemoteSyncExtensions {
 pub struct ExtensionIndexEntry {
     pub manifest: Arc<ExtensionManifest>,
     pub dev: bool,
+    #[serde(default)]
+    pub source: ExtensionSource,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
@@ -283,18 +268,6 @@ actions!(
         ReloadExtensions
     ]
 );
-
-/// The registry that lists and serves the extensions.
-const EXTENSION_REGISTRY_URL: &str = "https://api.zed.dev";
-
-fn registry_url(path: &str, query: &[(&str, &str)]) -> Result<Url> {
-    let url = format!("{EXTENSION_REGISTRY_URL}{path}");
-    Ok(if query.is_empty() {
-        Url::parse(&url)?
-    } else {
-        Url::parse_with_params(&url, query)?
-    })
-}
 
 pub fn init(
     extension_host_proxy: Arc<ExtensionHostProxy>,
@@ -321,6 +294,7 @@ pub fn init(
         store.update(cx, |store, cx| drop(store.reload(None, cx)));
     });
 
+    store.update(cx, |store, cx| store.keep_official_extensions_current(cx));
     cx.set_global(GlobalExtensionStore(store));
 
     cx.observe_new::<Project>(|project, _window, cx| {
@@ -359,6 +333,7 @@ impl ExtensionStore {
         let installed_dir = extensions_dir.join("installed");
         let staging_dir = extensions_dir.join("staging");
         let index_path = extensions_dir.join("index.json");
+        let catalog_dir = extensions_dir.join("catalog");
 
         let (reload_tx, mut reload_rx) = unbounded();
         let mut this = Self {
@@ -387,6 +362,10 @@ impl ExtensionStore {
 
             remote_clients: HashMap::default(),
             initial_index_load: Task::ready(()).shared(),
+            official: Official::default(),
+            catalog_dir,
+            failures: BTreeMap::default(),
+            update_pauses: Arc::new(()),
         };
 
         let (index_content, index_metadata, extensions_metadata) =
@@ -412,6 +391,10 @@ impl ExtensionStore {
             {
                 extension_index_needs_rebuild = false;
             }
+            extension_index_needs_rebuild |= extension_index
+                .extensions
+                .values()
+                .any(|entry| entry.dev && !matches!(entry.source, ExtensionSource::Folder { .. }));
         }
 
         let load_initial_extensions = this.extensions_updated(extension_index, cx);
@@ -427,15 +410,7 @@ impl ExtensionStore {
                 }
             })
             .shared();
-        this.initial_index_load = initial_index_load.clone();
-
-        cx.spawn(async move |this, cx| {
-            initial_index_load.await;
-            this.update(cx, |this, cx| this.auto_install_extensions(cx))
-                .ok();
-            this.update(cx, |this, cx| this.check_for_updates(cx)).ok();
-        })
-        .detach();
+        this.initial_index_load = initial_index_load;
 
         this.tasks.push(cx.spawn(async move |this, cx| {
             async move {
@@ -516,10 +491,6 @@ impl ExtensionStore {
         }
     }
 
-    fn extensions_dir(&self) -> PathBuf {
-        self.installed_dir.clone()
-    }
-
     pub fn outstanding_operations(&self) -> &BTreeMap<Arc<str>, ExtensionOperation> {
         &self.outstanding_operations
     }
@@ -563,422 +534,71 @@ impl ExtensionStore {
             .map(|extension| &extension.manifest)
     }
 
-    /// Fetches the language extensions of the registry, the most downloaded ones first.
-    ///
-    /// The registry combines the kinds of a request with "and", so every kind is a request of
-    /// its own. Every grammar comes with a language.
-    pub fn fetch_extensions(
-        &self,
-        search: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Vec<ExtensionMetadata>>> {
-        let max_schema_version = SchemaVersion::CURRENT.to_string();
-        let requests = [
-            ExtensionProvides::Languages,
-            ExtensionProvides::LanguageServers,
-        ]
-        .map(|provides| {
-            let provides = provides.to_string();
-            let mut query = vec![
-                ("max_schema_version", max_schema_version.as_str()),
-                ("provides", provides.as_str()),
-            ];
-            if let Some(search) = search {
-                query.push(("filter", search));
-            }
-            self.fetch_extensions_from_api("/extensions", &query, cx)
-        });
-
-        cx.background_spawn(async move {
-            let [languages, language_servers] = requests;
-            let (languages, language_servers) = futures::try_join!(languages, language_servers)?;
-            let mut seen = HashSet::default();
-            let mut extensions = languages
-                .into_iter()
-                .chain(language_servers)
-                .filter(|extension| {
-                    extension.manifest.provides_language_support()
-                        && seen.insert(extension.id.clone())
-                })
-                .collect::<Vec<_>>();
-            extensions.sort_by_key(|extension| cmp::Reverse(extension.download_count));
-            Ok(extensions)
-        })
+    /// Why the last attempt to install, update or build the extension failed.
+    pub fn failure(&self, extension_id: &str) -> Option<&SharedString> {
+        self.failures.get(extension_id)
     }
 
-    pub fn fetch_extensions_with_update_available(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Vec<ExtensionMetadata>>> {
-        let schema_versions = schema_version_range();
-        let wasm_api_versions = wasm_api_version_range(ReleaseChannel::global(cx));
-        let extension_settings = ExtensionSettings::get_global(cx);
-        let extension_ids = self
-            .extension_index
-            .extensions
-            .iter()
-            .filter(|(id, entry)| {
-                !entry.dev
-                    && entry.manifest.provides_language_support()
-                    && extension_settings.should_auto_update(id)
-            })
-            .map(|(id, _)| id.as_ref())
-            .collect::<Vec<_>>()
-            .join(",");
-        let task = self.fetch_extensions_from_api(
-            "/extensions/updates",
-            &[
-                ("min_schema_version", &schema_versions.start().to_string()),
-                ("max_schema_version", &schema_versions.end().to_string()),
-                (
-                    "min_wasm_api_version",
-                    &wasm_api_versions.start().to_string(),
-                ),
-                ("max_wasm_api_version", &wasm_api_versions.end().to_string()),
-                ("ids", &extension_ids),
-            ],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            let extensions = task.await?;
-            this.update(cx, |this, _cx| {
-                extensions
-                    .into_iter()
-                    .filter(|extension| {
-                        this.extension_index
-                            .extensions
-                            .get(&extension.id)
-                            .is_none_or(|installed_extension| {
-                                installed_extension.manifest.version != extension.manifest.version
-                            })
-                    })
-                    .collect()
-            })
-        })
-    }
-
-    pub fn fetch_extension_versions(
-        &self,
-        extension_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Vec<ExtensionMetadata>>> {
-        self.fetch_extensions_from_api(&format!("/extensions/{extension_id}"), &[], cx)
-    }
-
-    /// Installs any extensions that should be included with Fly Code by default.
-    ///
-    /// This can be used to make certain functionality provided by extensions
-    /// available out-of-the-box.
-    pub fn auto_install_extensions(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) {
-            return;
+    pub fn dismiss_failure(&mut self, extension_id: &str, cx: &mut Context<Self>) {
+        if self.failures.remove(extension_id).is_some() {
+            cx.notify();
         }
-
-        let extension_settings = ExtensionSettings::get_global(cx);
-
-        let extensions_to_install = extension_settings
-            .auto_install_extensions
-            .keys()
-            .filter(|extension_id| extension_settings.should_auto_install(extension_id))
-            .filter(|extension_id| {
-                let is_already_installed = self
-                    .extension_index
-                    .extensions
-                    .contains_key(extension_id.as_ref());
-                !is_already_installed && !is_suppressed(extension_id)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-
-        cx.spawn(async move |this, cx| {
-            for extension_id in extensions_to_install {
-                this.update(cx, |this, cx| {
-                    this.install_latest_extension(extension_id.clone(), cx);
-                })
-                .ok();
-            }
-        })
-        .detach();
     }
 
-    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        let task = self.fetch_extensions_with_update_available(cx);
-        cx.spawn(async move |this, cx| Self::upgrade_extensions(this, task.await?, cx).await)
-            .detach();
-    }
-
-    async fn upgrade_extensions(
-        this: WeakEntity<Self>,
-        extensions: Vec<ExtensionMetadata>,
-        cx: &mut AsyncApp,
-    ) -> Result<()> {
-        for extension in extensions {
-            let task = this.update(cx, |this, cx| {
-                if let Some(installed_extension) =
-                    this.extension_index.extensions.get(&extension.id)
-                {
-                    let installed_version =
-                        Version::from_str(&installed_extension.manifest.version).ok()?;
-                    let latest_version = Version::from_str(&extension.manifest.version).ok()?;
-
-                    if installed_version >= latest_version {
-                        return None;
-                    }
-                }
-
-                Some(this.upgrade_extension(extension.id, extension.manifest.version, cx))
-            })?;
-
-            if let Some(task) = task {
-                task.await.log_err();
-            }
-        }
-        anyhow::Ok(())
-    }
-
-    fn fetch_extensions_from_api(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-        cx: &mut Context<ExtensionStore>,
-    ) -> Task<Result<Vec<ExtensionMetadata>>> {
-        let url = registry_url(path, query);
-        let http_client = self.http_client.clone();
-        cx.spawn(async move |_, _| {
-            let mut response = http_client
-                .get(url?.as_ref(), AsyncBody::empty(), true)
-                .await?;
-
-            let mut body = Vec::new();
-            response
-                .body_mut()
-                .read_to_end(&mut body)
-                .await
-                .context("error reading extensions")?;
-
-            if response.status().is_client_error() {
-                let text = String::from_utf8_lossy(body.as_slice());
-                bail!(
-                    "status error {}, response: {text:?}",
-                    response.status().as_u16()
-                );
-            }
-
-            let mut response: GetExtensionsResponse = serde_json::from_slice(&body)?;
-
-            response
-                .data
-                .retain(|extension| !is_suppressed(&extension.id));
-
-            Ok(response.data)
-        })
-    }
-
-    pub fn install_extension(
+    /// Lets `work` put an extension in its place and then loads it. The extension is busy
+    /// until then, and nothing else can be done with it.
+    fn run_installation(
         &mut self,
         extension_id: Arc<str>,
-        version: Arc<str>,
-        cx: &mut Context<Self>,
-    ) {
-        self.install_or_upgrade_extension(extension_id, version, ExtensionOperation::Install, cx)
-            .detach_and_log_err(cx);
-    }
-
-    fn install_or_upgrade_extension_at_endpoint(
-        &mut self,
-        extension_id: Arc<str>,
-        url: Url,
-        operation: ExtensionOperation,
+        work: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncApp) -> Result<()> + 'static,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let extension_dir = self.installed_dir.join(extension_id.as_ref());
-        let staging_dir = self.staging_dir.clone();
-        let http_client = self.http_client.clone();
-        let fs = self.fs.clone();
-
-        match self.outstanding_operations.entry(extension_id.clone()) {
-            btree_map::Entry::Occupied(_) => return Task::ready(Ok(())),
-            btree_map::Entry::Vacant(e) => e.insert(operation),
+        let operation = if self.extension_index.extensions.contains_key(&extension_id) {
+            ExtensionOperation::Upgrade
+        } else {
+            ExtensionOperation::Install
         };
+        match self.outstanding_operations.entry(extension_id.clone()) {
+            btree_map::Entry::Occupied(_) => {
+                return Task::ready(Err(anyhow!("{extension_id} is busy. Try again later.")));
+            }
+            btree_map::Entry::Vacant(entry) => entry.insert(operation),
+        };
+        self.failures.remove(&extension_id);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let _finish = cx.on_drop(&this, {
                 let extension_id = extension_id.clone();
                 move |this, cx| {
-                    this.outstanding_operations.remove(extension_id.as_ref());
+                    this.outstanding_operations.remove(&extension_id);
                     cx.notify();
                 }
             });
-
-            let download = cx.background_spawn(async move {
-                let mut response = http_client
-                    .get(url.as_ref(), Default::default(), true)
-                    .await
-                    .context("downloading extension")?;
-
-                let content_length = response
-                    .headers()
-                    .get(http_client::http::header::CONTENT_LENGTH)
-                    .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
-
-                let mut body = BufReader::new(response.body_mut());
-                let mut tar_gz_bytes = Vec::new();
-                body.read_to_end(&mut tar_gz_bytes).await?;
-
-                if let Some(content_length) = content_length {
-                    let actual_len = tar_gz_bytes.len();
-                    if content_length != actual_len {
-                        bail!(
-                            "downloaded extension size {actual_len} \
-                        does not match content length {content_length}"
-                        );
-                    }
-                }
-
-                let decompressed_bytes = GzipDecoder::new(BufReader::new(tar_gz_bytes.as_slice()));
-                let archive = Archive::new(decompressed_bytes);
-
-                let remove_dir = || {
-                    fs.remove_dir(
-                        &extension_dir,
-                        RemoveOptions {
-                            recursive: true,
-                            ignore_if_not_exists: true,
-                        },
-                    )
-                };
-
-                let temp_dir = fs
-                    .create_dir(&staging_dir)
-                    .await
-                    .and_then(|()| tempfile::tempdir_in(&staging_dir).map_err(Into::into));
-
-                match temp_dir {
-                    Ok(temp_dir) => {
-                        archive.unpack(temp_dir.path()).await?;
-                        ExtensionManifest::load(fs.clone(), temp_dir.path())
-                            .await?
-                            .ensure_language_support(temp_dir.path(), fs.clone())
-                            .await?;
-                        remove_dir().await?;
-                        fs.rename(
-                            temp_dir.path(),
-                            &extension_dir,
-                            RenameOptions {
-                                overwrite: true,
-                                ignore_if_exists: true,
-                                create_parents: true,
-                            },
-                        )
-                        .await
-                    }
-                    Err(_) => {
-                        remove_dir().await?;
-                        archive.unpack(&extension_dir).await?;
-                        let result = async {
-                            ExtensionManifest::load(fs.clone(), &extension_dir)
-                                .await?
-                                .ensure_language_support(&extension_dir, fs.clone())
-                                .await
-                        }
-                        .await;
-                        if result.is_err() {
-                            remove_dir().await?;
-                        }
-                        result
-                    }
-                }
-            });
-            if let Err(error) = download.await {
-                this.update(cx, |_, cx| {
-                    cx.emit(Event::ExtensionInstallFailed(
-                        extension_id.clone(),
-                        error.to_string().into(),
-                    ));
-                })
-                .ok();
-                return Err(error);
+            let result = work(this.clone(), cx).await;
+            if result.is_ok() {
+                this.update(cx, |this, cx| this.reload(Some(extension_id.clone()), cx))?
+                    .await;
             }
-
-            this.update(cx, |this, cx| this.reload(Some(extension_id.clone()), cx))?
-                .await;
-
-            if let ExtensionOperation::Install = operation {
-                this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| match &result {
+                Ok(()) if matches!(operation, ExtensionOperation::Install) => {
                     cx.emit(Event::ExtensionInstalled(extension_id.clone()));
                     if let Some(events) = ExtensionEvents::try_global(cx)
                         && let Some(manifest) = this.extension_manifest_for_id(&extension_id)
                     {
-                        events.update(cx, |this, cx| {
-                            this.emit(extension::Event::ExtensionInstalled(manifest.clone()), cx)
-                        });
+                        let event = extension::Event::ExtensionInstalled(manifest.clone());
+                        events.update(cx, |events, cx| events.emit(event, cx));
                     }
-                })
-                .ok();
-            }
-
-            anyhow::Ok(())
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    log::error!("could not install {extension_id}: {error:#}");
+                    this.failures
+                        .insert(extension_id.clone(), error.to_string().into());
+                }
+            })?;
+            result
         })
-    }
-
-    pub fn install_latest_extension(&mut self, extension_id: Arc<str>, cx: &mut Context<Self>) {
-        log::info!("installing extension {extension_id} latest version");
-
-        let schema_versions = schema_version_range();
-        let wasm_api_versions = wasm_api_version_range(ReleaseChannel::global(cx));
-
-        let Some(url) = registry_url(
-            &format!("/extensions/{extension_id}/download"),
-            &[
-                ("min_schema_version", &schema_versions.start().to_string()),
-                ("max_schema_version", &schema_versions.end().to_string()),
-                (
-                    "min_wasm_api_version",
-                    &wasm_api_versions.start().to_string(),
-                ),
-                ("max_wasm_api_version", &wasm_api_versions.end().to_string()),
-            ],
-        )
-        .log_err() else {
-            return;
-        };
-
-        self.install_or_upgrade_extension_at_endpoint(
-            extension_id,
-            url,
-            ExtensionOperation::Install,
-            cx,
-        )
-        .detach_and_log_err(cx);
-    }
-
-    pub fn upgrade_extension(
-        &mut self,
-        extension_id: Arc<str>,
-        version: Arc<str>,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        self.install_or_upgrade_extension(extension_id, version, ExtensionOperation::Upgrade, cx)
-    }
-
-    fn install_or_upgrade_extension(
-        &mut self,
-        extension_id: Arc<str>,
-        version: Arc<str>,
-        operation: ExtensionOperation,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        log::info!("installing extension {extension_id} {version}");
-        let Some(url) = registry_url(
-            &format!("/extensions/{extension_id}/{version}/download"),
-            &[],
-        )
-        .log_err() else {
-            return Task::ready(Ok(()));
-        };
-
-        self.install_or_upgrade_extension_at_endpoint(extension_id, url, operation, cx)
     }
 
     pub fn uninstall_extension(
@@ -991,11 +611,13 @@ impl ExtensionStore {
         let fs = self.fs.clone();
 
         let extension_manifest = self.extension_manifest_for_id(&extension_id).cloned();
+        self.failures.remove(&extension_id);
 
         match self.outstanding_operations.entry(extension_id.clone()) {
             btree_map::Entry::Occupied(_) => return Task::ready(Ok(())),
             btree_map::Entry::Vacant(e) => e.insert(ExtensionOperation::Remove),
         };
+        cx.notify();
 
         cx.spawn(async move |extension_store, cx| {
             let _finish = cx.on_drop(&extension_store, {
@@ -1006,15 +628,7 @@ impl ExtensionStore {
                 }
             });
 
-            fs.remove_dir(
-                &extension_dir,
-                RemoveOptions {
-                    recursive: true,
-                    ignore_if_not_exists: true,
-                },
-            )
-            .await
-            .with_context(|| format!("Removing extension dir {extension_dir:?}"))?;
+            remove_installed(&extension_dir, fs.as_ref()).await?;
 
             extension_store
                 .update(cx, |extension_store, cx| extension_store.reload(None, cx))?
@@ -1056,146 +670,6 @@ impl ExtensionStore {
 
             anyhow::Ok(())
         })
-    }
-
-    pub fn install_dev_extension(
-        &mut self,
-        extension_source_path: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        let extensions_dir = self.extensions_dir();
-        let fs = self.fs.clone();
-        let builder = self.builder.clone();
-
-        cx.spawn(async move |this, cx| {
-            let mut extension_manifest =
-                ExtensionManifest::load(fs.clone(), &extension_source_path).await?;
-            extension_manifest
-                .ensure_language_support(&extension_source_path, fs.clone())
-                .await?;
-            let extension_id = extension_manifest.id.clone();
-
-            if let Some(uninstall_task) = this
-                .update(cx, |this, cx| {
-                    this.extension_index
-                        .extensions
-                        .get(extension_id.as_ref())
-                        .is_some_and(|index_entry| !index_entry.dev)
-                        .then(|| this.uninstall_extension(extension_id.clone(), cx))
-                })
-                .ok()
-                .flatten()
-            {
-                uninstall_task.await.log_err();
-            }
-
-            if !this.update(cx, |this, cx| {
-                match this.outstanding_operations.entry(extension_id.clone()) {
-                    btree_map::Entry::Occupied(_) => return false,
-                    btree_map::Entry::Vacant(e) => e.insert(ExtensionOperation::Install),
-                };
-                cx.notify();
-                true
-            })? {
-                return Ok(());
-            }
-
-            let _finish = cx.on_drop(&this, {
-                let extension_id = extension_id.clone();
-                move |this, cx| {
-                    this.outstanding_operations.remove(extension_id.as_ref());
-                    cx.notify();
-                }
-            });
-
-            cx.background_spawn({
-                let extension_source_path = extension_source_path.clone();
-                let fs = fs.clone();
-                async move {
-                    builder
-                        .compile_extension(
-                            &extension_source_path,
-                            &mut extension_manifest,
-                            CompileExtensionOptions::dev(),
-                            fs,
-                        )
-                        .await
-                }
-            })
-            .await
-            .inspect_err(|error| {
-                util::log_err(error);
-            })?;
-
-            let output_path = &extensions_dir.join(extension_id.as_ref());
-            if let Some(metadata) = fs.metadata(output_path).await? {
-                if metadata.is_symlink {
-                    fs.remove_file(
-                        output_path,
-                        RemoveOptions {
-                            recursive: false,
-                            ignore_if_not_exists: true,
-                        },
-                    )
-                    .await?;
-                } else {
-                    bail!("extension {extension_id} is still installed");
-                }
-            }
-
-            fs.create_symlink(output_path, extension_source_path)
-                .await?;
-
-            this.update(cx, |this, cx| this.reload(None, cx))?.await;
-            this.update(cx, |this, cx| {
-                cx.emit(Event::ExtensionInstalled(extension_id.clone()));
-                if let Some(events) = ExtensionEvents::try_global(cx)
-                    && let Some(manifest) = this.extension_manifest_for_id(&extension_id)
-                {
-                    events.update(cx, |this, cx| {
-                        this.emit(extension::Event::ExtensionInstalled(manifest.clone()), cx)
-                    });
-                }
-            })?;
-
-            Ok(())
-        })
-    }
-
-    pub fn rebuild_dev_extension(&mut self, extension_id: Arc<str>, cx: &mut Context<Self>) {
-        let path = self.installed_dir.join(extension_id.as_ref());
-        let builder = self.builder.clone();
-        let fs = self.fs.clone();
-
-        match self.outstanding_operations.entry(extension_id.clone()) {
-            btree_map::Entry::Occupied(_) => return,
-            btree_map::Entry::Vacant(e) => e.insert(ExtensionOperation::Upgrade),
-        };
-
-        cx.notify();
-        let compile = cx.background_spawn(async move {
-            let mut manifest = ExtensionManifest::load(fs.clone(), &path).await?;
-            builder
-                .compile_extension(&path, &mut manifest, CompileExtensionOptions::dev(), fs)
-                .await
-        });
-
-        cx.spawn(async move |this, cx| {
-            let result = compile.await;
-
-            this.update(cx, |this, cx| {
-                this.outstanding_operations.remove(&extension_id);
-                cx.notify();
-            })?;
-
-            if result.is_ok() {
-                this.update(cx, |this, cx| this.reload(Some(extension_id), cx))?
-                    .await;
-            }
-
-            result
-        })
-        .detach_and_log_err(cx)
     }
 
     /// Updates the set of installed extensions.
@@ -1625,6 +1099,10 @@ impl ExtensionStore {
         index: &mut ExtensionIndex,
     ) -> Result<()> {
         let mut extension_manifest = ExtensionManifest::load(fs.clone(), &extension_dir).await?;
+        anyhow::ensure!(
+            package::is_valid_extension_id(&extension_manifest.id),
+            "the extension in {extension_dir:?} has an unusable id"
+        );
         let extension_id = extension_manifest.id.clone();
 
         let is_dev = fs
@@ -1704,6 +1182,7 @@ impl ExtensionStore {
             ExtensionIndexEntry {
                 dev: is_dev,
                 manifest: Arc::new(extension_manifest),
+                source: ExtensionSource::load(&extension_dir, fs.as_ref()).await,
             },
         );
 
@@ -1717,7 +1196,7 @@ impl ExtensionStore {
         tmp_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let src_dir = self.extensions_dir().join(extension_id.as_ref());
+        let src_dir = self.installed_dir.join(extension_id.as_ref());
         let Some(loaded_extension) = self.extension_index.extensions.get(&extension_id).cloned()
         else {
             return Task::ready(Err(anyhow!("extension no longer installed")));

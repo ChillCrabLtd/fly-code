@@ -145,7 +145,7 @@ pub(super) fn spawn_stdio(
                 && bytes_read > 0
             {
                 let trimmed = line.trim_end_matches(['\n', '\r']);
-                log::warn!("agent stderr: {trimmed}");
+                log::debug!("agent stderr: {trimmed}");
                 debug_log.record_line(AcpDebugMessageDirection::Stderr, trimmed);
                 line.clear();
             }

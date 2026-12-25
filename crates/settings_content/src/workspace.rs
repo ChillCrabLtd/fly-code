@@ -23,10 +23,6 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: false
     pub use_display_p3: Option<bool>,
-    /// Layout mode for the bottom dock
-    ///
-    /// Default: contained
-    pub bottom_dock_layout: Option<BottomDockLayout>,
     /// Direction to split horizontally.
     ///
     /// Default: "down"
@@ -46,7 +42,7 @@ pub struct WorkspaceSettingsContent {
     /// Default: off
     pub autosave: Option<AutosaveSetting>,
     /// Controls previous session restoration in freshly launched Fly Code instance.
-    /// Values: empty_tab, last_workspace, last_session, launchpad
+    /// Values: empty_tab, last_workspace, last_session, start_page
     /// Default: last_session
     pub restore_on_startup: Option<RestoreOnStartupBehavior>,
     /// The default behavior when opening paths from the CLI without
@@ -110,8 +106,8 @@ pub struct WorkspaceSettingsContent {
     /// Default: none
     pub max_tabs: Option<NonZeroUsize>,
     /// What to show when opening a new window.
-    /// Values: empty_tab, launchpad, readme
-    /// Default: launchpad
+    /// Values: empty_tab, start_page, readme
+    /// Default: start_page
     pub on_new_window: Option<OnNewWindow>,
     /// What to do when the last window is closed
     ///
@@ -119,7 +115,7 @@ pub struct WorkspaceSettingsContent {
     pub on_last_window_closed: Option<OnLastWindowClosed>,
     /// Whether to resize all the panels in a dock when resizing the dock.
     ///
-    /// Default: ["left"]
+    /// Default: ["left", "right", "bottom"]
     pub resize_all_panels_in_dock: Option<Vec<DockPosition>>,
     /// Whether to automatically close files that have been deleted on disk.
     ///
@@ -133,12 +129,6 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: native
     pub fullscreen_mode: Option<FullscreenMode>,
-    /// Whether to show padding for zoomed panels.
-    /// When enabled, zoomed bottom panels will have some top padding,
-    /// while zoomed left/right panels will have padding to the right/left (respectively).
-    ///
-    /// Default: true
-    pub zoomed_padding: Option<bool>,
     /// Whether invoking a panel's `ToggleFocus` action while the panel is
     /// already focused closes the panel, instead of just moving focus back
     /// to the editor. This only applies to a panel's focus-toggle action, not
@@ -185,7 +175,7 @@ pub struct ItemSettingsContent {
     pub close_position: Option<ClosePosition>,
     /// Whether to show the file icon for a tab.
     ///
-    /// Default: false
+    /// Default: true
     pub file_icons: Option<bool>,
     /// What to do after closing the current tab.
     ///
@@ -345,32 +335,6 @@ pub struct ActivePaneModifiers {
 #[derive(
     Copy,
     Clone,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    PartialEq,
-    JsonSchema,
-    MergeFrom,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum BottomDockLayout {
-    /// Contained between the left and right docks
-    #[default]
-    Contained,
-    /// Takes up the full width of the window
-    Full,
-    /// Extends under the left dock while snapping to the right dock
-    LeftAligned,
-    /// Extends under the right dock while snapping to the left dock
-    RightAligned,
-}
-
-#[derive(
-    Copy,
-    Clone,
     Default,
     Debug,
     Serialize,
@@ -467,7 +431,7 @@ impl CloseWindowWhenNoItems {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CliDefaultOpenBehavior {
-    /// Open directories as a new workspace in the current Fly Code window's sidebar.
+    /// Open directories in the current Fly Code window.
     #[default]
     #[strum(serialize = "Add to Existing Window")]
     ExistingWindow,
@@ -525,8 +489,9 @@ pub enum RestoreOnStartupBehavior {
     /// Restore all workspaces that were open when quitting Fly Code.
     #[default]
     LastSession,
-    /// Show the launchpad with recent projects (no tabs).
-    Launchpad,
+    /// Show the start page with recent projects.
+    #[serde(alias = "launchpad")]
+    StartPage,
 }
 
 #[with_fallible_options]
@@ -726,9 +691,10 @@ pub struct CenteredLayoutSettings {
 pub enum OnNewWindow {
     /// Show an empty untitled buffer when opening a new window
     EmptyTab,
-    /// Show the launchpad with recent projects when opening a new window
+    /// Show the start page with recent projects when opening a new window
     #[default]
-    Launchpad,
+    #[serde(alias = "launchpad")]
+    StartPage,
     /// Open a root-level README in a preview tab when opening a project with no open items.
     /// Leave the pane empty if no README is found.
     Readme,
@@ -810,7 +776,7 @@ pub struct ProjectPanelAutoOpenSettings {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct ProjectPanelSettingsContent {
-    /// Whether to show the project panel button in the status bar.
+    /// Whether to show the project panel button above the docked panels.
     ///
     /// Default: true
     pub button: Option<bool>,
@@ -820,7 +786,7 @@ pub struct ProjectPanelSettingsContent {
     pub hide_gitignore: Option<bool>,
     /// Customize default width (in pixels) taken by project panel
     ///
-    /// Default: 240
+    /// Default: 260
     pub default_width: Option<crate::PixelSetting>,
     pub title_tooltip_delay: Option<ProjectPanelTitleTooltipDelay>,
     /// Spacing between worktree entries in the project panel.

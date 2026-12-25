@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use slotmap::SlotMap;
 use std::{
+    collections::VecDeque,
     fmt,
     path::PathBuf,
     pin::pin,
@@ -31,6 +32,8 @@ use crate::{
 
 const JSON_RPC_VERSION: &str = "2.0";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How many of the last lines of a server's error output explain why it ended.
+const MAX_EXIT_LINES: usize = 20;
 
 pub const PARSE_ERROR: i32 = -32700;
 pub const INVALID_REQUEST: i32 = -32600;
@@ -59,6 +62,8 @@ pub(crate) struct Client {
     #[allow(dead_code)]
     io_tasks: Mutex<Option<(Task<Option<()>>, Task<Option<()>>)>>,
     output_done_rx: Mutex<Option<barrier::Receiver>>,
+    /// Receives why the server ended by itself. Only servers that are processes do.
+    exit_rx: Mutex<Option<oneshot::Receiver<Arc<str>>>>,
     executor: BackgroundExecutor,
     transport: Arc<dyn Transport>,
     request_timeout: Option<Duration>,
@@ -172,6 +177,14 @@ impl std::fmt::Debug for StdinPrefix {
     }
 }
 
+fn exit_message(last_error_lines: &[String]) -> Arc<str> {
+    if last_error_lines.is_empty() {
+        "The server stopped without an error message.".into()
+    } else {
+        format!("The server stopped:\n{}", last_error_lines.join("\n")).into()
+    }
+}
+
 impl Client {
     /// Creates a new Client instance for a context server.
     ///
@@ -187,7 +200,7 @@ impl Client {
         log::debug!(
             "starting context server (executable={:?}, args={:?})",
             binary.executable,
-            binary.args
+            crate::secrets::redact_args(&binary.args)
         );
 
         let server_name = binary
@@ -234,16 +247,33 @@ impl Client {
                 .await
             }
         });
+        let last_error_lines = Arc::new(Mutex::new(VecDeque::new()));
         let receive_err_task = cx.spawn({
             let transport = transport.clone();
-            async move |_| Self::handle_err(transport).log_err().await
+            let last_error_lines = last_error_lines.clone();
+            async move |_| {
+                Self::handle_err(transport, last_error_lines)
+                    .log_err()
+                    .await
+            }
         });
-        let input_task = cx.spawn(async move |_| {
-            let (input, err) = futures::join!(receive_input_task, receive_err_task);
-            input.or(err)
+        let last_transport_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let input_task = cx.spawn({
+            let last_transport_error = last_transport_error.clone();
+            let response_handlers = response_handlers.clone();
+            async move |_| {
+                let (input, err) = futures::join!(receive_input_task, receive_err_task);
+                let message = exit_message(last_error_lines.lock().make_contiguous());
+                last_transport_error
+                    .lock()
+                    .get_or_insert_with(|| anyhow!("{message}"));
+                response_handlers.lock().take();
+                exit_tx.send(message).ok();
+                input.or(err)
+            }
         });
 
-        let last_transport_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
         let output_task = cx.background_spawn({
             let transport = transport.clone();
             let last_transport_error = last_transport_error.clone();
@@ -267,6 +297,7 @@ impl Client {
             executor: cx.background_executor().clone(),
             io_tasks: Mutex::new(Some((input_task, output_task))),
             output_done_rx: Mutex::new(Some(output_done_rx)),
+            exit_rx: Mutex::new(Some(exit_rx)),
             transport,
             request_timeout,
             last_transport_error,
@@ -322,10 +353,21 @@ impl Client {
     }
 
     /// Handles the stderr output from the context server.
-    /// Continuously reads and logs any error messages from the server.
-    async fn handle_err(transport: Arc<dyn Transport>) -> anyhow::Result<()> {
+    /// Continuously reads and logs any error messages from the server, and keeps the last ones.
+    async fn handle_err(
+        transport: Arc<dyn Transport>,
+        last_lines: Arc<Mutex<VecDeque<String>>>,
+    ) -> anyhow::Result<()> {
         while let Some(err) = transport.receive_err().next().await {
-            log::debug!("context server stderr: {}", err.trim());
+            let line = err.trim();
+            log::debug!("context server stderr: {line}");
+            if !line.is_empty() {
+                let mut last_lines = last_lines.lock();
+                if last_lines.len() == MAX_EXIT_LINES {
+                    last_lines.pop_front();
+                }
+                last_lines.push_back(line.to_string());
+            }
         }
 
         Ok(())
@@ -379,6 +421,13 @@ impl Client {
             }
             .boxed(),
         )
+    }
+
+    /// A future that resolves to an explanation once the process of the server has ended by
+    /// itself. Returns `None` if it was already claimed.
+    pub(crate) fn wait_for_exit(&self) -> Option<future::BoxFuture<'static, Option<Arc<str>>>> {
+        let exit = self.exit_rx.lock().take()?;
+        Some(async move { exit.await.ok() }.boxed())
     }
 
     /// Sends a JSON-RPC request to the context server and waits for a response.
@@ -508,7 +557,7 @@ impl Client {
                     .log_err();
                 }
                 log::error!("cancelled csp request task for {method:?} id {id} which took over {timeout:?}");
-                anyhow::bail!("Context server request timeout");
+                anyhow::bail!("The server did not answer within {} seconds.", timeout.as_secs());
             }
         }
     }

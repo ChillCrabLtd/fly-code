@@ -43,7 +43,7 @@ pub trait StyledTypography: Styled + Sized {
 
     /// The default size for UI text.
     ///
-    /// `0.825rem` or `14px` at the default scale of `1rem` = `16px`.
+    /// `0.8125rem` or `13px` at the default scale of `1rem` = `16px`.
     ///
     /// Note: The absolute size of this text will change based on a user's `ui_scale` setting.
     ///
@@ -93,7 +93,7 @@ impl<E: Styled> StyledTypography for E {}
 pub enum TextSize {
     /// The default size for UI text.
     ///
-    /// `0.825rem` or `14px` at the default scale of `1rem` = `16px`.
+    /// `0.8125rem` or `13px` at the default scale of `1rem` = `16px`.
     ///
     /// Note: The absolute size of this text will change based on a user's `ui_scale` setting.
     #[default]
@@ -132,7 +132,7 @@ impl TextSize {
 
         match self {
             Self::Large => rems_from_px(16_f32),
-            Self::Default => rems_from_px(14_f32),
+            Self::Default => rems_from_px(13_f32),
             Self::Small => rems_from_px(12_f32),
             Self::XSmall => rems_from_px(10_f32),
             Self::Ui => rems_from_px(settings.ui_font_size(cx)),
@@ -145,7 +145,7 @@ impl TextSize {
 
         match self {
             Self::Large => px(16.),
-            Self::Default => px(14.),
+            Self::Default => px(13.),
             Self::Small => px(12.),
             Self::XSmall => px(10.),
             Self::Ui => settings.ui_font_size(cx),

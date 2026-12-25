@@ -36,7 +36,9 @@ fn setup_multi_workspace<'a>(
         })
     }
 
-    multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.keep_workspaces(cx)
+    });
     cx.run_until_parked();
 
     (multi_workspace, cx)
@@ -55,7 +57,7 @@ async fn test_project_group_keys_initial(cx: &mut TestAppContext) {
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
 
     multi_workspace.update(cx, |mw, cx| {
-        mw.open_sidebar(cx);
+        mw.keep_workspaces(cx);
     });
 
     multi_workspace.read_with(cx, |mw, _cx| {
@@ -85,7 +87,7 @@ async fn test_project_group_keys_add_workspace(cx: &mut TestAppContext) {
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
 
     multi_workspace.update(cx, |mw, cx| {
-        mw.open_sidebar(cx);
+        mw.keep_workspaces(cx);
     });
 
     multi_workspace.read_with(cx, |mw, _cx| {
@@ -184,7 +186,7 @@ async fn test_open_new_window_does_not_open_sidebar_on_existing_window(cx: &mut 
 
     window
         .read_with(cx, |mw, _cx| {
-            assert!(!mw.sidebar_open(), "sidebar should start closed",);
+            assert!(!mw.keeps_workspaces(), "sidebar should start closed",);
         })
         .unwrap();
 
@@ -205,7 +207,7 @@ async fn test_open_new_window_does_not_open_sidebar_on_existing_window(cx: &mut 
     window
         .read_with(cx, |mw, _cx| {
             assert!(
-                !mw.sidebar_open(),
+                !mw.keeps_workspaces(),
                 "opening a project in a new window must not open the sidebar on the original window",
             );
         })
@@ -241,7 +243,7 @@ async fn test_open_directory_in_existing_window_opens_sidebar(cx: &mut TestAppCo
     window
         .read_with(cx, |mw, _cx| {
             assert!(
-                mw.sidebar_open(),
+                mw.keeps_workspaces(),
                 "adding a directory to an existing window opens the sidebar by default",
             );
             assert_eq!(mw.workspaces().count(), 2);
@@ -272,7 +274,7 @@ async fn test_open_directory_in_empty_workspace_does_not_open_sidebar(cx: &mut T
 
     window
         .read_with(cx, |mw, _cx| {
-            assert!(!mw.sidebar_open(), "sidebar should start closed");
+            assert!(!mw.keeps_workspaces(), "sidebar should start closed");
         })
         .unwrap();
 
@@ -294,7 +296,7 @@ async fn test_open_directory_in_empty_workspace_does_not_open_sidebar(cx: &mut T
     window
         .read_with(cx, |mw, _cx| {
             assert!(
-                !mw.sidebar_open(),
+                !mw.keeps_workspaces(),
                 "opening a directory in a blank project via the file picker must not open the sidebar",
             );
         })
@@ -317,7 +319,7 @@ async fn test_project_group_keys_duplicate_not_added(cx: &mut TestAppContext) {
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
 
     multi_workspace.update(cx, |mw, cx| {
-        mw.open_sidebar(cx);
+        mw.keep_workspaces(cx);
     });
 
     multi_workspace.update_in(cx, |mw, window, cx| {
@@ -348,7 +350,7 @@ async fn test_adding_worktree_updates_project_group_key(cx: &mut TestAppContext)
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
 
     multi_workspace.update(cx, |mw, cx| {
-        mw.open_sidebar(cx);
+        mw.keep_workspaces(cx);
     });
     cx.run_until_parked();
 
@@ -614,7 +616,7 @@ async fn test_find_or_create_local_workspace_reuses_active_workspace_after_sideb
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
 
     multi_workspace.update(cx, |mw, cx| {
-        mw.open_sidebar(cx);
+        mw.keep_workspaces(cx);
     });
     cx.run_until_parked();
 
@@ -677,7 +679,7 @@ async fn test_close_workspace_prefers_already_loaded_neighboring_workspace(
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
 
     multi_workspace.update(cx, |multi_workspace, cx| {
-        multi_workspace.open_sidebar(cx);
+        multi_workspace.keep_workspaces(cx);
     });
     cx.run_until_parked();
 
@@ -1084,7 +1086,7 @@ async fn test_remote_project_root_dir_changes_update_groups(cx: &mut TestAppCont
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
 
     multi_workspace.update(cx, |mw, cx| {
-        mw.open_sidebar(cx);
+        mw.keep_workspaces(cx);
     });
     cx.run_until_parked();
 
@@ -1190,7 +1192,7 @@ async fn test_open_project_closes_empty_workspace_but_not_non_empty_ones(cx: &mu
     cx.run_until_parked();
 
     window
-        .update(cx, |mw, _window, cx| mw.open_sidebar(cx))
+        .update(cx, |mw, _window, cx| mw.keep_workspaces(cx))
         .unwrap();
     cx.run_until_parked();
 
@@ -1315,7 +1317,7 @@ async fn test_close_workspace_with_remote_neighbor_does_not_create_local_workspa
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
 
     multi_workspace.update(cx, |mw, cx| {
-        mw.open_sidebar(cx);
+        mw.keep_workspaces(cx);
     });
     cx.run_until_parked();
 
@@ -1375,7 +1377,7 @@ async fn test_remove_project_group_with_remote_neighbor_does_not_create_local_wo
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
 
     multi_workspace.update(cx, |mw, cx| {
-        mw.open_sidebar(cx);
+        mw.keep_workspaces(cx);
     });
     cx.run_until_parked();
 

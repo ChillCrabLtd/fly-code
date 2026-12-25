@@ -639,7 +639,7 @@ pub struct GitSettings {
     ///
     /// Default: staged_hollow
     pub hunk_style: Option<GitHunkStyleSetting>,
-    /// Which base git features (gutter, file colors, git::Diff) diff against.
+    /// Which base git features (gutter, file colors) diff against.
     ///
     /// Default: head
     pub diff_base: Option<GitDiffBaseSetting>,

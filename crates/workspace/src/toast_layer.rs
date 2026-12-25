@@ -5,10 +5,10 @@ use std::{
 
 use flycode_actions::toast;
 use gpui::{
-    AnyView, DismissEvent, Entity, EntityId, FocusHandle, ManagedView, MouseButton, Subscription,
-    Task,
+    Animation, AnimationExt as _, AnyView, DismissEvent, Entity, EntityId, FocusHandle,
+    ManagedView, MouseButton, Subscription, Task, ease_out_quint,
 };
-use ui::{animation::DefaultAnimations, prelude::*};
+use ui::{animation::AnimationDuration, prelude::*};
 
 use crate::Workspace;
 
@@ -216,40 +216,35 @@ impl Render for ToastLayer {
             return div();
         };
 
-        div().absolute().size_full().bottom_0().left_0().child(
-            v_flex()
-                .id(("toast-layer-container", active_toast.id))
-                .absolute()
-                .w_full()
-                .bottom(px(0.))
-                .flex()
-                .flex_col()
-                .items_center()
+        div().pb_2().child(
+            h_flex()
+                .id(("active-toast-container", active_toast.id))
+                .relative()
                 .track_focus(&active_toast.focus_handle)
-                .child(
-                    h_flex()
-                        .id("active-toast-container")
-                        .occlude()
-                        .on_hover(cx.listener(|this, hover_start, _window, cx| {
-                            if *hover_start {
-                                this.pause_dismiss_timer();
-                            } else {
-                                this.restart_dismiss_timer(cx);
-                            }
-                            cx.stop_propagation();
-                        }))
-                        .on_click(|_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(|this, _, _, cx| {
-                                this.hide_toast(cx);
-                            }),
-                        )
-                        .child(active_toast.toast.view()),
+                .occlude()
+                .on_hover(cx.listener(|this, hover_start, _window, cx| {
+                    if *hover_start {
+                        this.pause_dismiss_timer();
+                    } else {
+                        this.restart_dismiss_timer(cx);
+                    }
+                    cx.stop_propagation();
+                }))
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, _, _, cx| {
+                        this.hide_toast(cx);
+                    }),
                 )
-                .animate_in(AnimationDirection::FromBottom, true),
+                .child(active_toast.toast.view())
+                .with_animation(
+                    "toast-fade-in",
+                    Animation::new(AnimationDuration::Fast.into()).with_easing(ease_out_quint()),
+                    |this, delta| this.opacity(delta),
+                ),
         )
     }
 }

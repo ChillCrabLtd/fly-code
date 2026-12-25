@@ -6188,21 +6188,21 @@ async fn test_drag_onto_existing_name_shows_clear_error(cx: &mut gpui::TestAppCo
             None,
             "root",
             false,
-            "Error: Failed to move `a/1.json` to `1.json`. A file or folder already exists there.",
+            "Failed to move `a/1.json` to `1.json`. A file or folder already exists there.",
         ),
         (
             "root/a/1.json",
             None,
             "root/1.json",
             true,
-            "Error: Failed to move `a/1.json` to `1.json`. A file or folder already exists there.",
+            "Failed to move `a/1.json` to `1.json`. A file or folder already exists there.",
         ),
         (
             "root/x/y",
             Some("root/x"),
             "root/target",
             false,
-            "Error: Failed to move `x` to `target/x`. A file or folder already exists there.",
+            "Failed to move `x` to `target/x`. A file or folder already exists there.",
         ),
     ] {
         workspace.update(cx, |workspace, cx| {
@@ -13031,10 +13031,7 @@ async fn test_delete_prompt_escapes_markdown_in_file_name(cx: &mut gpui::TestApp
         .pending_prompt()
         .expect("delete should show a confirmation prompt");
 
-    assert_eq!(
-        message,
-        "Are you sure you want to permanently delete `__somefile__`?"
-    );
+    assert_eq!(message, "Permanently delete “__somefile__”?");
 }
 
 #[gpui::test]
@@ -13072,7 +13069,7 @@ async fn test_restore_file_prompt_escapes_markdown_in_file_name(cx: &mut gpui::T
         .pending_prompt()
         .expect("restore should show a confirmation prompt");
 
-    assert_eq!(message, "Discard changes to `__init__.py`?");
+    assert_eq!(message, "Discard the changes to “__init__.py”?");
 }
 
 #[gpui::test]

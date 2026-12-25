@@ -215,6 +215,7 @@ impl BlameRenderer for GitBlameRenderer {
                     author_email,
                     details.as_ref().and_then(|it| it.remote.as_ref()),
                 )
+                .author_name(blame_entry.author.clone().unwrap_or_default().into())
                 .size(GIT_BLAME_AVATAR_SIZE)
                 .render(window, cx),
             )
@@ -369,6 +370,7 @@ impl BlameRenderer for GitBlameRenderer {
             author_email_for_avatar,
             details.as_ref().and_then(|it| it.remote.as_ref()),
         )
+        .author_name(blame.author.clone().unwrap_or_default().into())
         .render(window, cx);
 
         let short_commit_id = sha
@@ -493,6 +495,7 @@ impl BlameRenderer for GitBlameRenderer {
                                                         "pull-request-button",
                                                         format!("#{}", pr.number),
                                                     )
+                                                    .label_size(LabelSize::Small)
                                                     .color(Color::Muted)
                                                     .start_icon(
                                                         Icon::new(IconName::PullRequest)
@@ -511,6 +514,7 @@ impl BlameRenderer for GitBlameRenderer {
                                                     "commit-sha-button",
                                                     short_commit_id.clone(),
                                                 )
+                                                .label_size(LabelSize::Small)
                                                 .color(Color::Muted)
                                                 .start_icon(
                                                     Icon::new(IconName::FileGit)

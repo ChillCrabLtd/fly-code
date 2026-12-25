@@ -4,8 +4,6 @@
 // custom settings, run `flycode: open default settings` from the
 // command palette (cmd-shift-p / ctrl-shift-p)
 {
-  "ui_font_size": 16,
-  "buffer_font_size": 15,
   "theme": {
     "mode": "system",
     "light": "Fly Code Light",

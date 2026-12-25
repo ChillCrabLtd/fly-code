@@ -47,8 +47,9 @@ use git::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
-        PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, Signature,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        MergeBase, PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
+        Signature, UpstreamTrackingStatus, Worktree as GitWorktree, WorktreeLosses,
+        delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -377,12 +378,12 @@ async fn load_diff_bases(state: RepositoryState, loads: Vec<DiffBaseLoad>, cx: A
     }
 }
 
+/// The error for files that cannot be compared as text.
+pub const BINARY_FILE_ERROR: &str = "Binary files are not supported";
+
 fn decode_git_text(bytes: Vec<u8>) -> Result<String> {
     let text = decode_text(bytes)?.text;
-    anyhow::ensure!(
-        !is_binary_content(text.as_bytes()),
-        "Binary files are not supported"
-    );
+    anyhow::ensure!(!is_binary_content(text.as_bytes()), BINARY_FILE_ERROR);
     Ok(text)
 }
 
@@ -392,7 +393,7 @@ pub struct CommitDiff {
     pub is_shallow_boundary: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CommitFile {
     pub path: RepoPath,
     pub old_text: Option<String>,
@@ -2693,6 +2694,35 @@ impl GitStore {
     }
 
     /// Update our list of repositories and schedule git scans in response to a notification from a worktree,
+    /// The commit that a submodule has checked out is a change of the repository around it, which
+    /// has no other way to notice.
+    fn rescan_around_submodules(
+        &self,
+        updates: &[&UpdatedGitRepository],
+        updates_tx: &Option<mpsc::UnboundedSender<DownstreamUpdate>>,
+        cx: &mut Context<Self>,
+    ) {
+        for update in updates {
+            let is_submodule = update
+                .repository_dir_abs_path
+                .as_ref()
+                .is_some_and(|path| is_submodule_git_dir(path));
+            let folder = update.new_work_directory_abs_path.as_ref();
+            let Some(parent) = folder
+                .filter(|_| is_submodule)
+                .and_then(|path| path.parent())
+            else {
+                continue;
+            };
+            let outer = self
+                .repository_around(parent, cx)
+                .and_then(|id| self.repositories.get(&id));
+            if let Some(outer) = outer {
+                outer.update(cx, |outer, cx| outer.schedule_scan(updates_tx.clone(), cx));
+            }
+        }
+    }
+
     fn update_repositories_from_worktree(
         &mut self,
         worktree_id: WorktreeId,
@@ -2719,6 +2749,7 @@ impl GitStore {
                 .as_ref()
                 .map(|work_directory_abs_path| work_directory_abs_path.components().count())
         });
+        self.rescan_around_submodules(&sorted_updates, &updates_tx, cx);
         for update in sorted_updates {
             self.retarget_parked_repositories(update);
 
@@ -3114,9 +3145,17 @@ impl GitStore {
             {
                 if let Some(repo) = self.repositories.get(repo_id) {
                     let repository_state = repo.read(cx).repository_state.clone();
+                    let providers = GitHostingProviderRegistry::try_global(cx);
                     cx.background_spawn(async move {
                         if let Ok(RepositoryState::Local(state)) = repository_state.await {
                             state.backend.set_trusted(is_trusted);
+                            if let Some(providers) = providers.filter(|_| is_trusted) {
+                                git_hosting_providers::register_additional_providers(
+                                    providers,
+                                    state.backend.clone(),
+                                )
+                                .await;
+                            }
                         }
                     })
                     .detach();
@@ -7466,6 +7505,12 @@ impl Repository {
         self.initial_graph_data.get(&(log_source, log_order))
     }
 
+    /// Lets the commits be loaded once more, for example after that has failed.
+    pub fn forget_graph_data(&mut self, log_source: &LogSource, log_order: LogOrder) {
+        self.initial_graph_data
+            .remove(&(log_source.clone(), log_order));
+    }
+
     pub fn search_commits(
         &mut self,
         log_source: LogSource,
@@ -10047,6 +10092,54 @@ impl Repository {
         })
     }
 
+    /// Lists the subjects of the commits that would be lost with a local branch, the latest first.
+    /// Is `None` for a repository on another machine, which does not tell them.
+    pub fn commits_only_on(
+        &mut self,
+        branch: String,
+    ) -> oneshot::Receiver<Result<Option<Vec<String>>>> {
+        self.send_job("commits_only_on", None, move |repo, _cx| async move {
+            match repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.commits_only_on(branch).await
+                }
+                RepositoryState::Remote(_) => Ok(None),
+            }
+        })
+    }
+
+    /// Finds what is gone if a linked worktree is removed. Is `None` for a repository on another
+    /// machine, which does not tell it.
+    pub fn worktree_losses(
+        &mut self,
+        path: PathBuf,
+    ) -> oneshot::Receiver<Result<Option<WorktreeLosses>>> {
+        self.send_job("worktree_losses", None, move |repo, _cx| async move {
+            match repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.worktree_losses(path).await
+                }
+                RepositoryState::Remote(_) => Ok(None),
+            }
+        })
+    }
+
+    /// Finds the commits from which a revision and the checked out commit have diverged. The list
+    /// is empty for a repository on another machine, which does not tell them.
+    pub fn merge_bases(
+        &mut self,
+        revision: SharedString,
+    ) -> oneshot::Receiver<Result<Vec<MergeBase>>> {
+        self.send_job("merge_bases", None, move |repo, _cx| async move {
+            match repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.merge_bases(revision).await
+                }
+                RepositoryState::Remote(_) => Ok(Vec::new()),
+            }
+        })
+    }
+
     pub fn diff_tree(
         &mut self,
         diff_type: DiffTreeType,
@@ -10478,6 +10571,7 @@ impl Repository {
             };
             if let Some(git_hosting_provider_registry) =
                 cx.update(|cx| GitHostingProviderRegistry::try_global(cx))
+                && state.backend.is_trusted()
             {
                 git_hosting_providers::register_additional_providers(
                     git_hosting_provider_registry,

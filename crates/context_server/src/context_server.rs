@@ -2,6 +2,7 @@ pub mod client;
 pub mod listener;
 pub mod oauth;
 pub mod protocol;
+pub mod secrets;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
 pub mod transport;
@@ -74,7 +75,7 @@ impl ContextServer {
     ) -> Result<Self> {
         let transport = match endpoint.scheme() {
             "http" | "https" => {
-                log::info!("Using HTTP transport for {}", endpoint);
+                log::info!("Using HTTP transport for {id}");
                 let transport =
                     HttpTransport::new(http_client, endpoint.to_string(), headers, executor);
                 Arc::new(transport) as _

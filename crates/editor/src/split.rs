@@ -401,7 +401,7 @@ fn patch_for_excerpt(
 pub struct ToggleSplitDiff;
 
 /// Unified/split diff view toggle buttons, shared by the toolbars of every
-/// diff view (project diff, branch diff, solo diff) so they can't drift apart.
+/// diff view (branch diff, solo diff) so they can't drift apart.
 #[derive(gpui::IntoElement)]
 pub struct DiffStyleControls {
     splittable_editor: Entity<SplittableEditor>,

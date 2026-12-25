@@ -35,6 +35,9 @@ pub fn init(cx: &mut App) {
 ///
 /// These require information from the Git repository to construct, so their
 /// registration is deferred until we have a Git repository initialized.
+///
+/// Only for repositories that the user trusts: a provider is asked for pictures of authors, and
+/// the repository chooses its address.
 pub async fn register_additional_providers(
     provider_registry: Arc<GitHostingProviderRegistry>,
     repository: Arc<dyn GitRepository>,

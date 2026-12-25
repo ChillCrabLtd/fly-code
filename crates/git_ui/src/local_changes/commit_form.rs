@@ -1,6 +1,6 @@
 //! Writes the message of a commit and creates it.
 //!
-//! The message is kept in the buffer that the Git panel uses too, so both show the same draft.
+//! The Git panel keeps the draft of every repository while the app is closed.
 
 use super::render_context_menu;
 use crate::{
@@ -15,8 +15,8 @@ use futures::{FutureExt as _, future::Shared};
 use git::repository::CommitOptions;
 use git_ui_core::askpass_modal::AskPassModal;
 use gpui::{
-    ClickEvent, Context, DismissEvent, Entity, Focusable as _, Pixels, Point, SharedString,
-    Subscription, Task, TextStyleRefinement, Window,
+    Action as _, ClickEvent, Context, DismissEvent, Entity, Focusable as _, Pixels, Point,
+    SharedString, Subscription, Task, TextStyleRefinement, Window,
 };
 use language::{Buffer, BufferEvent};
 use settings::{CurrentLineHighlight, Settings as _};
@@ -56,7 +56,7 @@ impl CommitForm {
     pub(super) fn new(git: GitContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subject = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Commit subject", window, cx);
+            editor.set_text_style_refinement(crate::filter_field::field_text_style(cx));
             editor
         });
         let description = cx.new(|cx| {
@@ -70,10 +70,6 @@ impl CommitForm {
             editor.set_soft_wrap();
             editor.set_show_vertical_scrollbar(false, cx);
             editor.set_current_line_highlight(Some(CurrentLineHighlight::None));
-            editor.set_text_style_refinement(TextStyleRefinement {
-                font_family: Some(ThemeSettings::get_global(cx).ui_font.family.clone()),
-                ..Default::default()
-            });
             editor
         });
         let subscriptions = [&subject, &description].map(|editor| {
@@ -316,6 +312,28 @@ impl CommitForm {
         Some(commit.message.clone())
     }
 
+    fn is_last_commit_pushed(&self, cx: &App) -> bool {
+        let Some(repository) = self.git.repository.upgrade() else {
+            return false;
+        };
+        let branch = repository.read(cx).branch.as_ref();
+        let upstream = branch.and_then(|branch| branch.upstream.as_ref());
+        upstream
+            .and_then(|upstream| upstream.tracking.status())
+            .is_some_and(|status| status.ahead == 0)
+    }
+
+    /// The message that git has prepared for the merge in progress. It is used unless another one
+    /// is written.
+    fn merge_message(&self, cx: &App) -> Option<SharedString> {
+        if self.is_amending(cx) {
+            return None;
+        }
+        let repository = self.git.repository.upgrade()?;
+        let message = repository.read(cx).merge.message.clone()?;
+        (!message.trim().is_empty()).then_some(message)
+    }
+
     fn button_label(&self, cx: &App) -> SharedString {
         if self.is_amending(cx) {
             return "Amend Last Commit".into();
@@ -343,7 +361,9 @@ impl CommitForm {
             Some("The last commit is another one now. Turn Amend off and on again")
         } else if self.staged_count == 0 && !is_amending {
             Some("Nothing is staged")
-        } else if subject.is_empty() {
+        } else if subject.is_empty()
+            && (self.merge_message(cx).is_none() || !self.commit_message(cx).is_empty())
+        {
             Some("Write a subject first")
         } else if subject.starts_with('#') {
             Some("Git leaves out lines that start with #, so change the subject")
@@ -384,7 +404,13 @@ impl CommitForm {
         };
         let options = self.commit_options(cx);
         let written = self.message(cx);
-        let message = self.commit_message(cx).into();
+        let mut message = self.commit_message(cx);
+        if message.is_empty()
+            && let Some(merge_message) = self.merge_message(cx)
+        {
+            message = merge_message.to_string();
+        }
+        let message = message.into();
         let askpass = self.askpass(window, cx);
         let index_updates = std::mem::take(&mut self.index_updates);
         let this = cx.entity();
@@ -598,6 +624,7 @@ impl CommitForm {
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_last_commit = self.last_message(cx).is_some();
+        let amends_pushed_commit = self.is_amending(cx) && self.is_last_commit_pushed(cx);
         h_flex()
             .debug_selector(|| "commit-footer".into())
             .flex_none()
@@ -608,14 +635,27 @@ impl CommitForm {
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
             .child(
-                Checkbox::new("amend", self.is_amending(cx).into())
-                    .label("Amend")
-                    .label_size(LabelSize::Small)
-                    .disabled(!has_last_commit || self.pending_commit.is_some())
-                    .tooltip(Tooltip::text("Change the last commit"))
-                    .on_click(cx.listener(|this, state: &ToggleState, window, cx| {
-                        this.set_amending(state.selected(), window, cx);
-                    })),
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        Checkbox::new("amend", self.is_amending(cx).into())
+                            .label("Amend")
+                            .label_size(LabelSize::Small)
+                            .disabled(!has_last_commit || self.pending_commit.is_some())
+                            .tooltip(Tooltip::text("Change the last commit"))
+                            .on_click(cx.listener(|this, state: &ToggleState, window, cx| {
+                                this.set_amending(state.selected(), window, cx);
+                            })),
+                    )
+                    .when(amends_pushed_commit, |this| {
+                        this.child(
+                            Label::new("This commit is already pushed")
+                                .size(LabelSize::Small)
+                                .color(Color::Warning)
+                                .truncate(),
+                        )
+                    }),
             )
             .child(SplitButton::new(
                 self.render_commit_button(cx),
@@ -628,7 +668,7 @@ impl CommitForm {
         let color = if obstacle.is_some() {
             Color::Disabled
         } else {
-            Color::Default
+            Color::Accent
         };
         let focus_handle = self.subject.focus_handle(cx);
         ButtonLike::new_rounded_left("commit")
@@ -649,7 +689,10 @@ impl CommitForm {
 
     fn render_commit_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
-        let is_disabled = self.obstacle(cx).is_some() || self.git_panel(cx).is_none();
+        let panel = self.git_panel(cx);
+        let is_disabled = self.obstacle(cx).is_some() || panel.is_none();
+        let options = self.commit_options(cx);
+        let focus_handle = self.subject.focus_handle(cx);
         let label = if self.is_amending(cx) {
             "Amend and Push"
         } else {
@@ -662,21 +705,66 @@ impl CommitForm {
             ))
             .anchor(gpui::Anchor::BottomRight)
             .menu(move |window, cx| {
-                let this = this.clone();
+                let (this, panel, focus_handle) =
+                    (this.clone(), panel.clone(), focus_handle.clone());
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    menu.item(ContextMenuEntry::new(label).disabled(is_disabled).handler(
-                        move |window, cx| {
-                            this.update(cx, |this, cx| this.commit(true, window, cx))
-                                .log_err();
-                        },
-                    ))
+                    let menu = menu.context(focus_handle).item(
+                        ContextMenuEntry::new(label).disabled(is_disabled).handler(
+                            move |window, cx| {
+                                this.update(cx, |this, cx| this.commit(true, window, cx))
+                                    .log_err();
+                            },
+                        ),
+                    );
+                    let Some(panel) = panel else {
+                        return menu;
+                    };
+                    let hooks_panel = panel.clone();
+                    menu.separator()
+                        .toggleable_entry(
+                            "Sign Off",
+                            options.signoff,
+                            IconPosition::End,
+                            Some(git::Signoff.boxed_clone()),
+                            move |window, cx| {
+                                panel.update(cx, |panel, cx| {
+                                    panel.toggle_signoff_enabled(&git::Signoff, window, cx)
+                                })
+                            },
+                        )
+                        .toggleable_entry(
+                            "Skip Hooks Once",
+                            options.no_verify,
+                            IconPosition::End,
+                            Some(git::SkipHooks.boxed_clone()),
+                            move |window, cx| {
+                                hooks_panel.update(cx, |panel, cx| {
+                                    panel.toggle_skip_hooks(&git::SkipHooks, window, cx)
+                                })
+                            },
+                        )
                 }))
             })
     }
 }
 
 impl Render for CommitForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text_style = TextStyleRefinement {
+            font_family: Some(ThemeSettings::get_global(cx).ui_font.family.clone()),
+            font_size: Some(TextSize::Small.pixels(cx).into()),
+            ..Default::default()
+        };
+        self.description
+            .update(cx, |editor, _| editor.set_text_style_refinement(text_style));
+        let merge_message = self.merge_message(cx);
+        let placeholder = merge_message
+            .as_ref()
+            .and_then(|message| message.lines().next())
+            .unwrap_or("Commit subject");
+        self.subject.update(cx, |editor, cx| {
+            editor.set_placeholder_text(placeholder, window, cx)
+        });
         v_flex()
             .key_context("CommitEditor")
             .size_full()
@@ -689,6 +777,18 @@ impl Render for CommitForm {
                     this.commit(false, window, cx);
                 } else {
                     this.set_amending(true, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, action: &git::Signoff, window, cx| {
+                if let Some(panel) = this.git_panel(cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.toggle_signoff_enabled(action, window, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, action: &git::SkipHooks, window, cx| {
+                if let Some(panel) = this.git_panel(cx) {
+                    panel.update(cx, |panel, cx| panel.toggle_skip_hooks(action, window, cx));
                 }
             }))
             .child(self.render_subject(cx))

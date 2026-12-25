@@ -1,0 +1,10 @@
+{
+	"client_id": "https://flycode.chillcrab.com/oauth/client-metadata.json",
+	"client_name": "Fly Code",
+	"client_uri": "https://flycode.chillcrab.com",
+	"logo_uri": "https://flycode.chillcrab.com/logo.png",
+	"redirect_uris": ["http://127.0.0.1/callback"],
+	"grant_types": ["authorization_code", "refresh_token"],
+	"response_types": ["code"],
+	"token_endpoint_auth_method": "none"
+}

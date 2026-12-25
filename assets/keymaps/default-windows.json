@@ -137,7 +137,6 @@
       "ctrl-shift-backspace": "editor::GoToPreviousChange",
       "ctrl-shift-alt-backspace": "editor::GoToNextChange",
       "alt-enter": "editor::OpenSelectionsInMultibuffer",
-      "ctrl-alt-f": "text_finder::Toggle",
     },
   },
   {
@@ -180,6 +179,18 @@
       "enter": "menu::Confirm",
       "tab": "menu::SelectNext",
       "shift-tab": "menu::SelectPrevious",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
+    "context": "ElicitationChoice",
+    "use_key_equivalents": true,
+    "bindings": {
+      "up": "agent_panel::PreviousChoice",
+      "left": "agent_panel::PreviousChoice",
+      "down": "agent_panel::NextChoice",
+      "right": "agent_panel::NextChoice",
+      "space": "agent_panel::ToggleChoice",
     },
   },
   {
@@ -195,7 +206,6 @@
       "ctrl-f": "search::FocusSearch",
       "ctrl-h": "search::ToggleReplace",
       "ctrl-l": "search::ToggleSelection",
-      "ctrl-alt-f": "text_finder::Toggle",
     },
   },
   {
@@ -229,7 +239,6 @@
       "ctrl-shift-f": "search::FocusSearch",
       "ctrl-shift-h": "search::ToggleReplace",
       "alt-r": "search::ToggleRegex",
-      "ctrl-alt-f": "project_search::OpenTextFinder",
     },
   },
   {
@@ -260,7 +269,6 @@
       "escape": "project_search::ToggleFocus",
       "ctrl-shift-h": "search::ToggleReplace",
       "alt-r": "search::ToggleRegex",
-      "ctrl-alt-f": "project_search::OpenTextFinder",
     },
   },
   {
@@ -472,6 +480,8 @@
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "ctrl-shift-d": "debug_panel::ToggleFocus",
       "ctrl-shift-a": "agent_panel::ToggleFocus",
+      "ctrl-shift-.": "agent_panel::AddToAgent",
+      "ctrl-alt-a": "agent_manager::Open",
       "ctrl-k s": "workspace::SaveAll",
       "ctrl-k n": "encoding_selector::Toggle",
       "ctrl-k m": "language_selector::Toggle",
@@ -745,77 +755,17 @@
     },
   },
   {
-    "context": "GitPanel",
-    "bindings": {
-      "ctrl-1": "git_panel::ActivateChangesTab",
-      "ctrl-2": "git_panel::ActivateHistoryTab",
-    },
-  },
-  {
-    "context": "GitPanel && (ChangesList || HistoryList) && !GitBranchSelector && !GitRepositorySelector",
+    "context": "GitPanel || GitGraph",
     "use_key_equivalents": true,
     "bindings": {
-      "up": "menu::SelectPrevious",
-      "down": "menu::SelectNext",
-      "shift-up": "menu::SelectPrevious",
-      "shift-down": "menu::SelectNext",
-      "enter": "menu::Confirm",
-      "escape": "menu::Cancel",
-    },
-  },
-  {
-    "context": "GitPanel && ChangesList && !GitBranchSelector && !GitRepositorySelector",
-    "use_key_equivalents": true,
-    "bindings": {
-      "up": "git_panel::PreviousEntry",
-      "down": "git_panel::NextEntry",
-      "left": "git_panel::CollapseSelectedEntry",
-      "right": "git_panel::ExpandSelectedEntry",
-      "alt-y": "git::StageFile",
-      "shift-alt-y": "git::UnstageFile",
-      "space": "git::ToggleStaged",
-      "shift-space": "git::StageRange",
-      "shift-alt-c": "workspace::CopyPath",
-      "ctrl-k ctrl-shift-c": "workspace::CopyRelativePath",
-      "tab": "git_panel::FocusEditor",
-      "shift-tab": "git_panel::FocusEditor",
-      "alt-enter": "menu::SecondaryConfirm",
-      "delete": ["git::RestoreFile", { "skip_prompt": false }],
-      "backspace": ["git::RestoreFile", { "skip_prompt": false }],
-      "shift-delete": ["git::RestoreFile", { "skip_prompt": false }],
-      "ctrl-backspace": ["git::RestoreFile", { "skip_prompt": false }],
-      "ctrl-delete": ["git::RestoreFile", { "skip_prompt": false }],
-    },
-  },
-  {
-    "context": "GitPanel && CommitEditor",
-    "use_key_equivalents": true,
-    "bindings": {
-      "escape": "git::Cancel",
-    },
-  },
-  {
-    "context": "GitCommit > Editor && mode == auto_height",
-    "use_key_equivalents": true,
-    "bindings": {
-      "escape": "menu::Cancel",
-      "enter": "editor::Newline",
-      "ctrl-enter": "git::Commit",
-      "ctrl-shift-enter": "git::Amend",
-    },
-  },
-  {
-    "context": "GitPanel",
-    "use_key_equivalents": true,
-    "bindings": {
+      "ctrl-1": "git_graph::ShowLocalChanges",
+      "ctrl-2": "git_graph::ShowAllCommits",
       "ctrl-g ctrl-g": "git::Fetch",
       "ctrl-g up": "git::Push",
       "ctrl-g down": "git::Pull",
       "ctrl-g shift-down": "git::PullRebase",
       "ctrl-g shift-up": "git::ForcePush",
-      "ctrl-g d": "git::Diff",
-      "ctrl-g backspace": "git::RestoreTrackedFiles",
-      "ctrl-g shift-backspace": "git::TrashUntrackedFiles",
+      "ctrl-g d": "git_graph::ShowLocalChanges",
       "ctrl-space": "git::StageAll",
       "ctrl-shift-space": "git::UnstageAll",
       "ctrl-enter": "git::Commit",
@@ -851,8 +801,6 @@
       "ctrl-enter": "git::Commit",
       "ctrl-shift-enter": "git::Amend",
       "alt-up": "git_panel::FocusChanges",
-      "shift-escape": "git::ExpandCommitEditor",
-      "alt-shift-escape": "git::ToggleFillCommitEditor",
     },
   },
   {
@@ -1214,7 +1162,6 @@
     "use_key_equivalents": true,
     "bindings": {
       "ctrl-shift-backspace": "branch_picker::DeleteBranch",
-      "ctrl-alt-shift-backspace": "branch_picker::ForceDeleteBranch",
       "ctrl-shift-i": "branch_picker::CycleBranchFilter",
       "ctrl-k": "branch_picker::ToggleFilterMenu",
     },
@@ -1259,12 +1206,28 @@
   {
     "context": "GitGraph",
     "bindings": {
+      "left": "git_graph::FoldMerge",
+      "right": "git_graph::UnfoldMerge",
       "tab": "git_graph::FocusNextTabStop",
       "shift-tab": "git_graph::FocusPreviousTabStop",
-      "ctrl-1": "git_graph::ShowLocalChanges",
-      "ctrl-2": "git_graph::ShowAllCommits",
       "ctrl-d": "git_graph::ToggleCommitDetails",
       "ctrl-f": "git_graph::FocusSearch",
+    },
+  },
+  {
+    "context": "LocalChanges && !Filtering",
+    "use_key_equivalents": true,
+    "bindings": {
+      "space": "git::ToggleStaged",
+      "alt-y": "git::StageFile",
+      "shift-alt-y": "git::UnstageFile",
+      "shift-alt-c": "workspace::CopyPath",
+      "ctrl-k ctrl-shift-c": "workspace::CopyRelativePath",
+      "alt-down": "git_panel::FocusEditor",
+      "tab": "git_panel::FocusEditor",
+      "shift-tab": "git_panel::FocusEditor",
+      "delete": ["git::RestoreFile", { "skip_prompt": false }],
+      "backspace": ["git::RestoreFile", { "skip_prompt": false }],
     },
   },
   {
@@ -1310,13 +1273,95 @@
     },
   },
   {
+    "context": "ExtensionsPage",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-f": "extensions::FocusSearch",
+      "ctrl-n": "flycode::AddExtension",
+    },
+  },
+  {
+    "context": "ExtensionsList",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-r": "extensions::Update",
+      "delete": "extensions::Uninstall",
+      "ctrl-backspace": "extensions::Uninstall",
+    },
+  },
+  {
+    "context": "AgentManager",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-1": ["agent_manager::Open", { "section": "agents" }],
+      "ctrl-2": ["agent_manager::Open", { "section": "mcp_servers" }],
+      "ctrl-3": ["agent_manager::Open", { "section": "skills" }],
+      "ctrl-4": ["agent_manager::Open", { "section": "instructions" }],
+      "ctrl-f": "agent_manager::FocusSearch",
+      "ctrl-n": "agent_manager::Add",
+    },
+  },
+  {
+    "context": "AgentManagerList",
+    "use_key_equivalents": true,
+    "bindings": {
+      "left": "menu::SelectParent",
+      "right": "menu::SelectChild",
+      "space": "agent_manager::ToggleEnabled",
+      "ctrl-enter": "agent_manager::Edit",
+      "ctrl-r": "agent_manager::Restart",
+      "delete": "agent_manager::Remove",
+      "ctrl-backspace": "agent_manager::Remove",
+    },
+  },
+  {
+    "context": "AgentManagerForm > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious",
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
     "context": "AgentPanel || (AgentPanel > Editor)",
     "use_key_equivalents": true,
     "bindings": {
       "ctrl-n": "agent_panel::NewSession",
+      "ctrl-alt-o": "agent_panel::OpenSessions",
+      "ctrl-alt-n": "agent_panel::NewWorktreeSession",
       "alt-y": "agent_panel::AllowPermission",
       "alt-shift-y": "agent_panel::RejectPermission",
       "escape": "agent_panel::StopGeneration",
+      "ctrl-alt-j": "agent_panel::ReviewChanges",
+    },
+  },
+  {
+    "context": "SessionMenu || (SessionMenu > Picker > Editor)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-.": "agent_sessions::StopSession",
+      "f2": "agent_sessions::RenameSession",
+      "ctrl-w": "agent_sessions::CloseSession",
+      "ctrl-shift-backspace": "agent_sessions::DeleteSession",
+    },
+  },
+  {
+    "context": "AgentProtocolLog",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-f": "agent_protocol_log::FocusFilter",
+    },
+  },
+  {
+    "context": "AgentProtocolLog && !Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "enter": "agent_protocol_log::ToggleMessage",
+      "ctrl-c": "agent_protocol_log::CopyMessage",
     },
   },
   {
@@ -1324,6 +1369,28 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "agent_panel::SendMessage",
+      "up": "agent_panel::RecallPreviousMessage",
+      "down": "agent_panel::RecallNextMessage",
+    },
+  },
+  {
+    "context": "AgentReview || (AgentReview > Editor)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "alt-y": "agent_panel::KeepChange",
+      "shift-alt-y": "agent_panel::UndoChange",
+      "ctrl-alt-k": "agent_panel::KeepAllChanges",
+      "ctrl-alt-u": "agent_panel::UndoAllChanges",
+      "ctrl-alt-m": "agent_panel::CommentOnChange",
+      "ctrl-enter": "agent_panel::SendComments",
+    },
+  },
+  {
+    "context": "AgentComment > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
     },
   },
 ]

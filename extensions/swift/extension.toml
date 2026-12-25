@@ -1,0 +1,24 @@
+id = "swift"
+name = "Swift"
+description = "Swift, with SourceKit-LSP."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/ChillCrabLtd/fly-code"
+
+[language_servers.sourcekit-lsp]
+name = "sourcekit-lsp"
+languages = ["Swift"]
+
+[language_servers.sourcekit-lsp.language_ids]
+"Swift" = "swift"
+
+[grammars.swift]
+repository = "https://github.com/alex-pinkus/tree-sitter-swift"
+commit = "82bb3a533e0801fd2bbaa11dc49676e10bf41948"
+
+# Used to find the server of the selected toolchain, which is not on PATH.
+[[capabilities]]
+kind = "process:exec"
+command = "/usr/bin/xcrun"
+args = ["--find", "sourcekit-lsp"]

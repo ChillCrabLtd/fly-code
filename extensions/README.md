@@ -1,6 +1,6 @@
 # Fly Code Extensions
 
-This directory contains the extensions maintained with Fly Code.
+This directory contains the official extensions. They are maintained with Fly Code and listed on its Extensions page. Fly Code has no public registry: whoever wants another extension writes it and installs it from a file, a folder or an address.
 
 ## Structure
 
@@ -8,7 +8,7 @@ Fly Code ships no programming languages in its core. Every language is an extens
 
 Languages are the only thing an extension can add. Other keys of `extension.toml`, such as `themes` or `snippets`, are ignored, and an extension without a language, a grammar or a language server cannot be installed.
 
-The `rust`, `typescript`, `python`, `go`, `c-cpp`, `css`, `bash` and `yaml` extensions are standalone Cargo workspaces, so each folder can be installed or published on its own.
+Every folder is a Cargo workspace of its own, so it can be copied as the start of a new extension. The exception is `test-extension`, which is only for the tests of Fly Code.
 
 ## File icons
 
@@ -25,6 +25,32 @@ icon = { path = "icon.svg", color = { dark = "#4cc5de", light = "#0b7791" } }
 
 All files that match the `path_suffixes` get the icon wherever Fly Code shows file icons. Fly Code's own icons are only used for files without one. If the file is missing or is not an SVG, the language loads without an icon and the log says why. After changing an icon of a dev extension, rebuild it, and restart Fly Code if the old drawing stays.
 
-## Dev Extensions
+## Work on an extension
 
-To work on one of these extensions, open the Extensions page (`cmd-shift-x`), choose **Install Dev Extension** and select its folder. This needs Rust and the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`). After a change, rebuild the extension from the same page.
+1. Open the Extensions page (`cmd-shift-x`) and choose **Add Extension… → File or Folder…**.
+2. Select the folder of the extension. Fly Code builds it and uses it from there. This needs Rust; the `wasm32-wasip2` target and the compiler for grammars are installed when they are missing.
+3. After a change, choose **Rebuild** in the row of the extension.
+
+If the extension starts programs, such as `my-server --version`, list them under `[[capabilities]]` in `extension.toml`.
+
+## Share an extension
+
+```sh
+flycode --build-extensions path/to/my-language
+```
+
+This checks the extension and writes `target/extension-server/my-language/archive.tar.gz` below the current directory. Others can install that file, or its address if you host it: **Add Extension… → Address…** takes an `https` address of a `.tar.gz`. Fly Code remembers the address, and **Update** fetches it again. A folder inside of the archive is fine, but an archive with only the source code is not.
+
+Before anything is installed, Fly Code shows its name, ID, version, languages and source. An extension with the ID of an official one takes its place, so choose another ID.
+
+## Release the official extensions
+
+```sh
+cargo build -p flycode
+target/debug/flycode --build-extensions          # everything that has changed
+target/debug/flycode --build-extensions swift    # only this one
+```
+
+The build checks the manifest, loads every grammar and compiles every query. Extensions that did not change since the last build are skipped, and so are versions that are already published. Equal sources give equal archives as long as the Rust toolchain is the same.
+
+A published version never changes. Raise `version` in both `extension.toml` and `Cargo.toml` when you change an extension. [`server/README.md`](../server/README.md) describes how to try the result locally and how to publish it.

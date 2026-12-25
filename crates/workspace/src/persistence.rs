@@ -3050,7 +3050,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.open_sidebar(cx);
+            mw.keep_workspaces(cx);
         });
 
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -5458,7 +5458,6 @@ mod tests {
                 active_workspace_id: Some(WorkspaceId(2)),
                 project_groups: vec![],
                 sidebar_open: true,
-                sidebar_state: None,
             },
         )
         .await;
@@ -5470,7 +5469,6 @@ mod tests {
                 active_workspace_id: Some(WorkspaceId(3)),
                 project_groups: vec![],
                 sidebar_open: false,
-                sidebar_state: None,
             },
         )
         .await;
@@ -6033,7 +6031,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.open_sidebar(cx);
+            mw.keep_workspaces(cx);
         });
 
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -6127,7 +6125,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.open_sidebar(cx);
+            mw.keep_workspaces(cx);
         });
 
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -6229,7 +6227,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.open_sidebar(cx);
+            mw.keep_workspaces(cx);
         });
 
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -6334,7 +6332,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.open_sidebar(cx);
+            mw.keep_workspaces(cx);
         });
 
         let session_id = format!("close-quit-session-{}", Uuid::new_v4());
@@ -6397,7 +6395,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.open_sidebar(cx);
+            mw.keep_workspaces(cx);
         });
 
         let session_id = format!("close-default-session-{}", Uuid::new_v4());
@@ -7274,7 +7272,7 @@ mod tests {
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_2.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.open_sidebar(cx);
+            mw.keep_workspaces(cx);
         });
 
         multi_workspace.update_in(cx, |mw, window, cx| {
@@ -7399,7 +7397,7 @@ mod tests {
         let (multi_workspace, cx) = cx
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
 
-        multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
+        multi_workspace.update(cx, |mw, cx| mw.keep_workspaces(cx));
 
         let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
             mw.test_add_workspace(project_b.clone(), window, cx)
@@ -7494,7 +7492,7 @@ mod tests {
         let (multi_workspace, cx) = cx
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
 
-        multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
+        multi_workspace.update(cx, |mw, cx| mw.keep_workspaces(cx));
 
         let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
             mw.test_add_workspace(project_b.clone(), window, cx)

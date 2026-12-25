@@ -1,0 +1,18 @@
+id = "sql"
+name = "SQL"
+description = "SQL, with sqls."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/ChillCrabLtd/fly-code"
+
+[language_servers.sqls]
+name = "sqls"
+languages = ["SQL"]
+
+[language_servers.sqls.language_ids]
+"SQL" = "sql"
+
+[grammars.sql]
+repository = "https://github.com/DerekStride/tree-sitter-sql"
+commit = "df94628d6880d4850573bd8e632959b118c457de"

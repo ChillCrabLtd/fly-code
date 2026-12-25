@@ -1760,8 +1760,11 @@ impl FileFinderDelegate {
                 Some(Match::Absolute(..) | Match::CreateNew(..)) | None => false,
             }
         {
-            let elements_after_first = self.matches.len() - 1;
-            if elements_after_first > 0 {
+            let has_another_file = self
+                .matches
+                .get(1)
+                .is_some_and(|second| !matches!(second, Match::CreateNew(_)));
+            if has_another_file {
                 return 1;
             }
         }

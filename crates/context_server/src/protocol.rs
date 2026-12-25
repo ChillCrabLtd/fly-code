@@ -5,7 +5,7 @@
 //! read/write messages and the types from types.rs for serialization/deserialization
 //! of messages.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use futures::{channel::oneshot, future::BoxFuture};
@@ -133,6 +133,12 @@ impl InitializedContextServerProtocol {
     /// signal was already claimed: there is a single signal per client.
     pub fn wait_for_shutdown(&self) -> Option<BoxFuture<'static, Option<WwwAuthenticate>>> {
         self.inner.wait_for_shutdown()
+    }
+
+    /// A future that resolves to an explanation once the process of the server has ended by
+    /// itself. Returns `None` if it was already claimed.
+    pub fn wait_for_exit(&self) -> Option<BoxFuture<'static, Option<Arc<str>>>> {
+        self.inner.wait_for_exit()
     }
 
     pub fn on_notification(

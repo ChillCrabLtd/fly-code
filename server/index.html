@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="light dark" />
+		<title>Fly Code, a light editor for working with coding agents</title>
+		<meta
+			name="description"
+			content="A light, native code editor with readable git history. Hand work to the coding agent you already use, and see every step and every changed line."
+		/>
+		<link rel="canonical" href="https://flycode.chillcrab.com/" />
+		<meta property="og:title" content="Fly Code" />
+		<meta property="og:description" content="A light editor for working with coding agents." />
+		<meta property="og:type" content="website" />
+		<meta property="og:url" content="https://flycode.chillcrab.com/" />
+		<link rel="icon" href="/site/mark.svg" type="image/svg+xml" />
+		<link rel="stylesheet" href="/site/style.css" />
+		<script type="module" src="/site/main.ts"></script>
+	</head>
+	<body>
+		<main class="graph">
+			<header class="commit head">
+				<p class="brand">
+					<img src="/site/mark.svg" alt="" width="28" height="28" />
+					Fly Code
+				</p>
+				<h1>A light editor for working with coding agents</h1>
+				<p class="lead">
+					Write code, read its history, and hand work to the agent you already use. You see every
+					step it takes and every line it changes.
+				</p>
+				<p class="actions">
+					<a class="button" href="#build">Build from source</a>
+					<a href="https://github.com/ChillCrabLtd/fly-code">View the code on GitHub</a>
+				</p>
+				<picture>
+					<source srcset="/site/images/editor-dark.png" media="(prefers-color-scheme: dark)" />
+					<img
+						class="window"
+						src="/site/images/editor-light.png"
+						width="1500"
+						height="940"
+						alt="Fly Code with a commit graph in the middle. On the right, an agent asks for permission to edit plane.ts and shows the lines it wants to change."
+					/>
+				</picture>
+			</header>
+
+			<details class="merge" open>
+				<summary class="commit">
+					<h2>Hand over a task and keep the last word</h2>
+				</summary>
+				<div class="branch">
+					<article class="commit">
+						<h3>Bring your own agent</h3>
+						<p>
+							Fly Code talks to agents over the open
+							<a href="https://agentclientprotocol.com">Agent Client Protocol</a>. Install one from
+							its registry or add a command of your own. None is built in, and none starts before
+							you choose it.
+						</p>
+					</article>
+					<article class="commit">
+						<h3>Point at what you mean</h3>
+						<p>
+							Add a selection, a file, an error, a failed command or a commit to the conversation
+							with one shortcut.
+						</p>
+					</article>
+					<article class="commit">
+						<h3>Answer with the change in front of you</h3>
+						<p>
+							When the agent asks to edit a file or run a command, the lines or the command are
+							right above the buttons.
+						</p>
+					</article>
+					<article class="commit">
+						<h3>See what it works with</h3>
+						<p>
+							Tool servers, skills and instruction files are on one page, for this project or for
+							all of them.
+						</p>
+					</article>
+				</div>
+			</details>
+
+			<section class="commit">
+				<h2>History you can read</h2>
+				<p>
+					Merges fold into one line, like the one above. Stage a single line, solve a conflict where
+					it is, reorder commits before you push. Before anything is lost, Fly Code says what.
+				</p>
+			</section>
+
+			<section class="commit">
+				<h2>Only the languages you use</h2>
+				<p>
+					Fly Code starts without any. Install yours from the Extensions page, or write one and
+					install it from a file or your own address.
+				</p>
+				<ul class="languages" id="languages" hidden></ul>
+			</section>
+
+			<section class="commit root" id="build">
+				<h2>Build it</h2>
+				<p>
+					There is no download yet. On a Mac with Xcode, its Metal toolchain and Rust, this builds
+					and opens the editor:
+				</p>
+				<pre tabindex="0"><code>brew install cmake
+git clone https://github.com/ChillCrabLtd/fly-code.git
+cd fly-code
+cargo run -p flycode</code></pre>
+				<p class="quiet">Linux and Windows have not been tried yet.</p>
+			</section>
+		</main>
+		<footer>
+			<p>
+				Free software under the GNU GPL, version 3 or later.
+				<a href="https://github.com/ChillCrabLtd/fly-code/blob/main/NOTICE">Credits and licenses</a>
+			</p>
+		</footer>
+	</body>
+</html>

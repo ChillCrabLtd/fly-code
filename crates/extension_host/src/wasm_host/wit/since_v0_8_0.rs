@@ -920,11 +920,13 @@ impl process::Host for WasmState {
         &mut self,
         command: process::Command,
     ) -> wasmtime::Result<Result<process::Output, String>> {
+        let work_dir = self.work_dir();
         maybe!(async {
             self.capability_granter
                 .grant_exec(&command.command, &command.args)?;
 
             let output = util::command::new_command(command.command.as_str())
+                .current_dir(work_dir)
                 .args(&command.args)
                 .envs(command.env)
                 .output()
@@ -1015,36 +1017,6 @@ impl ExtensionImports for WasmState {
                         settings: settings.settings,
                         initialization_options: settings.initialization_options,
                     })?)
-                }
-                "context_servers" => {
-                    let settings = key
-                        .and_then(|key| {
-                            ProjectSettings::get(location, cx)
-                                .context_servers
-                                .get(key.as_str())
-                        })
-                        .cloned();
-
-                    match settings {
-                        Some(project::project_settings::ContextServerSettings::Stdio {
-                            command,
-                            ..
-                        }) => Ok(serde_json::to_string(&settings::ContextServerSettings {
-                            command: Some(settings::CommandSettings {
-                                path: command.path.to_str().map(|path| path.to_string()),
-                                arguments: Some(command.args),
-                                env: command.env.map(|env| env.into_iter().collect()),
-                            }),
-                            settings: None,
-                        })?),
-                        Some(project::project_settings::ContextServerSettings::Http { .. }) => {
-                            bail!("the settings of remote context servers are not available")
-                        }
-                        None => Ok(serde_json::to_string(&settings::ContextServerSettings {
-                            command: None,
-                            settings: None,
-                        })?),
-                    }
                 }
                 _ => {
                     bail!("Unknown settings category: {}", category);

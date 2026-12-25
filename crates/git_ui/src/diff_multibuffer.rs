@@ -1,14 +1,10 @@
-use crate::{
-    conflict_view,
-    git_panel::{GitPanel, GitStatusEntry},
-    git_panel_settings::GitPanelSettings,
-};
+use crate::{conflict_view, git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings};
 use anyhow::Result;
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
-    multibuffer_context_lines, scroll::Autoscroll,
+    EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, multibuffer_context_lines,
+    scroll::Autoscroll,
 };
 use futures::{FutureExt as _, StreamExt as _, stream};
 use futures_lite::future::yield_now;
@@ -26,11 +22,11 @@ use project::{
         diff_buffer_list::{self, BranchDiffEvent, DiffBase},
     },
 };
-use settings::{GitPanelGroupBy, GitPanelSortBy, Settings, SettingsStore};
+use settings::{Settings, SettingsStore};
 use std::{collections::BTreeMap, sync::Arc};
 use theme::ActiveTheme;
 use ui::{CommonAnimationExt as _, KeyBinding, prelude::*};
-use util::{ResultExt as _, rel_path::RelPath};
+use util::ResultExt as _;
 use workspace::{
     CloseActiveItem, ItemNavHistory, Workspace,
     item::{Item, SaveOptions},
@@ -54,7 +50,6 @@ pub struct DiffMultibuffer {
     branch_diff: Entity<diff_buffer_list::DiffBufferList>,
     editor: Entity<SplittableEditor>,
     buffer_subscriptions: HashMap<RepoPath, BufferSubscriptions>,
-    workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     pending_scroll: Option<PathKey>,
     empty_label: SharedString,
@@ -113,32 +108,17 @@ impl DiffMultibuffer {
             },
         );
 
-        let mut was_sort_by = GitPanelSettings::get_global(cx).sort_by;
-        let mut was_group_by = GitPanelSettings::get_global(cx).group_by;
-        let mut was_tree_view = GitPanelSettings::get_global(cx).tree_view;
         let mut was_collapse_untracked_diff =
             GitPanelSettings::get_global(cx).collapse_untracked_diff;
         cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
-            let settings = GitPanelSettings::get_global(cx);
-            let sort_by = settings.sort_by;
-            let group_by = settings.group_by;
-            let tree_view = settings.tree_view;
-            let is_collapse_untracked_diff = settings.collapse_untracked_diff;
-            if sort_by != was_sort_by
-                || group_by != was_group_by
-                || tree_view != was_tree_view
-                || is_collapse_untracked_diff != was_collapse_untracked_diff
-            {
-                this._task = {
-                    window.spawn(cx, {
-                        let this = cx.weak_entity();
-                        async |cx| Self::refresh(this, cx).await
-                    })
-                }
+            let is_collapse_untracked_diff =
+                GitPanelSettings::get_global(cx).collapse_untracked_diff;
+            if is_collapse_untracked_diff != was_collapse_untracked_diff {
+                this._task = window.spawn(cx, {
+                    let this = cx.weak_entity();
+                    async |cx| Self::refresh(this, cx).await
+                });
             }
-            was_sort_by = sort_by;
-            was_group_by = group_by;
-            was_tree_view = tree_view;
             was_collapse_untracked_diff = is_collapse_untracked_diff;
         })
         .detach();
@@ -149,7 +129,6 @@ impl DiffMultibuffer {
         });
 
         Self {
-            workspace: workspace.downgrade(),
             branch_diff,
             focus_handle,
             editor,
@@ -174,12 +153,6 @@ impl DiffMultibuffer {
         self.branch_diff.read(cx).repo().cloned()
     }
 
-    pub(crate) fn set_repo(&mut self, repo: Option<Entity<Repository>>, cx: &mut Context<Self>) {
-        self.branch_diff.update(cx, |branch_diff, cx| {
-            branch_diff.set_repo(repo, cx);
-        });
-    }
-
     pub(crate) fn is_dirty(&self, cx: &App) -> bool {
         self.multibuffer.read(cx).is_dirty(cx)
     }
@@ -202,19 +175,9 @@ impl DiffMultibuffer {
             return;
         };
         let repo = git_repo.read(cx);
-        let path_key = project_diff_path_key(repo, &entry.repo_path, entry.status, cx);
+        let path_key = project_diff_path_key(repo, &entry.repo_path, entry.status);
 
         self.move_to_path(path_key, window, cx)
-    }
-
-    pub(crate) fn move_to_beginning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |editor, cx| {
-            editor.rhs_editor().update(cx, |editor, cx| {
-                editor.change_selections(Default::default(), window, cx, |s| {
-                    s.select_ranges(vec![multi_buffer::Anchor::Min..multi_buffer::Anchor::Min]);
-                });
-            });
-        });
     }
 
     pub(crate) fn move_to_path(
@@ -241,14 +204,6 @@ impl DiffMultibuffer {
         }
     }
 
-    pub(crate) fn autoscroll(&self, cx: &mut Context<Self>) {
-        self.editor.update(cx, |editor, cx| {
-            editor.rhs_editor().update(cx, |editor, cx| {
-                editor.request_autoscroll(Autoscroll::fit(), cx);
-            })
-        })
-    }
-
     pub(crate) fn calculate_changed_lines(&self, cx: &App) -> (u32, u32) {
         self.multibuffer.read(cx).snapshot(cx).total_changed_lines()
     }
@@ -256,90 +211,6 @@ impl DiffMultibuffer {
     /// Returns a reference to the splittable editor.
     pub(crate) fn editor(&self) -> &Entity<SplittableEditor> {
         &self.editor
-    }
-
-    pub(crate) fn selected_ranges(
-        &self,
-        cx: &App,
-    ) -> (bool, Vec<std::ops::Range<multi_buffer::Anchor>>) {
-        let editor = self.editor.read(cx).rhs_editor().read(cx);
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
-        let mut selection = true;
-        let mut ranges = editor
-            .selections
-            .disjoint_anchor_ranges()
-            .collect::<Vec<_>>();
-        if !ranges.iter().any(|range| range.start != range.end) {
-            selection = false;
-            let anchor = editor.selections.newest_anchor().head();
-            if let Some((_, excerpt_range)) = snapshot.excerpt_containing(anchor..anchor)
-                && let Some(range) = snapshot
-                    .anchor_in_buffer(excerpt_range.context.start)
-                    .zip(snapshot.anchor_in_buffer(excerpt_range.context.end))
-                    .map(|(start, end)| start..end)
-            {
-                ranges = vec![range];
-            } else {
-                ranges = Vec::default();
-            };
-        }
-
-        (selection, ranges)
-    }
-
-    /// Ranges for a toolbar stage/unstage action: the selection, or the cursor
-    /// (a zero-width range that resolves to the single hunk under it) when
-    /// there is no selection. Unlike [`Self::selected_ranges`], this never
-    /// widens to the whole excerpt, so actions affect one hunk at a time.
-    fn hunk_action_ranges(&self, cx: &App) -> Vec<std::ops::Range<multi_buffer::Anchor>> {
-        self.editor
-            .read(cx)
-            .rhs_editor()
-            .read(cx)
-            .selections
-            .disjoint_anchor_ranges()
-            .collect()
-    }
-
-    pub(crate) fn stage_or_unstage_selected_hunks(
-        &mut self,
-        stage: bool,
-        move_to_next: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let editor = self.editor.read(cx).rhs_editor().clone();
-        let ranges = self.hunk_action_ranges(cx);
-        editor.update(cx, |editor, cx| {
-            editor.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
-        });
-        if move_to_next {
-            editor
-                .focus_handle(cx)
-                .dispatch_action(&GoToHunk, window, cx);
-        }
-    }
-
-    pub(crate) fn restore_selected_hunks(
-        &mut self,
-        move_to_next: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let editor = self.editor.read(cx).rhs_editor().clone();
-        let ranges = self.hunk_action_ranges(cx);
-        editor.update(cx, |editor, cx| {
-            let snapshot = editor.buffer().read(cx).snapshot(cx);
-            let hunks: Vec<_> = editor.diff_hunks_in_ranges(&ranges, &snapshot).collect();
-            if !hunks.is_empty() {
-                editor.apply_restore(hunks, window, cx);
-            }
-        });
-        if move_to_next {
-            editor
-                .focus_handle(cx)
-                .dispatch_action(&GoToHunk, window, cx);
-        }
     }
 
     fn handle_editor_event(
@@ -355,18 +226,6 @@ impl DiffMultibuffer {
                     return;
                 }
                 cx.emit(event.clone());
-                let Some(project_path) = self.active_project_path(cx) else {
-                    return;
-                };
-                self.workspace
-                    .update(cx, |workspace, cx| {
-                        if let Some(git_panel) = workspace.panel::<GitPanel>(cx) {
-                            git_panel.update(cx, |git_panel, cx| {
-                                git_panel.select_entry_by_path(project_path, window, cx)
-                            })
-                        }
-                    })
-                    .ok();
             }
             EditorEvent::Saved => {
                 self._task =
@@ -599,7 +458,6 @@ impl DiffMultibuffer {
                         &repo,
                         &diff_buffer.repo_path,
                         diff_buffer.file_status,
-                        cx,
                     );
                     previous_paths.remove(&path_key);
                     entries.insert(path_key, diff_buffer);
@@ -851,11 +709,27 @@ impl Focusable for DiffMultibuffer {
     }
 }
 
+impl DiffMultibuffer {
+    /// Says why there is nothing to show, with the details of an error.
+    fn describe_no_files(&self, cx: &App) -> (SharedString, Option<SharedString>) {
+        let files = self.branch_diff.read(cx);
+        let DiffBase::Merge { base_ref } = files.diff_base() else {
+            return (self.empty_label.clone(), None);
+        };
+        match files.tree_diff_error() {
+            Some(error) => (
+                format!("This branch cannot be compared with “{base_ref}”").into(),
+                Some(error.clone()),
+            ),
+            None => (format!("No changes since “{base_ref}”").into(), None),
+        }
+    }
+}
+
 impl Render for DiffMultibuffer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.multibuffer.read(cx).is_empty();
         let is_loading = self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready();
-        let empty_label = self.empty_label.clone();
 
         div()
             .track_focus(&self.focus_handle)
@@ -876,46 +750,33 @@ impl Render for DiffMultibuffer {
                 )
             })
             .when(is_empty && !is_loading, |el| {
-                let keybinding_focus_handle = self.focus_handle(cx);
-                let remote_button = if let Some(panel) = self
-                    .workspace
-                    .upgrade()
-                    .and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx))
-                {
-                    panel.update(cx, |panel, cx| {
-                        panel.render_remote_button(keybinding_focus_handle.clone(), None, cx)
-                    })
-                } else {
-                    None
-                };
+                let (message, detail) = self.describe_no_files(cx);
+                let focus_handle = self.focus_handle(cx);
                 el.child(
                     v_flex()
+                        .max_w_full()
+                        .p_4()
                         .gap_1()
-                        .child(h_flex().justify_around().child(Label::new(empty_label)))
-                        .map(|el| match remote_button {
-                            Some(button) => el.child(h_flex().justify_around().child(button)),
-                            None => el.child(
-                                h_flex()
-                                    .justify_around()
-                                    .child(Label::new("Remote up to date")),
-                            ),
-                        })
+                        .items_center()
+                        .child(Label::new(message))
+                        .children(detail.map(|detail| {
+                            Label::new(detail)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                        }))
                         .child(
-                            h_flex().justify_around().mt_1().child(
-                                Button::new("project-diff-close-button", "Close")
-                                    .key_binding(KeyBinding::for_action_in(
-                                        &CloseActiveItem::default(),
-                                        &keybinding_focus_handle,
-                                        cx,
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        window.focus(&keybinding_focus_handle, cx);
-                                        window.dispatch_action(
-                                            Box::new(CloseActiveItem::default()),
-                                            cx,
-                                        );
-                                    }),
-                            ),
+                            Button::new("project-diff-close-button", "Close")
+                                .label_size(LabelSize::Small)
+                                .key_binding(KeyBinding::for_action_in(
+                                    &CloseActiveItem::default(),
+                                    &focus_handle,
+                                    cx,
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    window.focus(&focus_handle, cx);
+                                    window
+                                        .dispatch_action(Box::new(CloseActiveItem::default()), cx);
+                                }),
                         ),
                 )
             })
@@ -935,79 +796,18 @@ const NEW_SORT_PREFIX: u64 = 3;
 /// to order excerpts and to identify which excerpts belong to a given buffer, so
 /// a key that shifted as files were added or removed would break that identity.
 ///
-/// Status grouping is encoded in the `sort_prefix`, and the within-group order
-/// is encoded in the (possibly synthetic) path so that `PathKey`'s natural
-/// ordering reproduces the git panel's order. The path here is only ever used
-/// for sorting and multibuffer identity; the path shown in the UI comes from the
-/// buffer's own `File`.
+/// Files with conflicts come first and new ones last.
 pub(crate) fn project_diff_path_key(
     repo: &Repository,
     repo_path: &RepoPath,
     status: FileStatus,
-    cx: &App,
 ) -> PathKey {
-    let settings = GitPanelSettings::get_global(cx);
-    let sort_prefix = if settings.group_by != GitPanelGroupBy::Status {
-        TRACKED_SORT_PREFIX
-    } else if repo.had_conflict_on_last_merge_head_change(repo_path) {
+    let sort_prefix = if repo.had_conflict_on_last_merge_head_change(repo_path) {
         CONFLICT_SORT_PREFIX
     } else if status.is_created() {
         NEW_SORT_PREFIX
     } else {
         TRACKED_SORT_PREFIX
     };
-    let path = project_diff_sort_path(repo_path, settings.tree_view, settings.sort_by);
-    PathKey::with_sort_prefix(sort_prefix, path)
-}
-
-fn project_diff_sort_path(
-    repo_path: &RelPath,
-    tree_view: bool,
-    sort_by: GitPanelSortBy,
-) -> Arc<RelPath> {
-    if tree_view {
-        tree_sort_path(repo_path)
-    } else {
-        match sort_by {
-            GitPanelSortBy::Path => repo_path.into_arc(),
-            GitPanelSortBy::Name => name_sort_path(repo_path),
-        }
-    }
-}
-
-/// Builds a synthetic path that sorts by file name first, falling back to the
-/// full path to keep the key unique per file.
-fn name_sort_path(repo_path: &RelPath) -> Arc<RelPath> {
-    let Some(file_name) = repo_path.file_name() else {
-        return repo_path.into_arc();
-    };
-    let synthetic = format!("{}/{}", file_name, repo_path.as_unix_str());
-    RelPath::from_unix_str(&synthetic)
-        .map(|path| path.into_arc())
-        .unwrap_or_else(|_| repo_path.into_arc())
-}
-
-/// Builds a synthetic path whose natural component-wise ordering reproduces a
-/// folder-first tree order. Each directory component is prefixed with a NUL
-/// byte, which can never appear in a real path component and sorts before every
-/// printable character, so at each level directories sort before files.
-fn tree_sort_path(repo_path: &RelPath) -> Arc<RelPath> {
-    let components: Vec<&str> = repo_path.components().collect();
-    if components.len() <= 1 {
-        return repo_path.into_arc();
-    }
-    let last = components.len() - 1;
-    let mut synthetic = String::new();
-    for (index, component) in components.into_iter().enumerate() {
-        if index > 0 {
-            synthetic.push('/');
-        }
-        if index < last {
-            synthetic.push('\0');
-        }
-        synthetic.push_str(component);
-    }
-    RelPath::from_unix_str(&synthetic)
-        .map(|path| path.into_arc())
-        .unwrap_or_else(|_| repo_path.into_arc())
+    PathKey::with_sort_prefix(sort_prefix, repo_path.into_arc())
 }

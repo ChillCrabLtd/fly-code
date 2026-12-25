@@ -1,10 +1,10 @@
 id = "rust"
 name = "Rust"
-description = "Rust support for Fly Code: syntax, outline, runnables and rust-analyzer."
+description = "Rust, with rust-analyzer."
 version = "0.1.0"
 schema_version = 1
 authors = ["Fly Code contributors"]
-repository = "https://github.com/fly-code/fly-code"
+repository = "https://github.com/ChillCrabLtd/fly-code"
 
 [language_servers.rust-analyzer]
 name = "rust-analyzer"

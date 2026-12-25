@@ -973,7 +973,10 @@ pub(crate) fn render_buffer_header(
                                                 }
                                             })),
                                     )
-                                }),
+                                })
+                                .children(editor_read.addons.values().filter_map(|addon| {
+                                    addon.render_buffer_header_actions(buffer, window, cx)
+                                })),
                         )
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(window.listener_for(editor, {

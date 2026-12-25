@@ -1,0 +1,34 @@
+{
+	"name": "fly-code-server",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "cf dev",
+		"check": "cf workers types && vp check",
+		"format": "vp fmt",
+		"test": "vp test run",
+		"publish:local": "node scripts/publish.ts --local",
+		"release": "node scripts/publish.ts && cf deploy"
+	},
+	"devDependencies": {
+		"@cloudflare/oxlint-config": "0.3.0",
+		"@cloudflare/vite-plugin": "^2.0.0",
+		"@cloudflare/vitest-plugin": "^1.8.3",
+		"@fontsource/ibm-plex-sans": "^5.3.1",
+		"@fontsource/lilex": "^5.3.1",
+		"@types/node": "^24.19.5",
+		"cf": "^1.4.0",
+		"typescript": "^7.0.2",
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+		"vite-plus": "1.10.0",
+		"vitest": "5.1.2",
+		"zod": "^4.6.7"
+	},
+	"overrides": {
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+		"vitest": "5.1.2"
+	},
+	"engines": {
+		"node": "^22.19.0 || ^24.11.0 || >=26.0.0"
+	}
+}

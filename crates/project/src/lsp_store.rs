@@ -1956,6 +1956,22 @@ impl LocalLspStore {
                     return Ok(());
                 }
 
+                let is_trusted = lsp_store.update(cx, |lsp_store, cx| {
+                    let file = File::from_dyn(buffer.handle.read(cx).file());
+                    let worktree = file.map(|file| file.worktree_id(cx));
+                    worktree.is_none_or(|worktree| {
+                        TrustedWorktrees::can_run_programs_in(
+                            &lsp_store.worktree_store,
+                            worktree,
+                            cx,
+                        )
+                    })
+                })?;
+                if !is_trusted {
+                    log::info!("Not running the formatter {command:?}, as the file is not trusted");
+                    return Ok(());
+                }
+
                 zlog::trace!(logger => "formatting");
                 let _timer = zlog::time!(logger => "Formatting buffer via external command");
 

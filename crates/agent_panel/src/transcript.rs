@@ -1,67 +1,243 @@
-//! Draws the entries of a session and the agent's plan.
+//! Draws the entries of a session: messages, answers, thoughts and what ends a turn.
 
-use crate::thread_view::ThreadView;
+use crate::{
+    attachments::AttachmentChip,
+    prose::{MAX_CONTENT_WIDTH, Tone},
+    rows::{EntryKind, Group},
+    thread_view::{Fold, ThreadView, ThreadViewEvent, TurnOutcome},
+    tool_call::{has_changes, short_duration, summarize, tool_summary},
+};
 use acp_thread::{
-    AgentThreadEntry, AssistantMessage, AssistantMessageChunk, ContextCompaction, MessageContent,
-    PlanContent, Terminal, ToolCall, ToolCallContent, ToolCallStatus,
+    AgentThreadEntry, AssistantMessage, AssistantMessageChunk, ContextCompaction, CursorUse,
+    ElicitationStatus, MentionUri, MessageContent, MessageContentVersion, ToolCallStatus,
 };
 use agent_client_protocol::v2::schema as acp_v2;
-use gpui::{AnyElement, App, ClipboardItem, Context, Entity, EntityId, SharedString, Window, img};
-use markdown::{
-    CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
-    MarkdownStyle, WrapButtonVisibility,
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, Context, Entity, Image, SharedString, Size,
+    Window, img, linear_color_stop, linear_gradient, pulsating_between,
 };
-use std::path::{Path, PathBuf};
-use ui::{Chip, CommonAnimationExt as _, Disclosure, Tooltip, prelude::*};
+use markdown::Markdown;
+use std::{ops::RangeInclusive, path::PathBuf, sync::Arc, time::Duration};
+use ui::{CopyButton, Tooltip, prelude::*};
 
-/// How many lines of a command's output are shown before the user asks for all of it.
-const OUTPUT_PREVIEW_LINES: usize = 12;
-/// How much of a command's output is drawn at most. The end is what matters.
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// How much of a long message is shown before the user asks for all of it.
+const MESSAGE_PREVIEW_LINES: usize = 8;
+const MESSAGE_PREVIEW_CHARS: usize = 640;
+/// The hover group of the entry that ends a turn, which shows the line below it.
+const TURN_END_GROUP: &str = "turn-end";
+const MAX_SENT_IMAGE: Size<Pixels> = Size {
+    width: px(260.),
+    height: px(180.),
+};
+/// The height of the line below a turn, which also shows that the agent works.
+const TURN_FOOTER_HEIGHT: Rems = Rems(1.75);
 
-/// A part of the transcript that the user can open or close.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Fold {
-    Thought { entry: usize, chunk: usize },
-    ToolCall(acp_v2::ToolCallId),
-    Output(EntityId),
-    Compaction(usize),
+/// A message of the user, split into its text and what was sent along.
+pub(crate) struct SentMessage {
+    version: MessageContentVersion,
+    pub text: String,
+    markdown: Option<Entity<Markdown>>,
+    parts: Vec<SentPart>,
 }
 
-/// The title of a tool call as one line of plain text.
-pub(crate) fn tool_title(call: &ToolCall, cx: &App) -> SharedString {
-    let source = call.label.read(cx).source();
-    source
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("```"))
-        .map(|line| line.trim_matches('`').replace("\\_", "_").into())
-        .unwrap_or_else(|| "Tool call".into())
+enum SentPart {
+    Path {
+        path: PathBuf,
+        lines: Option<RangeInclusive<u32>>,
+        is_folder: bool,
+    },
+    Snippet {
+        title: SharedString,
+        text: String,
+    },
+    Link {
+        name: SharedString,
+        url: SharedString,
+    },
+    Image {
+        image: Arc<Image>,
+        /// The size that the image is drawn at, if its real size is known.
+        size: Option<Size<Pixels>>,
+    },
 }
 
-fn tool_icon(kind: &acp_v2::ToolKind) -> IconName {
-    match kind {
-        acp_v2::ToolKind::Read => IconName::FileTextOutlined,
-        acp_v2::ToolKind::Edit => IconName::ToolPencil,
-        acp_v2::ToolKind::Delete => IconName::ToolDeleteFile,
-        acp_v2::ToolKind::Move | acp_v2::ToolKind::SwitchMode => IconName::ArrowRightLeft,
-        acp_v2::ToolKind::Search => IconName::ToolSearch,
-        acp_v2::ToolKind::Execute => IconName::ToolTerminal,
-        acp_v2::ToolKind::Think => IconName::ToolThink,
-        acp_v2::ToolKind::Fetch => IconName::ToolWeb,
-        _ => IconName::ToolHammer,
+/// What a message of the user says, without what was sent along.
+pub(crate) fn message_text(content: &MessageContent) -> String {
+    let texts = content
+        .source_blocks()
+        .iter()
+        .filter_map(|block| match block {
+            acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        });
+    texts.collect::<String>().trim().to_string()
+}
+
+fn sent_link(name: &str, uri: &str, text: Option<&str>, path_style: path::PathStyle) -> SentPart {
+    match (MentionUri::parse(uri, path_style), text) {
+        (Ok(MentionUri::File { abs_path }), _) => SentPart::Path {
+            path: abs_path,
+            lines: None,
+            is_folder: false,
+        },
+        (Ok(MentionUri::Directory { abs_path }), _) => SentPart::Path {
+            path: abs_path,
+            lines: None,
+            is_folder: true,
+        },
+        (
+            Ok(MentionUri::Selection {
+                abs_path: Some(path),
+                line_range,
+                ..
+            }),
+            _,
+        ) => SentPart::Path {
+            path,
+            lines: Some(line_range.start() + 1..=line_range.end() + 1),
+            is_folder: false,
+        },
+        (_, Some(text)) => {
+            let title = url::Url::parse(uri).ok().and_then(|url| {
+                url.query_pairs()
+                    .find(|(key, _)| key == "title")
+                    .map(|(_, title)| title.into_owned())
+            });
+            SentPart::Snippet {
+                title: title.unwrap_or_else(|| name.to_string()).into(),
+                text: text.to_string(),
+            }
+        }
+        _ => SentPart::Link {
+            name: name.to_string().into(),
+            url: uri.to_string().into(),
+        },
     }
 }
 
 impl ThreadView {
-    fn is_open(&self, fold: &Fold, default: bool) -> bool {
+    pub(crate) fn is_open(&self, fold: &Fold, default: bool) -> bool {
         self.folds.get(fold).copied().unwrap_or(default)
     }
 
-    fn toggle_fold(&mut self, fold: Fold, was_open: bool, entry: usize, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_fold(
+        &mut self,
+        fold: Fold,
+        was_open: bool,
+        entry: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let end = match self.rows.get(entry).map(|row| row.group) {
+            Some(Group::Start { end }) if fold == Fold::Group(entry) => end,
+            _ => entry + 1,
+        };
         self.folds.insert(fold, !was_open);
-        self.list.remeasure_items(entry..entry + 1);
+        self.list.remeasure_items(entry..end);
         cx.notify();
+    }
+
+    /// What an entry means for how its neighbors are drawn.
+    pub(crate) fn entry_kind(&self, entry: &AgentThreadEntry, cx: &App) -> EntryKind {
+        match entry {
+            AgentThreadEntry::UserMessage(_) => EntryKind::Message,
+            AgentThreadEntry::AssistantMessage(message) => {
+                let mut kind = EntryKind::Empty;
+                for chunk in &message.chunks {
+                    match chunk {
+                        AssistantMessageChunk::Message { block, .. } => {
+                            if block.visible_content(cx) {
+                                return EntryKind::Answer;
+                            }
+                        }
+                        AssistantMessageChunk::Thought { block, .. } => {
+                            if block.visible_content(cx) {
+                                kind = EntryKind::Thought;
+                            }
+                        }
+                    }
+                }
+                kind
+            }
+            AgentThreadEntry::ToolCall(call) => {
+                let failed_command = call.terminals().any(|terminal| {
+                    terminal
+                        .read(cx)
+                        .output()
+                        .and_then(|output| output.exit_status.exit_code)
+                        .is_some_and(|code| code != 0)
+                });
+                if call.status() == ToolCallStatus::Completed
+                    && !has_changes(call)
+                    && !failed_command
+                {
+                    EntryKind::FinishedTool
+                } else {
+                    EntryKind::Tool
+                }
+            }
+            _ => EntryKind::Other,
+        }
+    }
+
+    /// Prepares the message at `index` for drawing, if it is one of the user.
+    pub(crate) fn sync_message(&mut self, index: usize, cx: &mut Context<Self>) {
+        let thread = self.thread.read(cx);
+        let Some(AgentThreadEntry::UserMessage(message)) = thread.entries().get(index) else {
+            self.messages.remove(&index);
+            return;
+        };
+        let version = message.content.source_version();
+        if self
+            .messages
+            .get(&index)
+            .is_some_and(|message| message.version == version)
+        {
+            return;
+        }
+        let path_style = self.project.read(cx).path_style(cx);
+        let mut parts = Vec::new();
+        for block in message.content.source_blocks() {
+            match block {
+                acp_v2::ContentBlock::ResourceLink(link) => {
+                    parts.push(sent_link(&link.name, &link.uri, None, path_style));
+                }
+                acp_v2::ContentBlock::Resource(resource) => {
+                    if let acp_v2::EmbeddedResourceResource::TextResourceContents(resource) =
+                        &resource.resource
+                    {
+                        parts.push(sent_link(
+                            "Attached text",
+                            &resource.uri,
+                            Some(&resource.text),
+                            path_style,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        parts.extend(message.content.blocks().filter_map(|block| {
+            let (image, size) = block.image()?;
+            Some(SentPart::Image {
+                image: image.clone(),
+                size: size.map(fit_image),
+            })
+        }));
+        let text = message_text(&message.content);
+        let languages = self.project.read(cx).languages().clone();
+        let markdown = (!text.is_empty()).then(|| {
+            let source = SharedString::from(text.clone());
+            cx.new(|cx| Markdown::new(source, Some(languages), None, cx))
+        });
+        self.messages.insert(
+            index,
+            SentMessage {
+                version,
+                text,
+                markdown,
+                parts,
+            },
+        );
     }
 
     pub(crate) fn render_entry(
@@ -73,19 +249,26 @@ impl ThreadView {
         let thread = self.thread.clone();
         let thread = thread.read(cx);
         let Some(entry) = thread.entries().get(index) else {
-            return div().into_any_element();
+            return content_column(self.render_tail(cx)).into_any_element();
         };
-        let content = match entry {
-            AgentThreadEntry::UserMessage(message) => v_flex()
-                .w_full()
-                .px_2p5()
-                .py_1p5()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().colors().border_variant)
-                .bg(cx.theme().colors().editor_background)
-                .child(self.render_message(&message.content, false, window, cx))
-                .into_any_element(),
+        let row = self.rows.get(index).copied().unwrap_or_default();
+        let group_start = match row.group {
+            Group::Start { .. } => Some(index),
+            Group::Member { start } => Some(start),
+            Group::None => None,
+        };
+        let is_group_open =
+            group_start.is_none_or(|start| self.is_open(&Fold::Group(start), false));
+        if !is_group_open && matches!(row.group, Group::Member { .. }) {
+            return div().into_any_element();
+        }
+
+        let summary = match row.group {
+            Group::Start { end } => Some(self.render_group(index, end, is_group_open, cx)),
+            _ => None,
+        };
+        let content = is_group_open.then(|| match entry {
+            AgentThreadEntry::UserMessage(_) => self.render_user_message(index, window, cx),
             AgentThreadEntry::AssistantMessage(message) => {
                 self.render_assistant_message(index, message, window, cx)
             }
@@ -95,23 +278,38 @@ impl ThreadView {
             }
             AgentThreadEntry::SessionMessage(message) => v_flex()
                 .w_full()
-                .pl_2p5()
+                .pl_3()
                 .border_l_2()
                 .border_color(cx.theme().colors().border)
-                .child(self.render_message(&message.content, true, window, cx))
+                .child(self.render_message(&message.content, Tone::Quiet, false, window, cx))
                 .into_any_element(),
             AgentThreadEntry::Elicitation(id) => {
-                let message = thread
+                let (message, answer) = thread
                     .elicitation(id)
-                    .map(|(_, elicitation)| elicitation.request.message.clone())
+                    .map(|(_, question)| {
+                        let answer = match question.status {
+                            ElicitationStatus::Pending { .. } => None,
+                            ElicitationStatus::Accepted | ElicitationStatus::Completed => {
+                                Some("Answered")
+                            }
+                            ElicitationStatus::Declined => Some("Declined"),
+                            ElicitationStatus::Canceled => Some("Not answered"),
+                        };
+                        (question.request.message.clone(), answer)
+                    })
                     .unwrap_or_default();
                 h_flex()
                     .w_full()
+                    .min_h(rems_from_px(26_f32))
                     .gap_1p5()
+                    .items_start()
+                    .py_0p5()
                     .child(
-                        Icon::new(IconName::Info)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
+                        h_flex().h_5().flex_none().child(
+                            Icon::new(IconName::Chat)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        ),
                     )
                     .child(
                         div().min_w_0().child(
@@ -120,102 +318,283 @@ impl ThreadView {
                                 .color(Color::Muted),
                         ),
                     )
+                    .children(answer.map(|answer| {
+                        div().flex_none().child(
+                            Label::new(answer)
+                                .size(LabelSize::Small)
+                                .color(Color::Placeholder),
+                        )
+                    }))
                     .into_any_element()
             }
-        };
-        div()
-            .w_full()
-            .px_3()
-            .py_1()
-            .when(entry.is_indented(), |this| this.pl_6())
-            .child(content)
-            .into_any_element()
+        });
+        let is_nested = entry.is_indented() || group_start.is_some();
+        content_column(
+            v_flex()
+                .w_full()
+                .pt(rems_from_px(row.gap as f32))
+                .children(summary)
+                .children(content.map(|content| {
+                    div()
+                        .w_full()
+                        .when(is_nested, |this| this.pl_4())
+                        .child(content)
+                }))
+                .when(row.ends_turn, |this| {
+                    this.group(TURN_END_GROUP)
+                        .child(self.render_turn_footer(index, false, cx))
+                }),
+        )
+        .into_any_element()
     }
 
-    fn render_markdown(
+    fn render_group(
         &self,
-        markdown: &Entity<Markdown>,
-        is_muted: bool,
-        window: &Window,
-        cx: &App,
-    ) -> MarkdownElement {
-        let mut style = MarkdownStyle::themed(MarkdownFont::Editor, window, cx);
-        let font_size = TextSize::Default.rems(cx);
-        style.base_text_style.font_size = font_size.into();
-        style.container_style.text.font_size = Some(font_size.into());
-        style.base_text_style.line_height = relative(1.6);
-        style.code_block.text.font_size = Some(font_size.into());
-        style.inline_code.font_size = Some(font_size.into());
-        if is_muted {
-            style = style.with_muted_text(cx);
-        }
-        let workspace = self.workspace.clone();
-        MarkdownElement::new(markdown.clone(), style)
-            .code_block_renderer(CodeBlockRenderer::Default {
-                copy_button_visibility: CopyButtonVisibility::VisibleOnHover,
-                wrap_button_visibility: WrapButtonVisibility::Hidden,
-                border: true,
-            })
-            .on_url_click(move |url, window, cx| {
-                Self::open_link(&workspace, &url, window, cx);
-            })
+        start: usize,
+        end: usize,
+        is_open: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let entries = self.thread.read(cx).entries();
+        let kinds = entries[start..end.min(entries.len())]
+            .iter()
+            .filter_map(|entry| match entry {
+                AgentThreadEntry::ToolCall(call) => Some(call.kind()),
+                _ => None,
+            });
+        let summary = summarize(kinds);
+        self.fold_row(
+            format!("group-{start}").into(),
+            Fold::Group(start),
+            is_open,
+            true,
+            start,
+            cx,
+        )
+        .child(
+            Icon::new(IconName::Check)
+                .size(IconSize::Small)
+                .color(Color::Muted),
+        )
+        .child(
+            div().min_w_0().child(
+                Label::new(summary)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate(),
+            ),
+        )
+        .child(self.fold_chevron(is_open))
     }
 
     fn render_message(
         &self,
         content: &MessageContent,
-        is_muted: bool,
+        tone: Tone,
+        is_streaming: bool,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
         v_flex()
             .w_full()
             .min_w_0()
-            .gap_1p5()
-            .children(content.blocks().enumerate().map(|(index, block)| {
+            .gap_3()
+            .children(content.blocks().filter_map(|block| {
                 if let Some(link) = block.resource_link() {
-                    return self.render_resource_link(index, link).into_any_element();
+                    let path_style = self.project.read(cx).path_style(cx);
+                    let part = sent_link(&link.name, &link.uri, None, path_style);
+                    return Some(
+                        h_flex()
+                            .child(self.render_part("answer-link".into(), &part, cx))
+                            .into_any_element(),
+                    );
                 }
                 if let Some((image, _)) = block.image() {
-                    return img(image.clone())
-                        .max_w_full()
-                        .max_h(rems_from_px(320_f32))
-                        .rounded_sm()
-                        .into_any_element();
+                    return Some(
+                        img(image.clone())
+                            .max_w_full()
+                            .max_h(rems_from_px(320_f32))
+                            .rounded_md()
+                            .into_any_element(),
+                    );
                 }
-                match block.markdown() {
-                    Some(markdown) => self
-                        .render_markdown(markdown, is_muted, window, cx)
+                let markdown = block.markdown()?;
+                Some(
+                    self.render_markdown(markdown, tone, window, cx)
+                        .streaming(is_streaming)
                         .into_any_element(),
-                    None => div().into_any_element(),
-                }
+                )
             }))
             .into_any_element()
     }
 
-    fn render_resource_link(
-        &self,
-        index: usize,
-        link: &acp_v2::ResourceLink,
-    ) -> impl IntoElement + use<> {
+    fn render_part(&self, id: ElementId, part: &SentPart, cx: &App) -> AnyElement {
         let workspace = self.workspace.clone();
-        let uri = SharedString::from(link.uri.clone());
-        h_flex().child(
-            Button::new(
-                ElementId::NamedInteger(uri.clone(), index as u64),
-                link.name.clone(),
+        match part {
+            SentPart::Path {
+                path,
+                lines,
+                is_folder,
+            } => {
+                let chip = AttachmentChip::path(id, path, lines.clone(), *is_folder, cx).render(cx);
+                if *is_folder {
+                    return chip.into_any_element();
+                }
+                let path = path.clone();
+                let line = lines.as_ref().map(|lines| *lines.start());
+                clickable(chip, cx)
+                    .on_click(move |_, window, cx| {
+                        Self::open_file(&workspace, path.clone(), line, window, cx)
+                    })
+                    .into_any_element()
+            }
+            SentPart::Snippet { title, text } => {
+                let preview = text.chars().take(300).collect();
+                AttachmentChip::snippet(id, title.clone(), text.lines().count(), preview)
+                    .render(cx)
+                    .into_any_element()
+            }
+            SentPart::Link { name, url } => {
+                let link = url.clone();
+                Button::new(id, name.clone())
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .truncate(true)
+                    .start_icon(
+                        Icon::new(IconName::Link)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .tooltip(Tooltip::text(url.clone()))
+                    .on_click(move |_, window, cx| Self::open_link(&workspace, &link, window, cx))
+                    .into_any_element()
+            }
+            SentPart::Image { image, size } => img(image.clone())
+                .map(|this| match size {
+                    Some(size) => this.w(size.width).h(size.height),
+                    None => this.max_h(MAX_SENT_IMAGE.height),
+                })
+                .max_w_full()
+                .rounded_md()
+                .into_any_element(),
+        }
+    }
+
+    fn render_user_message(&self, index: usize, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let Some(message) = self.messages.get(&index) else {
+            return div().into_any_element();
+        };
+        let colors = cx.theme().colors();
+        let background = colors
+            .panel_background
+            .blend(colors.element_selected.opacity(0.75));
+        let is_long = message.text.lines().count() > MESSAGE_PREVIEW_LINES + 2
+            || message.text.chars().count() > MESSAGE_PREVIEW_CHARS;
+        let fold = Fold::Message(index);
+        let is_open = !is_long || self.is_open(&fold, false);
+        let sent_at = self.turns.get(&index).map(|turn| turn.sent_at.clone());
+
+        let bubble = message.markdown.as_ref().map(|markdown| {
+            v_flex()
+                .max_w_full()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(background)
+                .child(
+                    div()
+                        .relative()
+                        .max_w_full()
+                        .min_w_0()
+                        .when(!is_open, |this| {
+                            this.max_h(rems_from_px(MESSAGE_PREVIEW_LINES as f32 * 22.))
+                                .overflow_hidden()
+                        })
+                        .child(self.render_markdown(markdown, Tone::Message, window, cx))
+                        .when(!is_open, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(rems_from_px(44_f32))
+                                    .bg(linear_gradient(
+                                        0.,
+                                        linear_color_stop(background, 0.),
+                                        linear_color_stop(background.opacity(0.), 1.),
+                                    )),
+                            )
+                        }),
+                )
+                .when(is_long, |this| {
+                    this.child(
+                        h_flex().pt_1().child(
+                            Button::new(
+                                ("toggle-message", index),
+                                if is_open { "Show less" } else { "Show more" },
+                            )
+                            .label_size(LabelSize::Small)
+                            .size(ButtonSize::None)
+                            .style(ButtonStyle::Transparent)
+                            .color(Color::Accent)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.toggle_fold(fold.clone(), is_open, index, cx);
+                                },
+                            )),
+                        ),
+                    )
+                })
+        });
+        let group = SharedString::from(format!("message-{index}"));
+        h_flex()
+            .group(group.clone())
+            .w_full()
+            .justify_end()
+            .items_end()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .visible_on_hover(group)
+                    .children(sent_at.map(|sent_at| {
+                        Label::new(sent_at)
+                            .size(LabelSize::Small)
+                            .color(Color::Placeholder)
+                    }))
+                    .children(self.render_restore_button(index, cx))
+                    .when(!message.text.is_empty(), |this| {
+                        this.child(
+                            CopyButton::new(("copy-message", index), message.text.clone())
+                                .tooltip_label("Copy Message"),
+                        )
+                    }),
             )
-            .label_size(LabelSize::Small)
-            .style(ButtonStyle::Outlined)
-            .truncate(true)
-            .start_icon(
-                Icon::new(IconName::File)
-                    .size(IconSize::XSmall)
-                    .color(Color::Muted),
+            .child(
+                v_flex()
+                    .max_w(relative(0.82))
+                    .min_w_0()
+                    .items_end()
+                    .gap_1p5()
+                    .when(!message.parts.is_empty(), |this| {
+                        this.child(
+                            h_flex()
+                                .max_w_full()
+                                .flex_wrap()
+                                .justify_end()
+                                .gap_1()
+                                .children(message.parts.iter().enumerate().map(|(ix, part)| {
+                                    let id = format!("sent-{index}-{ix}");
+                                    self.render_part(SharedString::from(id).into(), part, cx)
+                                })),
+                        )
+                    })
+                    .children(bubble),
             )
-            .tooltip(Tooltip::text(uri.clone()))
-            .on_click(move |_, window, cx| Self::open_link(&workspace, &uri, window, cx)),
-        )
+            .into_any_element()
     }
 
     fn render_assistant_message(
@@ -225,23 +604,22 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let is_last_entry = index + 1 == self.thread.read(cx).entries().len();
-        let is_streaming = is_last_entry && self.is_running(cx);
-        let last_chunk = message.chunks.len().saturating_sub(1);
+        let is_streaming = self.is_running(cx) && index + 1 == self.thread.read(cx).entries().len();
         v_flex()
             .w_full()
-            .gap_2()
+            .gap_2p5()
             .children(message.chunks.iter().enumerate().filter_map(|(ix, chunk)| {
                 match chunk {
-                    AssistantMessageChunk::Message { block, .. } => block
-                        .visible_content(cx)
-                        .then(|| self.render_message(block, false, window, cx)),
-                    AssistantMessageChunk::Thought { block, .. } => {
+                    AssistantMessageChunk::Message { block, .. } => {
                         block.visible_content(cx).then(|| {
-                            let is_thinking = is_streaming && ix == last_chunk;
-                            self.render_thought(index, ix, block, is_thinking, window, cx)
+                            let is_last = ix + 1 == message.chunks.len();
+                            let is_streaming = is_streaming && is_last;
+                            self.render_message(block, Tone::Answer, is_streaming, window, cx)
                         })
                     }
+                    AssistantMessageChunk::Thought { block, .. } => block
+                        .visible_content(cx)
+                        .then(|| self.render_thought(index, ix, block, window, cx)),
                 }
             }))
             .into_any_element()
@@ -252,442 +630,109 @@ impl ThreadView {
         entry: usize,
         chunk: usize,
         content: &MessageContent,
-        is_thinking: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let fold = Fold::Thought { entry, chunk };
         let is_open = self.is_open(&fold, false);
-        let id = SharedString::from(format!("thought-{entry}-{chunk}"));
+        let time = self.thoughts.get(&(entry, chunk));
+        let label = match time.map(|time| time.duration) {
+            Some(None) => "Thinking".to_string(),
+            Some(Some(duration)) if duration >= Duration::from_secs(1) => {
+                format!("Thought for {}", short_duration(duration))
+            }
+            _ => "Thought".to_string(),
+        };
         v_flex()
             .w_full()
-            .gap_1()
             .child(
-                self.fold_header(id, fold, is_open, entry, cx)
-                    .child(
-                        Icon::new(IconName::ToolThink)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(if is_thinking {
-                            "Thinking…"
-                        } else {
-                            "Thoughts"
-                        })
-                        .size(LabelSize::Small)
+                self.fold_row(
+                    format!("thought-{entry}-{chunk}").into(),
+                    fold,
+                    is_open,
+                    true,
+                    entry,
+                    cx,
+                )
+                .child(
+                    Icon::new(IconName::ToolThink)
+                        .size(IconSize::Small)
                         .color(Color::Muted),
-                    )
-                    .child(div().flex_1())
-                    .child(self.fold_chevron(is_open)),
+                )
+                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                .child(self.fold_chevron(is_open)),
             )
             .when(is_open, |this| {
                 this.child(
                     div()
                         .w_full()
-                        .ml_1p5()
-                        .pl_3()
-                        .border_l_1()
-                        .border_color(cx.theme().colors().border_variant)
-                        .child(self.render_message(content, true, window, cx)),
+                        .pt_1()
+                        .pb_1p5()
+                        .pl(rems_from_px(7_f32))
+                        .child(
+                            div()
+                                .w_full()
+                                .pl(rems_from_px(14_f32))
+                                .border_l_1()
+                                .border_color(cx.theme().colors().border)
+                                .child(self.render_message(
+                                    content,
+                                    Tone::Quiet,
+                                    false,
+                                    window,
+                                    cx,
+                                )),
+                        ),
                 )
             })
             .into_any_element()
     }
 
-    /// A row that opens or closes the part below it.
-    fn fold_header(
+    /// A line that opens or closes the part below it.
+    pub(crate) fn fold_row(
         &self,
         id: SharedString,
         fold: Fold,
         is_open: bool,
+        can_open: bool,
         entry: usize,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let colors = cx.theme().colors();
-        let hover = colors.element_hover;
+        let hover = colors.ghost_element_hover;
         let focused = colors.border_focused;
         h_flex()
             .id(id)
-            .group("fold-header")
+            .group("fold-row")
             .w_full()
             .min_w_0()
-            .min_h(rems_from_px(26_f32))
-            .px_1p5()
+            .h(rems_from_px(26_f32))
             .gap_1p5()
-            .rounded_sm()
+            .rounded_md()
             .border_1()
             .border_color(gpui::transparent_black())
-            .cursor_pointer()
-            .tab_index(0)
-            .focus_visible(move |style| style.border_color(focused))
-            .hover(move |style| style.bg(hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_fold(fold.clone(), is_open, entry, cx);
-            }))
+            .when(can_open, |this| {
+                this.cursor_pointer()
+                    .tab_index(0)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                        window.prevent_default()
+                    })
+                    .focus_visible(move |style| style.border_color(focused))
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_fold(fold.clone(), is_open, entry, cx);
+                    }))
+            })
     }
 
-    fn fold_chevron(&self, is_open: bool) -> Icon {
+    pub(crate) fn fold_chevron(&self, is_open: bool) -> Icon {
         Icon::new(if is_open {
             IconName::ChevronDown
         } else {
             IconName::ChevronRight
         })
-        .size(IconSize::Small)
-        .color(Color::Muted)
-    }
-
-    fn render_tool_call(
-        &self,
-        index: usize,
-        call: &ToolCall,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let status = call.status();
-        let has_changes = call.content().iter().any(|content| {
-            matches!(
-                content,
-                ToolCallContent::Diff(_)
-                    | ToolCallContent::LegacyDiff { .. }
-                    | ToolCallContent::DiffPatch { .. }
-            )
-        });
-        let has_terminal = call.terminals().next().is_some();
-        let has_content = !call.content().is_empty()
-            || !call.locations.is_empty()
-            || call.raw_input_markdown.is_some();
-        let fold = Fold::ToolCall(call.id.clone());
-        let is_open = has_content
-            && self.is_open(
-                &fold,
-                has_changes || has_terminal || status == ToolCallStatus::WaitingForConfirmation,
-            );
-        let is_command = *call.kind() == acp_v2::ToolKind::Execute;
-        let title = tool_title(call, cx);
-        let id = SharedString::from(format!("tool-call-{}", call.id));
-        let border = cx.theme().colors().border_variant;
-
-        let header = self
-            .fold_header(id, fold, is_open, index, cx)
-            .rounded_t_md()
-            .when(!is_open, |this| this.rounded_b_md())
-            .child(
-                Icon::new(tool_icon(call.kind()))
-                    .size(IconSize::Small)
-                    .color(Color::Muted),
-            )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Label::new(title.clone())
-                        .size(LabelSize::Small)
-                        .when(is_command, |label| label.buffer_font(cx))
-                        .truncate(),
-                ),
-            )
-            .tooltip(Tooltip::text(title))
-            .children(self.render_tool_status(status))
-            .when(has_content, |this| this.child(self.fold_chevron(is_open)));
-
-        v_flex()
-            .w_full()
-            .overflow_hidden()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .child(header)
-            .when(is_open, |this| {
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .border_t_1()
-                        .border_color(border)
-                        .when(!has_changes && !call.locations.is_empty(), |this| {
-                            this.child(self.render_locations(call, cx))
-                        })
-                        .children(call.content().iter().enumerate().map(|(ix, content)| {
-                            self.render_tool_content(index, ix, content, window, cx)
-                        }))
-                        .when(call.content().is_empty(), |this| {
-                            this.children(call.raw_input_markdown.as_ref().map(|input| {
-                                div()
-                                    .w_full()
-                                    .p_2()
-                                    .child(self.render_markdown(input, true, window, cx))
-                            }))
-                        }),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_tool_status(&self, status: ToolCallStatus) -> Option<AnyElement> {
-        let (icon, color, text) = match status {
-            ToolCallStatus::Completed => return None,
-            ToolCallStatus::InProgress => {
-                return Some(
-                    Icon::new(IconName::LoadCircle)
-                        .size(IconSize::Small)
-                        .color(Color::Muted)
-                        .with_rotate_animation(2)
-                        .into_any_element(),
-                );
-            }
-            ToolCallStatus::Pending => (IconName::Clock, Color::Muted, None),
-            ToolCallStatus::Paused => (IconName::DebugPause, Color::Muted, Some("Paused")),
-            ToolCallStatus::WaitingForConfirmation => {
-                (IconName::Warning, Color::Warning, Some("Needs approval"))
-            }
-            ToolCallStatus::Failed => (IconName::XCircle, Color::Error, Some("Failed")),
-            ToolCallStatus::Rejected => (IconName::Close, Color::Muted, Some("Rejected")),
-            ToolCallStatus::Canceled => (IconName::Close, Color::Muted, Some("Canceled")),
-        };
-        Some(
-            h_flex()
-                .flex_none()
-                .gap_1()
-                .children(text.map(|text| Label::new(text).size(LabelSize::XSmall).color(color)))
-                .child(Icon::new(icon).size(IconSize::Small).color(color))
-                .into_any_element(),
-        )
-    }
-
-    fn relative_path(&self, path: &Path, cx: &App) -> SharedString {
-        let project = self.project.read(cx);
-        project
-            .visible_worktrees(cx)
-            .find_map(|worktree| {
-                path.strip_prefix(worktree.read(cx).abs_path().as_ref())
-                    .ok()
-                    .filter(|path| !path.as_os_str().is_empty())
-            })
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
-            .into()
-    }
-
-    fn file_button(
-        &self,
-        id: impl Into<ElementId>,
-        path: PathBuf,
-        line: Option<u32>,
-        cx: &App,
-    ) -> Button {
-        let mut label = self.relative_path(&path, cx).to_string();
-        if let Some(line) = line {
-            label.push_str(&format!(":{line}"));
-        }
-        let workspace = self.workspace.clone();
-        Button::new(id, label)
-            .label_size(LabelSize::Small)
-            .color(Color::Muted)
-            .truncate(true)
-            .tooltip(Tooltip::text("Open File"))
-            .on_click(move |_, window, cx| {
-                Self::open_file(&workspace, path.clone(), line, window, cx);
-            })
-    }
-
-    fn render_locations(&self, call: &ToolCall, cx: &App) -> impl IntoElement + use<> {
-        v_flex().w_full().px_1().py_0p5().items_start().children(
-            call.locations.iter().enumerate().map(|(index, location)| {
-                self.file_button(
-                    ElementId::NamedInteger(format!("location-{}", call.id).into(), index as u64),
-                    location.path.clone(),
-                    location.line,
-                    cx,
-                )
-            }),
-        )
-    }
-
-    fn render_tool_content(
-        &self,
-        entry: usize,
-        index: usize,
-        content: &ToolCallContent,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let id = |name: &str| SharedString::from(format!("{name}-{entry}-{index}"));
-        let border = cx.theme().colors().border_variant;
-        let section = v_flex()
-            .w_full()
-            .min_w_0()
-            .when(index > 0, |this| this.border_t_1().border_color(border));
-        match content {
-            ToolCallContent::Diff(diff) | ToolCallContent::LegacyDiff { diff, .. } => {
-                let path = match content {
-                    ToolCallContent::LegacyDiff { source, .. } => Some(source.path.clone()),
-                    _ => diff.read(cx).file_path(cx).map(PathBuf::from),
-                };
-                section
-                    .children(path.map(|path| {
-                        h_flex()
-                            .w_full()
-                            .px_1()
-                            .child(self.file_button(id("diff"), path, None, cx))
-                    }))
-                    .children(self.diff_editors.get(&diff.entity_id()).cloned())
-                    .into_any_element()
-            }
-            ToolCallContent::DiffPatch { source, render } => section
-                .children(render.files.iter().map(|file| {
-                    let label = source
-                        .changes
-                        .get(file.change_index)
-                        .map(acp_thread::diff_change_label)
-                        .unwrap_or_default();
-                    v_flex()
-                        .w_full()
-                        .child(
-                            div().px_2().py_1().child(
-                                Label::new(label)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .truncate(),
-                            ),
-                        )
-                        .children(file.hunks.iter().filter_map(|hunk| {
-                            self.diff_editors.get(&hunk.buffer.entity_id()).cloned()
-                        }))
-                }))
-                .children(render.fallback.as_ref().map(|fallback| {
-                    div()
-                        .p_2()
-                        .child(self.render_markdown(fallback, true, window, cx))
-                }))
-                .into_any_element(),
-            ToolCallContent::Terminal { terminal, .. } => section
-                .child(self.render_terminal(entry, terminal, cx))
-                .into_any_element(),
-            _ => {
-                if let Some((image, _)) = content.image() {
-                    return section
-                        .p_2()
-                        .child(
-                            img(image.clone())
-                                .max_w_full()
-                                .max_h(rems_from_px(320_f32))
-                                .rounded_sm(),
-                        )
-                        .into_any_element();
-                }
-                section
-                    .children(content.markdown().map(|markdown| {
-                        div()
-                            .id(id("tool-text"))
-                            .w_full()
-                            .p_2()
-                            .max_h(rems_from_px(320_f32))
-                            .overflow_y_scroll()
-                            .child(self.render_markdown(markdown, true, window, cx))
-                    }))
-                    .into_any_element()
-            }
-        }
-    }
-
-    fn render_terminal(
-        &self,
-        entry: usize,
-        terminal: &Entity<Terminal>,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let fold = Fold::Output(terminal.entity_id());
-        let shows_all = self.is_open(&fold, false);
-        let id = terminal.entity_id().as_u64();
-        let terminal = terminal.read(cx);
-        let output = terminal.current_output(cx);
-        let text = clip_start(output.output.trim_end());
-        let lines = text.lines().collect::<Vec<_>>();
-        let hidden_lines = lines.len().saturating_sub(OUTPUT_PREVIEW_LINES);
-        let shown = if shows_all {
-            text.to_string()
-        } else {
-            lines[hidden_lines..].join("\n")
-        };
-        let is_running = terminal.output().is_none();
-        let exit_code = output
-            .exit_status
-            .as_ref()
-            .and_then(|status| status.exit_code)
-            .filter(|code| *code != 0);
-        let copied = SharedString::from(text.to_string());
-        v_flex()
-            .group("terminal-output")
-            .relative()
-            .w_full()
-            .p_2()
-            .gap_1()
-            .bg(cx.theme().colors().editor_background)
-            .when(hidden_lines > 0, |this| {
-                this.child(
-                    h_flex().child(
-                        Button::new(
-                            ("toggle-output", id),
-                            if shows_all {
-                                "Show less".to_string()
-                            } else {
-                                format!("Show {hidden_lines} more lines")
-                            },
-                        )
-                        .label_size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_fold(fold.clone(), shows_all, entry, cx);
-                        })),
-                    ),
-                )
-            })
-            .when(!shown.is_empty(), |this| {
-                this.child(
-                    div()
-                        .id(("terminal-text", id))
-                        .w_full()
-                        .max_h(rems_from_px(400_f32))
-                        .overflow_y_scroll()
-                        .font_buffer(cx)
-                        .text_ui_sm(cx)
-                        .text_color(cx.theme().colors().text)
-                        .child(shown),
-                )
-            })
-            .when(text.is_empty(), |this| {
-                this.child(
-                    Label::new(if is_running {
-                        "No output yet"
-                    } else {
-                        "No output"
-                    })
-                    .size(LabelSize::Small)
-                    .color(Color::Placeholder),
-                )
-            })
-            .children(exit_code.map(|code| {
-                Label::new(format!("Exit code {code}"))
-                    .size(LabelSize::Small)
-                    .color(Color::Error)
-            }))
-            .when(!copied.is_empty(), |this| {
-                this.child(
-                    div().absolute().top_1().right_1().child(
-                        IconButton::new(("copy-output", id), IconName::Copy)
-                            .icon_size(IconSize::Small)
-                            .icon_color(Color::Muted)
-                            .visible_on_hover("terminal-output")
-                            .aria_label("Copy Output")
-                            .tooltip(Tooltip::text("Copy Output"))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copied.to_string(),
-                                ));
-                            }),
-                    ),
-                )
-            })
-            .into_any_element()
+        .size(IconSize::XSmall)
+        .color(Color::Placeholder)
     }
 
     fn render_compaction(
@@ -698,8 +743,8 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let fold = Fold::Compaction(index);
-        let is_open = self.is_open(&fold, false);
         let has_summary = compaction.summary.visible_content(cx) || compaction.error.is_some();
+        let is_open = has_summary && self.is_open(&fold, false);
         let label = if compaction.is_in_progress() {
             "Summarizing the conversation…"
         } else if compaction.error.is_some() {
@@ -709,12 +754,12 @@ impl ThreadView {
         };
         v_flex()
             .w_full()
-            .gap_1()
             .child(
-                self.fold_header(
+                self.fold_row(
                     format!("compaction-{index}").into(),
                     fold,
                     is_open,
+                    has_summary,
                     index,
                     cx,
                 )
@@ -724,7 +769,7 @@ impl ThreadView {
                         .color(Color::Muted),
                 )
                 .child(
-                    div().flex_1().min_w_0().child(
+                    div().min_w_0().child(
                         Label::new(label)
                             .size(LabelSize::Small)
                             .color(Color::Muted)
@@ -733,144 +778,270 @@ impl ThreadView {
                 )
                 .when(has_summary, |this| this.child(self.fold_chevron(is_open))),
             )
-            .when(is_open && has_summary, |this| {
+            .when(is_open, |this| {
                 this.child(
                     v_flex()
                         .w_full()
-                        .pl_3()
+                        .pl(rems_from_px(22_f32))
+                        .py_1()
+                        .gap_2()
                         .children(
                             compaction
                                 .error
                                 .as_ref()
-                                .map(|error| self.render_markdown(error, true, window, cx)),
+                                .map(|error| self.render_markdown(error, Tone::Quiet, window, cx)),
                         )
-                        .child(self.render_message(&compaction.summary, true, window, cx)),
+                        .child(self.render_message(
+                            &compaction.summary,
+                            Tone::Quiet,
+                            false,
+                            window,
+                            cx,
+                        )),
                 )
             })
             .into_any_element()
     }
 
-    /// The agent's plan, which stays in view above the composer.
-    pub(crate) fn render_plan(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
-        let plan = self.thread.read(cx).plan()?;
-        if plan.is_empty(cx) {
-            return None;
-        }
-        let stats = plan.stats();
-        let total = plan.entries().len();
-        let current = stats
-            .in_progress_entry
-            .map(|entry| SharedString::from(entry.source.content.clone()));
-        let is_open = self.is_plan_expanded;
-        let border = cx.theme().colors().border_variant;
-        let hover = cx.theme().colors().element_hover;
-        let header = h_flex()
-            .id("plan-header")
-            .w_full()
-            .px_2()
-            .py_1()
-            .gap_1p5()
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.is_plan_expanded = !this.is_plan_expanded;
-                cx.notify();
-            }))
-            .child(
-                Disclosure::new("plan-disclosure", is_open).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.is_plan_expanded = !this.is_plan_expanded;
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(Label::new("Plan").size(LabelSize::Small))
-            .child(div().flex_1().min_w_0().when_some(
-                current.filter(|_| !is_open),
-                |this, current| {
-                    this.child(
-                        Label::new(current)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
-                    )
-                },
-            ))
-            .when(total > 0, |this| {
-                this.child(
-                    Chip::new(format!("{}/{total}", stats.completed)).label_color(Color::Muted),
-                )
-            });
-        let body = match &plan.content {
-            PlanContent::Markdown { markdown, .. } => div()
-                .child(self.render_markdown(markdown, false, window, cx))
-                .into_any_element(),
-            PlanContent::Items(entries) => v_flex()
-                .gap_1()
-                .children(entries.iter().map(|entry| {
-                    let (icon, color) = match entry.source.status {
-                        acp_v2::PlanEntryStatus::Completed => {
-                            (IconName::TodoComplete, Color::Success)
-                        }
-                        acp_v2::PlanEntryStatus::InProgress => {
-                            (IconName::TodoProgress, Color::Accent)
-                        }
-                        acp_v2::PlanEntryStatus::Cancelled => (IconName::XCircle, Color::Muted),
-                        _ => (IconName::TodoPending, Color::Muted),
-                    };
-                    let is_done = matches!(
-                        entry.source.status,
-                        acp_v2::PlanEntryStatus::Completed | acp_v2::PlanEntryStatus::Cancelled
-                    );
-                    h_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .items_start()
-                        .child(
-                            h_flex()
-                                .h_5()
-                                .flex_none()
-                                .child(Icon::new(icon).size(IconSize::Small).color(color)),
-                        )
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Label::new(entry.source.content.clone())
-                                    .size(LabelSize::Small)
-                                    .when(is_done, |label| label.color(Color::Muted)),
-                            ),
-                        )
-                }))
-                .into_any_element(),
+    /// The line below the last entry: what the agent does, or what ends the turn. It always has
+    /// the same height, so the text above does not move when the agent finishes.
+    fn render_tail(&self, cx: &Context<Self>) -> AnyElement {
+        let entries = self.thread.read(cx).entries();
+        let line = if self.waits_for_user(cx) {
+            div().h(TURN_FOOTER_HEIGHT).into_any_element()
+        } else if self.is_running(cx) {
+            self.render_activity(cx)
+        } else if matches!(
+            entries.last(),
+            Some(AgentThreadEntry::UserMessage(_)) | None
+        ) {
+            div().h(TURN_FOOTER_HEIGHT).into_any_element()
+        } else {
+            self.render_turn_footer(entries.len() - 1, true, cx)
+                .into_any_element()
         };
-        Some(
-            v_flex()
-                .w_full()
-                .flex_none()
-                .border_t_1()
-                .border_color(border)
-                .child(header)
-                .when(is_open, |this| {
-                    this.child(
+        div().w_full().pb_3().child(line).into_any_element()
+    }
+
+    fn render_activity(&self, cx: &Context<Self>) -> AnyElement {
+        let thread = self.thread.read(cx);
+        let elapsed = thread
+            .activity_started_at()
+            .map(|started_at| started_at.elapsed())
+            .filter(|elapsed| *elapsed >= Duration::from_secs(1))
+            .map(short_duration);
+        h_flex()
+            .w_full()
+            .h(TURN_FOOTER_HEIGHT)
+            .mt_1()
+            .gap_2()
+            .child(
+                h_flex()
+                    .size(rems_from_px(14_f32))
+                    .flex_none()
+                    .justify_center()
+                    .child(
                         div()
-                            .id("plan-entries")
-                            .w_full()
-                            .max_h(rems_from_px(220_f32))
-                            .overflow_y_scroll()
-                            .px_3()
-                            .pb_2()
-                            .child(body),
+                            .size(rems_from_px(7_f32))
+                            .rounded_full()
+                            .bg(cx.theme().colors().text_accent)
+                            .with_animation(
+                                "working",
+                                Animation::new(Duration::from_millis(1800))
+                                    .repeat()
+                                    .with_easing(pulsating_between(0.35, 1.)),
+                                |dot, delta| dot.opacity(delta),
+                            ),
+                    ),
+            )
+            .child(
+                Label::new(self.activity(cx))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .children(elapsed.map(|elapsed| {
+                Label::new(elapsed)
+                    .size(LabelSize::Small)
+                    .color(Color::Placeholder)
+            }))
+            .child(div().flex_1())
+            .child(self.render_follow_switch(cx))
+            .into_any_element()
+    }
+
+    fn activity(&self, cx: &App) -> &'static str {
+        match self.thread.read(cx).entries().last() {
+            Some(AgentThreadEntry::ToolCall(call))
+                if call.status() == ToolCallStatus::InProgress =>
+            {
+                match tool_summary(call, cx).verb {
+                    Some("Reading") => "Reading files",
+                    Some("Editing") => "Editing files",
+                    Some("Searching") => "Searching",
+                    Some("Running") => "Running a command",
+                    Some("Fetching") => "Fetching a page",
+                    _ => "Working",
+                }
+            }
+            Some(AgentThreadEntry::AssistantMessage(message)) => match message.chunks.last() {
+                Some(AssistantMessageChunk::Message { .. }) => "Writing",
+                _ => "Working",
+            },
+            _ => "Working",
+        }
+    }
+
+    /// The text that the agent wrote in the turn that `entry` belongs to.
+    fn answer_text(&self, entry: usize, cx: &App) -> String {
+        let entries = self.thread.read(cx).entries();
+        let mut answer = Vec::new();
+        for entry in entries[..=entry.min(entries.len().saturating_sub(1))]
+            .iter()
+            .rev()
+        {
+            match entry {
+                AgentThreadEntry::UserMessage(_) => break,
+                AgentThreadEntry::AssistantMessage(message) => {
+                    for chunk in message.chunks.iter().rev() {
+                        if let AssistantMessageChunk::Message { block, .. } = chunk {
+                            answer.push(block.to_markdown(cx).trim().to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        answer.reverse();
+        answer.retain(|text| !text.is_empty());
+        answer.join("\n\n")
+    }
+
+    /// Copies the answer and tells when it was given. Only the last turn shows this at all times.
+    fn render_turn_footer(
+        &self,
+        last_entry: usize,
+        is_last_turn: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let turn = self
+            .turns
+            .range(..=last_entry)
+            .next_back()
+            .and_then(|(_, turn)| turn.outcome.as_ref());
+        let detail = turn.map(|outcome| {
+            let TurnOutcome {
+                ended_at,
+                duration,
+                was_stopped,
+            } = outcome;
+            let mut parts = Vec::new();
+            if *was_stopped {
+                parts.push("Stopped".to_string());
+            }
+            parts.push(ended_at.to_string());
+            if let Some(duration) = duration.filter(|duration| *duration >= Duration::from_secs(1))
+            {
+                parts.push(short_duration(duration));
+            }
+            parts.join("  ·  ")
+        });
+        let has_answer = self.has_answer(last_entry, cx);
+        let this = cx.weak_entity();
+        div().w_full().h(TURN_FOOTER_HEIGHT).mt_1().child(
+            h_flex()
+                .size_full()
+                .gap_2()
+                .when(!is_last_turn, |this| this.visible_on_hover(TURN_END_GROUP))
+                .when(has_answer, |row| {
+                    row.child(
+                        div().ml(px(-4.)).child(
+                            CopyButton::new(("copy-answer", last_entry), "")
+                                .tooltip_label("Copy Answer")
+                                .custom_on_click(move |_, cx| {
+                                    let Ok(text) = this
+                                        .read_with(cx, |this, cx| this.answer_text(last_entry, cx))
+                                    else {
+                                        return;
+                                    };
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                }),
+                        ),
                     )
                 })
-                .into_any_element(),
+                .children(self.render_fork_button(last_entry, is_last_turn, cx))
+                .children(detail.map(|detail| {
+                    Label::new(detail)
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder)
+                })),
         )
+    }
+
+    /// The button that continues in a copy of the session from the end of a turn, if the agent
+    /// can do that. Most agents can only copy the whole session.
+    fn render_fork_button(
+        &self,
+        last_entry: usize,
+        is_last_turn: bool,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if self.is_running(cx) || self.is_disconnected() {
+            return None;
+        }
+        let thread = self.thread.read(cx);
+        let entry_count = last_entry + 1;
+        let entry_count = if thread.cursor_at(entry_count, CursorUse::Fork).is_some() {
+            Some(entry_count)
+        } else if is_last_turn && thread.connection().supports_fork_session() {
+            None
+        } else {
+            return None;
+        };
+        Some(
+            div().ml(px(-4.)).child(
+                IconButton::new(("fork", last_entry), IconName::SplitAlt)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .aria_label("Fork Session")
+                    .tooltip(Tooltip::text("Fork the Session From Here"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ThreadViewEvent::Fork { entry_count })
+                    })),
+            ),
+        )
+    }
+
+    fn has_answer(&self, last_entry: usize, cx: &App) -> bool {
+        let entries = self.thread.read(cx).entries();
+        entries[..=last_entry.min(entries.len().saturating_sub(1))]
+            .iter()
+            .rev()
+            .take_while(|entry| !matches!(entry, AgentThreadEntry::UserMessage(_)))
+            .any(|entry| self.entry_kind(entry, cx) == EntryKind::Answer)
     }
 }
 
-fn clip_start(text: &str) -> &str {
-    if text.len() > MAX_OUTPUT_BYTES {
-        &text[text.ceil_char_boundary(text.len() - MAX_OUTPUT_BYTES)..]
-    } else {
-        text
-    }
+/// Scales an image down until it fits next to the text of a message.
+fn fit_image(real: Size<u32>) -> Size<Pixels> {
+    let (width, height) = (real.width.max(1) as f32, real.height.max(1) as f32);
+    let scale = (f32::from(MAX_SENT_IMAGE.width) / width)
+        .min(f32::from(MAX_SENT_IMAGE.height) / height)
+        .min(1.);
+    gpui::size(px(width * scale), px(height * scale))
+}
+
+/// Keeps the conversation in a centered column with even margins.
+fn content_column(content: impl IntoElement) -> impl IntoElement {
+    h_flex().w_full().px_4().justify_center().child(
+        div()
+            .w_full()
+            .max_w(MAX_CONTENT_WIDTH)
+            .min_w_0()
+            .child(content),
+    )
+}
+
+fn clickable(chip: gpui::Stateful<Div>, cx: &App) -> gpui::Stateful<Div> {
+    let hover = cx.theme().colors().element_hover;
+    chip.cursor_pointer().hover(move |style| style.bg(hover))
 }

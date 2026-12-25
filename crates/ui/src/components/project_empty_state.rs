@@ -68,7 +68,7 @@ impl RenderOnce for ProjectEmptyState {
                         ),
                     )
                     .child(
-                        Button::new("open_project", "Open Project")
+                        Button::new("open_project", "Open Folder…")
                             .style(ButtonStyle::Outlined)
                             .full_width()
                             .key_binding(self.open_project_key_binding)
@@ -78,7 +78,7 @@ impl RenderOnce for ProjectEmptyState {
                             }),
                     )
                     .child(
-                        Button::new("clone_repo", "Clone Repository")
+                        Button::new("clone_repo", "Clone Repository…")
                             .style(ButtonStyle::Outlined)
                             .full_width()
                             .when_some(self.on_clone_repo, |button, handler| {

@@ -1,12 +1,12 @@
-[package]
-name = "zed_glsl"
-version = "0.2.5"
-edition.workspace = true
-publish.workspace = true
-license = "Apache-2.0"
+# Standalone so the folder can be installed as a dev extension or published on its own.
+[workspace]
 
-[lints]
-workspace = true
+[package]
+name = "fly_glsl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
 
 [lib]
 path = "src/glsl.rs"
@@ -14,4 +14,4 @@ crate-type = ["cdylib"]
 test = false
 
 [dependencies]
-zed_extension_api = "0.1.0"
+zed_extension_api = "0.7.0"

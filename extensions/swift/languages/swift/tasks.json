@@ -1,0 +1,27 @@
+[
+  {
+    "label": "swift test --filter $FLYCODE_SYMBOL",
+    "command": "swift",
+    "args": ["test", "--filter", "$FLYCODE_SYMBOL"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT",
+    "tags": ["swift-test", "swift-test-suite"]
+  },
+  {
+    "label": "swift test",
+    "command": "swift",
+    "args": ["test"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT"
+  },
+  {
+    "label": "swift run",
+    "command": "swift",
+    "args": ["run"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT"
+  },
+  {
+    "label": "swift build",
+    "command": "swift",
+    "args": ["build"],
+    "cwd": "$FLYCODE_WORKTREE_ROOT"
+  }
+]

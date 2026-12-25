@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use credentials_provider::CredentialsProvider;
 use futures::FutureExt as _;
 use gpui::{App, AsyncApp, Global};
@@ -129,9 +130,14 @@ impl DevelopmentCredentialsProvider {
         Ok(credentials)
     }
 
+    /// Replaces the file by a new one that only the user can read.
     fn save_credentials(&self, credentials: &HashMap<String, (String, Vec<u8>)>) -> Result<()> {
         let json = serde_json::to_string(credentials)?;
-        std::fs::write(&self.path, json)?;
+        let directory = self.path.parent().context("the path has no parent")?;
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(json.as_bytes())?;
+        file.persist(&self.path)?;
 
         Ok(())
     }

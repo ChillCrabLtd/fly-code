@@ -2,6 +2,7 @@ pub mod html;
 mod mermaid;
 pub mod parser;
 mod path_range;
+mod prose;
 mod selection;
 
 use base64::Engine as _;
@@ -15,6 +16,7 @@ use mermaid::{
     MermaidState, ParsedMarkdownMermaidDiagram, extract_mermaid_diagrams, render_mermaid_diagram,
 };
 pub use path_range::{LineCol, PathWithRange};
+pub use prose::ProseStyle;
 use settings::Settings as _;
 use smallvec::SmallVec;
 use theme_settings::ThemeSettings;
@@ -53,7 +55,13 @@ use theme::{SyntaxTheme, Theme};
 use ui::{Checkbox, CopyButton, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*};
 use util::ResultExt;
 
-use crate::parser::CodeBlockKind;
+use crate::{
+    parser::CodeBlockKind,
+    prose::{CODE_SPAN_PADDING, code_block_caption},
+};
+
+/// The height of the row above a code block that names its language.
+const CODE_BLOCK_HEADER_HEIGHT: Rems = Rems(1.75);
 
 const MERMAID_MAX_ZOOM: f32 = 2.0;
 /// Zoom levels within this distance of 1.0 snap back to exactly 1.0 so users
@@ -135,6 +143,8 @@ pub struct MarkdownStyle {
     pub table_columns_min_size: bool,
     pub soft_break_as_hard_break: bool,
     pub rounded_images: bool,
+    /// Lays the blocks out for long reading instead of for a popover.
+    pub prose: Option<ProseStyle>,
     /// Theme used for palette lookups during rendering. Falls back to the
     /// active theme when `None`.
     pub theme: Option<Arc<Theme>>,
@@ -169,6 +179,7 @@ impl Default for MarkdownStyle {
             table_columns_min_size: false,
             soft_break_as_hard_break: false,
             rounded_images: true,
+            prose: None,
             theme: None,
         }
     }
@@ -381,6 +392,13 @@ impl MarkdownStyle {
         self.rounded_images = false;
 
         self
+    }
+
+    fn code_block_padding(&self, window: &Window) -> Pixels {
+        match self.code_block.padding.left {
+            Some(DefiniteLength::Absolute(padding)) => padding.to_pixels(window.rem_size()),
+            _ => px(8.),
+        }
     }
 
     pub fn with_buffer_font(mut self, cx: &App) -> Self {
@@ -1649,6 +1667,17 @@ impl ParsedMarkdown {
         )
     }
 
+    /// The last paragraph, if it looks like the start of a table.
+    fn unfinished_table_range(&self) -> Option<Range<usize>> {
+        let end = self.events.last()?.0.end;
+        let (range, _) = self
+            .events
+            .iter()
+            .rfind(|(_, event)| matches!(event, MarkdownEvent::Start(MarkdownTag::Paragraph)))?;
+        (range.end == end && self.source.get(range.clone())?.starts_with('|'))
+            .then(|| range.clone())
+    }
+
     pub(crate) fn code_block_language(&self, kind: &CodeBlockKind) -> Option<Arc<Language>> {
         match kind {
             CodeBlockKind::FencedLang(name) => self.languages_by_name.get(name).cloned(),
@@ -1854,6 +1883,7 @@ pub struct MarkdownElement {
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
+    is_streaming: bool,
     autoscroll: AutoscrollBehavior,
     /// Test-only hook to observe the laid-out text when this element is
     /// rendered beneath a view, where the layout state isn't otherwise
@@ -1882,6 +1912,7 @@ impl MarkdownElement {
             on_mermaid_zoom: None,
             image_resolver: None,
             show_root_block_markers: false,
+            is_streaming: false,
             autoscroll: AutoscrollBehavior::Propagate,
             #[cfg(test)]
             on_render: None,
@@ -1989,6 +2020,13 @@ impl MarkdownElement {
         resolver: impl Fn(&str, &App) -> Option<ImageSource> + 'static,
     ) -> Self {
         self.image_resolver = Some(Box::new(resolver));
+        self
+    }
+
+    /// Tells that more text follows, so a table at the end is left out until its header is
+    /// complete, instead of being shown as plain text first.
+    pub fn streaming(mut self, is_streaming: bool) -> Self {
+        self.is_streaming = is_streaming;
         self
     }
 
@@ -2140,8 +2178,10 @@ impl MarkdownElement {
     ) {
         let align = text_align_override.unwrap_or(self.style.base_text_style.text_align);
         let mut paragraph = div().when(!self.style.height_is_multiple_of_line_height, |el| {
-            el.mb(self.style.paragraph_spacing)
-                .line_height(self.style.paragraph_line_height)
+            el.when(self.style.prose.is_none(), |el| {
+                el.mb(self.style.paragraph_spacing)
+            })
+            .line_height(self.style.paragraph_line_height)
         });
 
         paragraph = match align {
@@ -2244,11 +2284,15 @@ impl MarkdownElement {
                 .into_any_element()
         });
 
-        let block_div = div()
-            .pl_4()
-            .mb(self.style.paragraph_spacing)
-            .border_l_4()
-            .border_color(border_color);
+        let block_div = match &self.style.prose {
+            Some(prose) => v_flex()
+                .gap(prose.block_gap)
+                .my(prose.item_gap)
+                .pl_3()
+                .border_l_2(),
+            None => div().pl_4().mb(self.style.paragraph_spacing).border_l_4(),
+        }
+        .border_color(border_color);
         let block_div = match header {
             Some(header) => block_div.child(header),
             None => block_div,
@@ -2385,6 +2429,36 @@ impl MarkdownElement {
         range: &Range<usize>,
         markdown_end: usize,
     ) {
+        if let Some(prose) = &self.style.prose {
+            let indent = if builder.is_in_ordered_list() {
+                prose.item_indent * 1.4
+            } else {
+                prose.item_indent
+            };
+            builder.push_div(
+                div()
+                    .flex()
+                    .items_start()
+                    .line_height(self.style.paragraph_line_height)
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .min_w(indent)
+                            .pr_2()
+                            .justify_end()
+                            .text_color(prose.marker_color)
+                            .child(bullet),
+                    ),
+                range,
+                markdown_end,
+            );
+            builder.push_div(
+                v_flex().flex_1().min_w_0().gap(prose.item_gap),
+                range,
+                markdown_end,
+            );
+            return;
+        }
         builder.push_div(
             div()
                 .when(!self.style.height_is_multiple_of_line_height, |el| {
@@ -2769,13 +2843,23 @@ impl Element for MarkdownElement {
                 markdown.mermaid_state.clone(),
             )
         };
+        let mut container_style = self.style.container_style.clone();
+        if let Some(prose) = &self.style.prose {
+            let mut container = v_flex().gap(prose.block_gap);
+            container_style.refine(container.style());
+        }
         let mut builder = MarkdownElementBuilder::new(
-            &self.style.container_style,
+            &container_style,
             self.style.base_text_style.clone(),
             self.style.syntax.clone(),
             highlights,
             parsed_markdown.first_rendered_block_start(),
         );
+        builder.pads_code_chips = self.style.prose.is_some();
+        let unfinished_table = self
+            .is_streaming
+            .then(|| parsed_markdown.unfinished_table_range())
+            .flatten();
         let markdown_end = if let Some(last) = parsed_markdown.events.last() {
             last.0.end
         } else {
@@ -2816,6 +2900,13 @@ impl Element for MarkdownElement {
                 if matches!(event, MarkdownEvent::End(MarkdownTagEnd::MetadataBlock(_))) {
                     rendered_metadata_block = false;
                 }
+                continue;
+            }
+
+            if unfinished_table
+                .as_ref()
+                .is_some_and(|table| table.contains(&range.start))
+            {
                 continue;
             }
 
@@ -2997,6 +3088,9 @@ impl Element for MarkdownElement {
                                 }
 
                                 parent_container.style().refine(&self.style.code_block);
+                                if self.style.prose.is_some() {
+                                    parent_container = parent_container.p_0();
+                                }
 
                                 let parent_container: AnyDiv =
                                     if let Some(scroll_handle) = scroll_handle.as_ref() {
@@ -3004,24 +3098,53 @@ impl Element for MarkdownElement {
                                             .id(("markdown-code-block-scrollbar", range.start))
                                             .tracked_scroll_handle(scroll_handle)
                                             .theme(theme.clone())
-                                            .with_track_along(
+                                            .notify_content();
+                                        let scrollbars = if self.style.prose.is_some() {
+                                            scrollbars
+                                        } else {
+                                            scrollbars.with_track_along(
                                                 ScrollAxes::Horizontal,
                                                 colors.editor_background,
                                             )
-                                            .notify_content();
+                                        };
 
                                         let mut parent_container = parent_container
                                             .custom_scrollbars(scrollbars, window, cx);
-                                        parent_container
-                                            .style()
-                                            .padding
-                                            .refine(&self.style.code_block.padding);
+                                        if self.style.prose.is_none() {
+                                            parent_container
+                                                .style()
+                                                .padding
+                                                .refine(&self.style.code_block.padding);
+                                        }
                                         parent_container.into()
                                     } else {
                                         parent_container.into()
                                     };
 
                                 builder.push_div(parent_container, range, markdown_end);
+
+                                let caption = self.style.prose.as_ref().and_then(|prose| {
+                                    let caption = code_block_caption(kind, language.as_deref())?;
+                                    Some((caption, prose.caption_color))
+                                });
+                                let has_caption = caption.is_some();
+                                if let Some((caption, color)) = caption {
+                                    builder.append_child(
+                                        h_flex()
+                                            .font_ui(cx)
+                                            .w_full()
+                                            .h(CODE_BLOCK_HEADER_HEIGHT)
+                                            .pl(self.style.code_block_padding(window))
+                                            .pr_8()
+                                            .child(
+                                                Label::new(caption)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Custom(color))
+                                                    .truncate(),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                }
 
                                 let code_block = div()
                                     .id(("code-block", range.start))
@@ -3036,6 +3159,15 @@ impl Element for MarkdownElement {
                                         } else {
                                             code_block.w_full()
                                         }
+                                    })
+                                    .when(self.style.prose.is_some(), |code_block| {
+                                        let padding = self.style.code_block_padding(window);
+                                        code_block
+                                            .px(padding)
+                                            .pb(padding)
+                                            .when(!has_caption, |code_block| {
+                                                code_block.pt(padding).pr_9()
+                                            })
                                     });
 
                                 builder.push_text_style(self.style.code_block.text.to_owned());
@@ -3046,7 +3178,11 @@ impl Element for MarkdownElement {
                         }
                     }
                     MarkdownTag::HtmlBlock => {
-                        builder.push_div(div(), range, markdown_end);
+                        let html_block = match &self.style.prose {
+                            Some(prose) => v_flex().gap(prose.block_gap),
+                            None => div(),
+                        };
+                        builder.push_div(html_block, range, markdown_end);
                         if let Some(block) = parsed_markdown.html_blocks.get(&range.start) {
                             self.render_html_block(block, &mut builder, markdown_end, cx);
                             handled_html_block = true;
@@ -3055,13 +3191,13 @@ impl Element for MarkdownElement {
                     MarkdownTag::List(bullet_index) => {
                         builder.push_list(*bullet_index);
                         let is_top_level = builder.list_stack.len() == 1;
-                        builder.push_div(
-                            div()
+                        let list = match &self.style.prose {
+                            Some(prose) => v_flex().gap(prose.item_gap),
+                            None => div()
                                 .pl_2p5()
                                 .when(is_top_level, |this| this.mb(self.style.list_spacing)),
-                            range,
-                            markdown_end,
-                        );
+                        };
+                        builder.push_div(list, range, markdown_end);
                     }
                     MarkdownTag::Item => {
                         let bullet = if let Some((task_range, checked)) =
@@ -3104,9 +3240,12 @@ impl Element for MarkdownElement {
                         font_style: Some(FontStyle::Italic),
                         ..Default::default()
                     }),
-                    MarkdownTag::Strong => builder.push_text_style(TextStyleRefinement {
-                        font_weight: Some(FontWeight::BOLD),
-                        ..Default::default()
+                    MarkdownTag::Strong => builder.push_text_style(match &self.style.prose {
+                        Some(prose) => prose.strong.clone(),
+                        None => TextStyleRefinement {
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        },
                     }),
                     MarkdownTag::Strikethrough => builder.push_text_style(TextStyleRefinement {
                         strikethrough: Some(StrikethroughStyle {
@@ -3200,10 +3339,16 @@ impl Element for MarkdownElement {
                                 .when(!self.style.table_columns_min_size, |this| {
                                     this.grid_cols_max_content(column_count as u16)
                                 })
-                                .mb_2()
-                                .border(px(1.5))
-                                .border_color(colors.border)
-                                .rounded_sm()
+                                .map(|table| match &self.style.prose {
+                                    Some(prose) => {
+                                        table.border_1().border_color(prose.line_color).rounded_md()
+                                    }
+                                    None => table
+                                        .mb_2()
+                                        .border(px(1.5))
+                                        .border_color(colors.border)
+                                        .rounded_sm(),
+                                })
                                 .restrict_scroll_to_axis()
                                 .custom_scrollbars(
                                     Scrollbars::new(ScrollAxes::Horizontal)
@@ -3221,6 +3366,7 @@ impl Element for MarkdownElement {
                         builder.table.start_head();
                         builder.push_text_style(TextStyleRefinement {
                             font_weight: Some(FontWeight::SEMIBOLD),
+                            color: self.style.prose.as_ref().map(|prose| prose.caption_color),
                             ..Default::default()
                         });
                     }
@@ -3232,7 +3378,11 @@ impl Element for MarkdownElement {
                         let is_header = builder.table.in_head;
                         let row_index = builder.table.row_index;
                         let col_index = builder.table.col_index;
-                        let alignment = builder.table.current_cell_alignment();
+                        let alignment = if self.style.prose.is_some() {
+                            builder.table.column_alignment()
+                        } else {
+                            builder.table.current_cell_alignment()
+                        };
                         let text_align = alignment
                             .and_then(alignment_to_text_align)
                             .unwrap_or(self.style.base_text_style.text_align);
@@ -3248,14 +3398,21 @@ impl Element for MarkdownElement {
                             .flex()
                             .flex_col()
                             .h_full()
-                            .when(col_index > 0, |this| this.border_l_1())
-                            .when(row_index > 0, |this| this.border_t_1())
-                            .border_color(colors.border)
+                            .when(
+                                row_index > 0 || (self.style.prose.is_some() && !is_header),
+                                |this| this.border_t_1(),
+                            )
                             .px(self.style.table_cell_padding.x)
                             .py(self.style.table_cell_padding.y)
-                            .when(is_header, |this| this.bg(colors.title_bar_background))
-                            .when(!is_header && row_index % 2 == 1, |this| {
-                                this.bg(colors.panel_background)
+                            .map(|this| match &self.style.prose {
+                                Some(prose) => this.border_color(prose.line_color),
+                                None => this
+                                    .when(col_index > 0, |this| this.border_l_1())
+                                    .border_color(colors.border)
+                                    .when(is_header, |this| this.bg(colors.title_bar_background))
+                                    .when(!is_header && row_index % 2 == 1, |this| {
+                                        this.bg(colors.panel_background)
+                                    }),
                             });
 
                         cell_div = match alignment {
@@ -3325,6 +3482,7 @@ impl Element for MarkdownElement {
                                     || wrap_button_visibility
                                         == WrapButtonVisibility::AlwaysVisible;
                                 let use_hover = any_hover && !any_always;
+                                let is_prose = self.style.prose.is_some();
 
                                 let button_row = h_flex()
                                     .debug_selector(|| {
@@ -3332,13 +3490,19 @@ impl Element for MarkdownElement {
                                     })
                                     .gap_0p5()
                                     .absolute()
-                                    .bg(colors.editor_background)
+                                    .when(!is_prose, |this| this.bg(colors.editor_background))
                                     .when_else(
                                         use_hover,
                                         |this| {
                                             this.top_1().right_1().visible_on_hover("code_block")
                                         },
-                                        |this| this.top_1p5().right_1p5(),
+                                        |this| {
+                                            if is_prose {
+                                                this.top_1().right_1()
+                                            } else {
+                                                this.top_1p5().right_1p5()
+                                            }
+                                        },
                                     )
                                     .when(
                                         wrap_button_visibility != WrapButtonVisibility::Hidden,
@@ -3499,7 +3663,10 @@ impl Element for MarkdownElement {
                     builder.push_div(
                         div()
                             .border_b_1()
-                            .my(self.style.paragraph_spacing)
+                            .map(|rule| match &self.style.prose {
+                                Some(prose) => rule.my(prose.item_gap),
+                                None => rule.my(self.style.paragraph_spacing),
+                            })
                             .border_color(self.style.rule_color),
                         range,
                         markdown_end,
@@ -3896,6 +4063,11 @@ impl TableState {
         if self.in_head {
             return Some(Alignment::Center);
         }
+        self.column_alignment()
+    }
+
+    /// The alignment that the source gives to the current column, also for its header.
+    fn column_alignment(&self) -> Option<Alignment> {
         self.alignments.get(self.col_index).copied()
     }
 }
@@ -3953,6 +4125,8 @@ struct MarkdownElementBuilder {
     table: TableState,
     syntax_theme: Arc<SyntaxTheme>,
     highlights: MarkdownHighlights,
+    /// Whether inline code is surrounded by [`CODE_SPAN_PADDING`].
+    pads_code_chips: bool,
 }
 
 struct MarkdownHighlights {
@@ -4074,6 +4248,7 @@ impl MarkdownElementBuilder {
             table: TableState::default(),
             syntax_theme,
             highlights,
+            pads_code_chips: false,
         }
     }
 
@@ -4084,7 +4259,22 @@ impl MarkdownElementBuilder {
         chip_background: Option<Hsla>,
     ) {
         let chip_start = self.pending_line.text.len();
-        self.push_text(text, source_range);
+        if self.pads_code_chips {
+            let padding_style = TextStyleRefinement {
+                font_family: Some(self.base_text_style.font_family.clone()),
+                ..Default::default()
+            };
+            let (start, end) = (source_range.start, source_range.end);
+            self.push_text_style(padding_style.clone());
+            self.push_text(CODE_SPAN_PADDING, start..start);
+            self.pop_text_style();
+            self.push_text(text, source_range);
+            self.push_text_style(padding_style);
+            self.push_text(CODE_SPAN_PADDING, end..end);
+            self.pop_text_style();
+        } else {
+            self.push_text(text, source_range);
+        }
         if let Some(background) = chip_background {
             let chip_end = self.pending_line.text.len();
             if chip_start < chip_end {
@@ -4284,6 +4474,12 @@ impl MarkdownElementBuilder {
 
     fn push_list(&mut self, bullet_index: Option<u64>) {
         self.list_stack.push(ListStackEntry { bullet_index });
+    }
+
+    fn is_in_ordered_list(&self) -> bool {
+        self.list_stack
+            .last()
+            .is_some_and(|entry| entry.bullet_index.is_some())
     }
 
     fn next_bullet_index(&mut self) -> Option<u64> {
@@ -4487,6 +4683,7 @@ impl MarkdownElementBuilder {
             text_align: TextAlign::Left,
             highlights: SmallVec::new(),
             code_chips: SmallVec::new(),
+            pads_code_chips: false,
             is_source_anchor: true,
         }));
         div()
@@ -4527,6 +4724,7 @@ impl MarkdownElementBuilder {
             text_align,
             highlights,
             code_chips: line.code_chips.into_iter().collect(),
+            pads_code_chips: self.pads_code_chips,
             is_source_anchor: false,
         });
         self.rendered_lines.push(rendered_line.clone());
@@ -4628,10 +4826,29 @@ struct RenderedLine {
     highlights: SmallVec<[(Range<usize>, Hsla); 1]>,
     /// Inline code chip ranges intersecting this line, in rendered indices
     code_chips: SmallVec<[(Range<usize>, Hsla); 1]>,
+    pads_code_chips: bool,
     is_source_anchor: bool,
 }
 
 impl RenderedLine {
+    /// Appends a part of the line's text, without the padding around inline code.
+    fn push_copied_text(&self, text: &str, range: Range<usize>, output: &mut String) {
+        let mut start = range.start;
+        if self.pads_code_chips {
+            for (chip, _) in &self.code_chips {
+                let code = chip.start + CODE_SPAN_PADDING.len()..chip.end - CODE_SPAN_PADDING.len();
+                for padding in [chip.start..code.start, code.end..chip.end] {
+                    if padding.end <= start || padding.start >= range.end {
+                        continue;
+                    }
+                    output.push_str(&text[start..padding.start.max(start)]);
+                    start = padding.end.min(range.end);
+                }
+            }
+        }
+        output.push_str(&text[start..range.end]);
+    }
+
     /// Painted before the glyphs so the text renders on top of the chips
     fn paint_code_chips(&self, window: &mut Window) {
         const CHIP_CORNER_RADIUS: Pixels = px(4.);
@@ -4649,7 +4866,7 @@ impl RenderedLine {
                 &wrapped_line_segments,
                 rendered_range.clone(),
                 |bounds| {
-                    let horizontal_outset = px(1.);
+                    let horizontal_outset = if self.pads_code_chips { px(0.) } else { px(1.) };
                     let vertical_inset = bounds.size.height * 0.1;
                     let chip_bounds = Bounds {
                         origin: point(
@@ -5261,7 +5478,7 @@ impl RenderedText {
             let end = text.floor_char_boundary(end);
             let start = text.floor_char_boundary(start).min(end);
 
-            accumulator.push_str(&text[start..end]);
+            line.push_copied_text(&text, start..end, &mut accumulator);
             accumulator.push('\n');
         }
         accumulator.pop();
@@ -7259,6 +7476,50 @@ mod tests {
         assert_eq!(selected_text, "blah");
 
         assert_eq!(word_range, 5..9);
+    }
+
+    fn prose_style() -> MarkdownStyle {
+        MarkdownStyle {
+            prose: Some(ProseStyle {
+                block_gap: rems(0.75),
+                item_gap: rems(0.25),
+                item_indent: rems(1.),
+                marker_color: Hsla::default(),
+                strong: TextStyleRefinement::default(),
+                caption_color: Hsla::default(),
+                line_color: Hsla::default(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn test_padding_of_inline_code_is_not_copied(cx: &mut TestAppContext) {
+        let source = "use `blah`, not `other` here";
+        let rendered =
+            render_markdown_with_code_span_link_style(source, prose_style(), |_, _| None, cx);
+
+        assert_eq!(
+            rendered.text_for_range(0..source.len()),
+            "use blah, not other here"
+        );
+        assert_eq!(rendered.text_for_range(5..9), "blah");
+    }
+
+    #[gpui::test]
+    fn test_unfinished_table_at_the_end(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let mut unfinished = |source: &'static str| {
+            let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+            cx.run_until_parked();
+            markdown.read_with(cx, |markdown, _| {
+                markdown.parsed_markdown().unfinished_table_range()
+            })
+        };
+
+        assert_eq!(unfinished("Text\n\n| A | B |"), Some(6..15));
+        assert_eq!(unfinished("Text\n\n| A | B |\n| --- | --- |"), None);
+        assert_eq!(unfinished("Text"), None);
     }
 
     #[gpui::test]

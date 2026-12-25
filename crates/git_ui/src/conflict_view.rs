@@ -1,7 +1,7 @@
 use collections::{HashMap, HashSet};
 use editor::{
     ConflictsOurs, ConflictsOursMarker, ConflictsOuter, ConflictsTheirs, ConflictsTheirsMarker,
-    Editor, MultiBuffer, RowHighlightOptions,
+    Editor, MultiBuffer, RowHighlightOptions, ToPoint as _,
     display_map::{BlockContext, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
 };
 use gpui::{
@@ -32,6 +32,26 @@ impl editor::Addon for ConflictAddon {
     fn to_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
+}
+
+/// Returns the rows at which the conflicts in an editor start.
+pub(crate) fn conflict_rows(editor: &Editor, cx: &App) -> Vec<u32> {
+    let Some(addon) = editor.addon::<ConflictAddon>() else {
+        return Vec::new();
+    };
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let conflicts = addon
+        .buffers
+        .values()
+        .flat_map(|buffer| buffer.conflict_set.read(cx).snapshot().conflicts.to_vec());
+    let mut rows = conflicts
+        .filter_map(|conflict| {
+            let range = snapshot.buffer_anchor_range_to_anchor_range(conflict.range)?;
+            Some(range.start.to_point(&snapshot).row)
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    rows
 }
 
 pub fn register_editor(editor: &mut Editor, buffer: Entity<MultiBuffer>, cx: &mut Context<Editor>) {
@@ -332,62 +352,54 @@ fn render_conflict_buttons(
         .gap_1()
         .bg(cx.theme().colors().editor_background)
         .child(
-            Button::new("head", format!("Use {}", conflict.ours_branch_name))
-                .label_size(LabelSize::Small)
-                .on_click({
-                    let editor = editor.clone();
-                    let conflict = conflict.clone();
-                    let ours = conflict.ours.clone();
-                    move |_, window, cx| {
-                        resolve_conflict(
-                            editor.clone(),
-                            conflict.clone(),
-                            vec![ours.clone()],
-                            window,
-                            cx,
-                        )
-                        .detach()
-                    }
-                }),
+            Button::new("head", format!("Use {}", conflict.ours_branch_name)).on_click({
+                let editor = editor.clone();
+                let conflict = conflict.clone();
+                let ours = conflict.ours.clone();
+                move |_, window, cx| {
+                    resolve_conflict(
+                        editor.clone(),
+                        conflict.clone(),
+                        vec![ours.clone()],
+                        window,
+                        cx,
+                    )
+                    .detach()
+                }
+            }),
         )
         .child(
-            Button::new("origin", format!("Use {}", conflict.theirs_branch_name))
-                .label_size(LabelSize::Small)
-                .on_click({
-                    let editor = editor.clone();
-                    let conflict = conflict.clone();
-                    let theirs = conflict.theirs.clone();
-                    move |_, window, cx| {
-                        resolve_conflict(
-                            editor.clone(),
-                            conflict.clone(),
-                            vec![theirs.clone()],
-                            window,
-                            cx,
-                        )
-                        .detach()
-                    }
-                }),
+            Button::new("origin", format!("Use {}", conflict.theirs_branch_name)).on_click({
+                let editor = editor.clone();
+                let conflict = conflict.clone();
+                let theirs = conflict.theirs.clone();
+                move |_, window, cx| {
+                    resolve_conflict(
+                        editor.clone(),
+                        conflict.clone(),
+                        vec![theirs.clone()],
+                        window,
+                        cx,
+                    )
+                    .detach()
+                }
+            }),
         )
-        .child(
-            Button::new("both", "Use Both")
-                .label_size(LabelSize::Small)
-                .on_click({
-                    let conflict = conflict.clone();
-                    let ours = conflict.ours.clone();
-                    let theirs = conflict.theirs.clone();
-                    move |_, window, cx| {
-                        resolve_conflict(
-                            editor.clone(),
-                            conflict.clone(),
-                            vec![ours.clone(), theirs.clone()],
-                            window,
-                            cx,
-                        )
-                        .detach()
-                    }
-                }),
-        )
+        .child(Button::new("both", "Use Both").on_click({
+            let conflict = conflict.clone();
+            let ours = conflict.ours.clone();
+            let theirs = conflict.theirs.clone();
+            move |_, window, cx| {
+                resolve_conflict(
+                    editor.clone(),
+                    conflict.clone(),
+                    vec![ours.clone(), theirs.clone()],
+                    window,
+                    cx,
+                )
+                .detach()
+            }
+        }))
         .into_any()
 }
 

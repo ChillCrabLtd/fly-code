@@ -142,7 +142,7 @@ impl PickerDelegate for RepositorySelectorDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Select a repository...".into()
+        "Select a repository…".into()
     }
 
     fn editor_position(&self) -> PickerEditorPosition {
@@ -245,7 +245,13 @@ impl PickerDelegate for RepositorySelectorDelegate {
                     .w_full()
                     .min_w_0()
                     .gap_1()
-                    .child(Label::new(display_name).single_line().truncate().flex_1())
+                    .child(
+                        Label::new(display_name)
+                            .size(LabelSize::Small)
+                            .single_line()
+                            .truncate()
+                            .flex_1(),
+                    )
                     .when(is_active, |this| {
                         this.child(
                             Icon::new(IconName::Check)

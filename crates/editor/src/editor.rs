@@ -12,6 +12,7 @@
 //!
 //! If you're looking to improve Vim mode, you should check out Vim crate that wraps Editor and overrides its behavior.
 pub mod actions;
+mod agent_context;
 pub mod blink_manager;
 mod bracket_colorization;
 mod clangd_ext;
@@ -726,6 +727,16 @@ pub trait Addon: 'static {
     fn render_buffer_header_controls(
         &self,
         _: &ExcerptBoundaryInfo,
+        _: &language::BufferSnapshot,
+        _: &Window,
+        _: &App,
+    ) -> Option<AnyElement> {
+        None
+    }
+
+    /// Returns buttons for the end of a buffer's header.
+    fn render_buffer_header_actions(
+        &self,
         _: &language::BufferSnapshot,
         _: &Window,
         _: &App,
@@ -7854,7 +7865,13 @@ impl Editor {
         drop(snapshot);
 
         Some(cx.spawn_in(window, async move |this, cx| {
-            let rename_target = prepare_rename.await?;
+            let rename_target = match prepare_rename.await {
+                Ok(rename_target) => rename_target,
+                Err(error) => {
+                    log::info!("nothing to rename at the cursor: {error:#}");
+                    None
+                }
+            };
             if let Some(RenameTarget {
                 range: rename_range,
                 language_server_id,
@@ -8010,6 +8027,21 @@ impl Editor {
                         language_server_id,
                         block_id,
                     });
+                })?;
+            } else {
+                this.update(cx, |this, cx| {
+                    if let Some(workspace) = this.workspace() {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<Rename>(),
+                                    "Nothing at the cursor can be renamed",
+                                )
+                                .autohide(),
+                                cx,
+                            );
+                        });
+                    }
                 })?;
             }
 
@@ -11137,7 +11169,7 @@ impl Editor {
                 font_family: settings.ui_font.family.clone(),
                 font_features: settings.ui_font.features.clone(),
                 font_fallbacks: settings.ui_font.fallbacks.clone(),
-                font_size: rems(0.875).into(),
+                font_size: rems(0.8125).into(),
                 font_weight: settings.ui_font.weight,
                 line_height: relative(settings.buffer_line_height.value()),
                 ..Default::default()
@@ -12330,7 +12362,7 @@ impl ui_input::ErasedEditor for ErasedEditorImpl {
         let text_style = TextStyle {
             font_family: settings.ui_font.family.clone(),
             font_features: settings.ui_font.features.clone(),
-            font_size: rems(0.875).into(),
+            font_size: rems(0.8125).into(),
             font_weight: settings.ui_font.weight,
             font_style: FontStyle::Normal,
             line_height: relative(1.2),

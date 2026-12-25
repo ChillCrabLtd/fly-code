@@ -133,8 +133,12 @@ async fn test_refs_sidebar(cx: &mut TestAppContext) {
 
     let repository = test.git.repository.upgrade().unwrap();
     let workspace = test.workspace.downgrade();
-    let sidebar =
-        cx.new_window_entity(|window, cx| RefsSidebar::new(&repository, workspace, window, cx));
+    let project = test
+        .workspace
+        .read_with(cx, |workspace, _| workspace.project().clone());
+    let sidebar = cx.new_window_entity(|window, cx| {
+        RefsSidebar::new(&repository, &project, workspace, window, cx)
+    });
     cx.run_until_parked();
     let outline = |cx: &VisualTestContext| sidebar.read_with(cx, |sidebar, _| sidebar.outline());
     assert_eq!(
@@ -190,7 +194,7 @@ async fn test_refs_sidebar(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(outline(cx), ["Tags 1", "  v1.0"]);
-    test.choose(GitRef::Tag("v1.0".into()), 5, cx);
+    test.choose(GitRef::Tag("v1.0".into()), 6, cx);
     cx.simulate_prompt_answer("Delete");
     cx.run_until_parked();
     assert_eq!(outline(cx), Vec::<String>::new());
@@ -219,8 +223,12 @@ async fn test_refs_sidebar_folders(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let repository = test.git.repository.upgrade().unwrap();
     let workspace = test.workspace.downgrade();
-    let sidebar =
-        cx.new_window_entity(|window, cx| RefsSidebar::new(&repository, workspace, window, cx));
+    let project = test
+        .workspace
+        .read_with(cx, |workspace, _| workspace.project().clone());
+    let sidebar = cx.new_window_entity(|window, cx| {
+        RefsSidebar::new(&repository, &project, workspace, window, cx)
+    });
     cx.run_until_parked();
     let branches = |cx: &VisualTestContext| {
         let outline = sidebar.read_with(cx, |sidebar, _| sidebar.outline());
@@ -267,8 +275,12 @@ async fn test_add_remote(cx: &mut TestAppContext) {
     let (test, cx) = TestRepository::open(cx).await;
     let repository = test.git.repository.upgrade().unwrap();
     let workspace = test.workspace.downgrade();
-    let sidebar =
-        cx.new_window_entity(|window, cx| RefsSidebar::new(&repository, workspace, window, cx));
+    let project = test
+        .workspace
+        .read_with(cx, |workspace, _| workspace.project().clone());
+    let sidebar = cx.new_window_entity(|window, cx| {
+        RefsSidebar::new(&repository, &project, workspace, window, cx)
+    });
     cx.run_until_parked();
 
     sidebar.update_in(cx, |sidebar, window, cx| sidebar.add_remote(window, cx));
@@ -317,8 +329,12 @@ async fn test_edit_remote_url(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let repository = test.git.repository.upgrade().unwrap();
     let workspace = test.workspace.downgrade();
-    let sidebar =
-        cx.new_window_entity(|window, cx| RefsSidebar::new(&repository, workspace, window, cx));
+    let project = test
+        .workspace
+        .read_with(cx, |workspace, _| workspace.project().clone());
+    let sidebar = cx.new_window_entity(|window, cx| {
+        RefsSidebar::new(&repository, &project, workspace, window, cx)
+    });
     cx.run_until_parked();
     let outline = sidebar.read_with(cx, |sidebar, _| sidebar.outline());
     assert!(outline.contains(&"  origin/main".to_string()));
@@ -403,18 +419,18 @@ async fn test_branch_menu(cx: &mut TestAppContext) {
         }]
     );
 
-    test.choose(feature.clone(), 7, cx);
+    test.choose(feature.clone(), 8, cx);
     assert!(cx.has_pending_prompt());
     cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
     assert_eq!(test.branches(), ["feature", "main", "origin/main"]);
 
-    test.choose(feature, 7, cx);
+    test.choose(feature, 8, cx);
     cx.simulate_prompt_answer("Delete");
     cx.run_until_parked();
     assert_eq!(test.branches(), ["main", "origin/main"]);
 
-    test.choose(test.branch("origin/main", cx), 4, cx);
+    test.choose(test.branch("origin/main", cx), 5, cx);
     cx.simulate_prompt_answer("Delete");
     cx.run_until_parked();
     assert_eq!(
@@ -429,7 +445,7 @@ async fn test_branch_menu(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_rename_branch(cx: &mut TestAppContext) {
     let (test, cx) = TestRepository::open(cx).await;
-    test.choose(test.branch("feature", cx), 6, cx);
+    test.choose(test.branch("feature", cx), 7, cx);
     let modal = test
         .workspace
         .read_with(cx, |workspace, cx| workspace.active_modal::<NameModal>(cx))
@@ -466,7 +482,7 @@ async fn test_operation_in_progress(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let repository = test.git.repository.upgrade().unwrap();
     let is_shown = cx.update(|_, cx| {
-        render_operation_in_progress(&repository, &test.git.workspace, cx).is_some()
+        render_operation_in_progress(&repository, &test.git.workspace, false, cx).is_some()
     });
     assert!(is_shown);
 
@@ -674,7 +690,11 @@ async fn test_flow_menu(cx: &mut TestAppContext) {
         .insert_branches(Path::new(GIT_DIR), &["develop", "feature-login"]);
     cx.run_until_parked();
     let open = |workflow: Workflow, cx: &mut VisualTestContext| {
-        cx.update(|window, cx| git_workflow::flow_menu(workflow, &test.git, window, cx))
+        cx.update(|window, cx| {
+            ContextMenu::build(window, cx, |menu, _, cx| {
+                git_workflow::add_flow_entries(menu, workflow, &test.git, cx)
+            })
+        })
     };
     let enter = |text: &str, cx: &mut VisualTestContext| {
         cx.simulate_input(text);
@@ -725,7 +745,11 @@ async fn test_lfs_menu(cx: &mut TestAppContext) {
             lfs_patterns: vec!["*.psd".into()],
             ..Default::default()
         };
-        let menu = cx.update(|window, cx| git_workflow::lfs_menu(workflow, &test.git, window, cx));
+        let menu = cx.update(|window, cx| {
+            ContextMenu::build(window, cx, |menu, _, _| {
+                git_workflow::add_lfs_entries(menu, workflow, &test.git)
+            })
+        });
         TestRepository::choose_in(menu, index, cx);
     };
     choose(0, cx);

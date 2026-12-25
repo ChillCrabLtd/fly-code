@@ -14,6 +14,7 @@ use editor::{
 };
 use file_icons::{FileIcon, FileIcons};
 use flycode_actions::{
+    agent_panel::AddToAgent,
     project_panel::{Toggle, ToggleFocus},
     workspace::OpenWithSystem,
 };
@@ -69,15 +70,15 @@ use ui::{
     ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
-    ResultExt, TryFutureExt,
-    markdown::MarkdownInlineCode,
-    maybe,
+    ResultExt, TryFutureExt, maybe,
     paths::{PathExt, PathStyle, compare_paths},
     rel_path::{RelPath, RelPathBuf},
 };
 use workspace::{
     DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible, PreviewTabsSettings,
-    SelectedEntry, SplitDirection, Workspace, WorkspaceSettings, copy_file_permalink,
+    SelectedEntry, SplitDirection, Workspace, WorkspaceSettings,
+    agent_context::{ContextItem, add_to_agent},
+    copy_file_permalink,
     dock::{DockPosition, Panel, PanelEvent},
     focus_follows_mouse::FocusFollowsMouse as _,
     notifications::{DetachAndPromptErr, NotifyResultExt, NotifyTaskExt},
@@ -815,7 +816,14 @@ impl ProjectPanel {
             )
             .detach();
 
-            let filename_editor = cx.new(|cx| Editor::single_line(window, cx));
+            let filename_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_text_style_refinement(gpui::TextStyleRefinement {
+                    font_size: Some(TextSize::Small.rems(cx).into()),
+                    ..Default::default()
+                });
+                editor
+            });
 
             cx.subscribe_in(
                 &filename_editor,
@@ -1170,20 +1178,23 @@ impl ProjectPanel {
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
 
-            let (has_git_repo, has_history) = {
+            let (has_git_repo, has_git_remote, has_history) = {
                 let project_path = project::ProjectPath {
                     worktree_id,
                     path: entry.path.clone(),
                 };
                 let git_store = project.git_store().read(cx);
-                let has_git_repo = git_store
+                let repository = git_store
                     .repository_and_path_for_project_path(&project_path, cx)
-                    .is_some();
+                    .map(|(repository, _)| repository);
+                let has_git_repo = repository.is_some();
+                let has_git_remote = repository
+                    .is_some_and(|repository| repository.read(cx).default_remote_url().is_some());
                 let has_history = has_git_repo
                     && !git_store
                         .project_path_git_status(&project_path, cx)
                         .is_some_and(|status| status.is_created());
-                (has_git_repo, has_history)
+                (has_git_repo, has_git_remote, has_history)
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
@@ -1197,8 +1208,9 @@ impl ProjectPanel {
                             menu.action("Open SVG Preview", Box::new(OpenSvgPreview))
                         })
                         .when(is_dir, |menu| {
-                            menu.action("Search Inside", Box::new(NewSearchInDirectory))
+                            menu.action("Find in Folder…", Box::new(NewSearchInDirectory))
                         })
+                        .action("Add to Agent", Box::new(AddToAgent))
                     } else {
                         menu.action("New File", Box::new(NewFile))
                             .action("New Folder", Box::new(NewDirectory))
@@ -1216,6 +1228,7 @@ impl ProjectPanel {
                                 menu.action("Quick Look", Box::new(QuickLook))
                             })
                             .action("Open in Terminal", Box::new(OpenInTerminal))
+                            .action("Add to Agent", Box::new(AddToAgent))
                             .when(is_markdown, |menu| {
                                 menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
                             })
@@ -1227,10 +1240,10 @@ impl ProjectPanel {
                                     .action("Find in Folder…", Box::new(NewSearchInDirectory))
                             })
                             .when(is_unfoldable, |menu| {
-                                menu.action("Unfold Directory", Box::new(UnfoldDirectory))
+                                menu.action("Unfold Folder", Box::new(UnfoldDirectory))
                             })
                             .when(is_foldable, |menu| {
-                                menu.action("Fold Directory", Box::new(FoldDirectory))
+                                menu.action("Fold Folder", Box::new(FoldDirectory))
                             })
                             .when(should_show_compare, |menu| {
                                 menu.separator()
@@ -1241,16 +1254,6 @@ impl ProjectPanel {
                             .action("Copy", Box::new(Copy))
                             .action("Duplicate", Box::new(Duplicate))
                             .action_disabled_when(!has_pasteable_content, "Paste", Box::new(Paste))
-                            .action_disabled_when(
-                                !self.undo_manager.can_undo(),
-                                "Undo",
-                                Box::new(Undo),
-                            )
-                            .action_disabled_when(
-                                !self.undo_manager.can_redo(),
-                                "Redo",
-                                Box::new(Redo),
-                            )
                             .when(is_remote, |menu| {
                                 menu.separator()
                                     .action("Download…", Box::new(DownloadFromRemote))
@@ -1270,14 +1273,10 @@ impl ProjectPanel {
                                         )
                                     })
                                     .action("Add to .gitignore", Box::new(git::AddToGitignore))
-                                    .action(
-                                        "Add to .git/info/exclude",
-                                        Box::new(git::AddToGitInfoExclude),
-                                    )
                                     .when(has_history, |menu| {
                                         menu.action("View History", Box::new(git::FileHistory))
                                     })
-                                    .when(!is_dir, |menu| {
+                                    .when(!is_dir && has_git_remote, |menu| {
                                         menu.action(
                                             "Open File Permalink",
                                             git::OpenFilePermalink.boxed_clone(),
@@ -1292,8 +1291,11 @@ impl ProjectPanel {
                                 menu.separator().action("Rename", Box::new(Rename))
                             })
                             .when(!is_root, |menu| {
-                                menu.action("Trash", Box::new(Trash { skip_prompt: false }))
-                                    .action("Delete", Box::new(Delete { skip_prompt: false }))
+                                menu.action("Move to Trash", Box::new(Trash { skip_prompt: false }))
+                                    .action(
+                                        "Delete Permanently",
+                                        Box::new(Delete { skip_prompt: false }),
+                                    )
                             })
                             .when(is_dir && !is_root, |menu| {
                                 menu.separator()
@@ -2626,7 +2628,7 @@ impl ProjectPanel {
             let file_name = entry.path.file_name()?.to_string();
 
             let answer = if !action.skip_prompt {
-                let prompt = format!("Discard changes to {}?", MarkdownInlineCode(&file_name));
+                let prompt = format!("Discard the changes to “{file_name}”?");
                 Some(window.prompt(PromptLevel::Info, &prompt, None, &["Restore", "Cancel"], cx))
             } else {
                 None
@@ -2800,33 +2802,34 @@ impl ProjectPanel {
     where
         S: AsRef<str>,
     {
-        let (message_start, confirmation_label, detail) = match kind {
-            RemovalKind::Trash => ("Do you want to trash", "Trash", None),
+        let (verb, destination, confirmation_label, detail) = match kind {
+            RemovalKind::Trash => ("Move", " to the Trash", "Move to Trash", None),
             RemovalKind::Delete => (
-                "Are you sure you want to permanently delete",
+                "Permanently delete",
+                "",
                 "Delete",
                 Some("This cannot be undone."),
             ),
         };
 
         let mut message = match names {
-            [name] => format!("{message_start} {}?", MarkdownInlineCode(name.as_ref())),
+            [name] => format!("{verb} “{}”{destination}?", name.as_ref()),
             _ => {
                 const CUTOFF_POINT: usize = 10;
                 let mut listed_names = names
                     .iter()
                     .take(CUTOFF_POINT)
-                    .map(|name| MarkdownInlineCode(name.as_ref()).to_string())
+                    .map(|name| name.as_ref().to_string())
                     .collect::<Vec<_>>();
                 let omitted_count = names.len().saturating_sub(CUTOFF_POINT);
                 if omitted_count == 1 {
-                    listed_names.push(".. 1 file not shown".into());
+                    listed_names.push("… and 1 more".into());
                 } else if omitted_count > 1 {
-                    listed_names.push(format!(".. {omitted_count} files not shown"));
+                    listed_names.push(format!("… and {omitted_count} more"));
                 }
 
                 format!(
-                    "{message_start} the following {} files?\n{}",
+                    "{verb} these {} items{destination}?\n{}",
                     names.len(),
                     listed_names.join("\n")
                 )
@@ -4139,6 +4142,19 @@ impl ProjectPanel {
         }
     }
 
+    fn add_to_agent(&mut self, _: &AddToAgent, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let items = self
+            .disjoint_entries(self.effective_entries(), cx)
+            .into_iter()
+            .filter_map(|entry| {
+                let path = project.path_for_entry(entry.entry_id, cx)?;
+                Some(ContextItem::Path(project.absolute_path(&path, cx)?))
+            })
+            .collect();
+        add_to_agent(&self.workspace, items, window, cx);
+    }
+
     fn open_in_terminal(
         &mut self,
         _: &OpenInTerminal,
@@ -4998,14 +5014,8 @@ impl ProjectPanel {
         cx.spawn_in(window, async move |this, cx| {
             async move {
                 for (filename, original_path) in &paths_to_replace {
-                    let prompt_message = format!(
-                        concat!(
-                            "A file or folder with name {} ",
-                            "already exists in the destination folder. ",
-                            "Do you want to replace it?"
-                        ),
-                        MarkdownInlineCode(filename)
-                    );
+                    let prompt_message =
+                        format!("“{filename}” already exists in this folder. Replace it?");
                     let answer = cx
                         .update(|window, cx| {
                             window.prompt(
@@ -6706,6 +6716,7 @@ impl ProjectPanel {
 
                                 None => this.child(
                                     Label::new(file_name)
+                                        .size(LabelSize::Small)
                                         .single_line()
                                         .color(filename_text_color)
                                         .when(!settings.scrollbar.horizontal_scroll, |this| {
@@ -6888,6 +6899,7 @@ impl ProjectPanel {
                         .debug_selector(|| format!("project_panel_path_component_{component}"))
                         .child(
                             Label::new(component)
+                                .size(LabelSize::Small)
                                 .single_line()
                                 .color(filename_text_color)
                                 .when(bold_folder_labels && !is_file, |this| {
@@ -6986,6 +6998,7 @@ impl ProjectPanel {
             })
             .child(
                 Label::new(delimiter.clone())
+                    .size(LabelSize::Small)
                     .single_line()
                     .color(filename_text_color),
             )
@@ -7581,6 +7594,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::cancel))
                 .on_action(cx.listener(Self::copy_path))
                 .on_action(cx.listener(Self::copy_relative_path))
+                .on_action(cx.listener(Self::add_to_agent))
                 .on_action(cx.listener(Self::open_file_permalink))
                 .on_action(cx.listener(Self::copy_file_permalink))
                 .on_action(cx.listener(Self::new_search_in_directory))
@@ -8117,7 +8131,7 @@ impl Render for DraggedProjectEntryView {
                                         this.child(Icon::from(icon))
                                     }),
                             )
-                            .child(Label::new(self.filename.clone()))
+                            .child(Label::new(self.filename.clone()).size(LabelSize::Small))
                         }
                     }),
             )
