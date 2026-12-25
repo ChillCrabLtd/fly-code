@@ -1,0 +1,10 @@
+[install]
+# Each package sees only the dependencies it declares (like pnpm). The root
+# node_modules holds only the project's direct dependencies.
+linker = "isolated"
+# No shared fallback folder: an import of a package nobody declared fails at once.
+hoist = false
+# Skip versions published in the last 3 days (a compromised release is usually
+# caught within that time). Exact versions can be let through when needed.
+minimumReleaseAge = 259200
+minimumReleaseAgeExcludes = []

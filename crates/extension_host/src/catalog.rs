@@ -61,10 +61,16 @@ pub struct CatalogVersion {
 }
 
 impl Catalog {
+    /// Reads the catalog. An entry that cannot be read is left out, so that one mistake on the
+    /// server does not take all the other extensions away.
     pub fn parse(content: &[u8]) -> Result<Self> {
         #[derive(Deserialize)]
         struct Header {
             format: u64,
+        }
+        #[derive(Deserialize)]
+        struct Entries {
+            extensions: Vec<serde_json::Value>,
         }
         let header = serde_json::from_slice::<Header>(content)
             .context("The server sent something that is not a catalog.")?;
@@ -73,13 +79,21 @@ impl Catalog {
             "This version of Fly Code is too old for the list of extensions. Update Fly Code to \
              install or update languages."
         );
-        let mut catalog = serde_json::from_slice::<Self>(content)
+        let entries = serde_json::from_slice::<Entries>(content)
             .context("The server sent a damaged catalog.")?;
         let mut seen = HashSet::default();
-        catalog.extensions.retain(|extension| {
-            is_valid_extension_id(&extension.id) && seen.insert(extension.id.clone())
-        });
-        Ok(catalog)
+        let mut extensions = Vec::with_capacity(entries.extensions.len());
+        for entry in entries.extensions {
+            match CatalogExtension::parse(entry) {
+                Ok(extension) => {
+                    if is_valid_extension_id(&extension.id) && seen.insert(extension.id.clone()) {
+                        extensions.push(extension);
+                    }
+                }
+                Err(error) => log::warn!("left out an extension of the catalog: {error:#}"),
+            }
+        }
+        Ok(Self { extensions })
     }
 
     pub fn extension(&self, id: &str) -> Option<&CatalogExtension> {
@@ -105,6 +119,26 @@ impl Catalog {
 }
 
 impl CatalogExtension {
+    /// Reads an entry of the catalog without the versions that cannot be read. Fails if none of
+    /// its versions can.
+    fn parse(mut entry: serde_json::Value) -> Result<Self> {
+        let versions = entry
+            .get_mut("versions")
+            .and_then(|versions| versions.as_array_mut())
+            .context("it has no list of versions")?;
+        let listed = versions.len();
+        versions.retain(|version| {
+            CatalogVersion::deserialize(version)
+                .inspect_err(|error| log::warn!("left out a version in the catalog: {error}"))
+                .is_ok()
+        });
+        ensure!(
+            listed == 0 || !versions.is_empty(),
+            "none of its versions can be read"
+        );
+        Ok(serde_json::from_value(entry)?)
+    }
+
     /// The newest version that works with the given version of Fly Code.
     pub fn newest_version(&self, app_version: &Version) -> Option<&CatalogVersion> {
         self.versions
@@ -312,6 +346,31 @@ mod tests {
         ]));
         assert_eq!(catalog.extensions.len(), 1);
         assert!(catalog.extensions[0].suffixes.is_empty());
+    }
+
+    #[test]
+    fn test_damaged_entries_do_not_affect_the_others() {
+        let mut nameless = extension("kotlin", &["kt"], &[("0.1.0", "0.1.0")]);
+        nameless.as_object_mut().unwrap().remove("name");
+        let mut with_new_field = extension("go", &["go"], &[("0.1.0", "0.1.0")]);
+        with_new_field["added_later"] = json!({ "a": 1 });
+
+        let catalog = catalog(json!([
+            extension("swift", &["swift"], &[("0.2", "0.1.0"), ("0.1.0", "0.1.0")]),
+            extension("java", &["java"], &[("latest", "0.1.0")]),
+            nameless,
+            "rust",
+            with_new_field,
+        ]));
+
+        let ids = catalog
+            .extensions
+            .iter()
+            .map(|extension| extension.id.as_ref());
+        assert_eq!(ids.collect::<Vec<_>>(), ["swift", "go"]);
+        let versions = &catalog.extension("swift").unwrap().versions;
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, Version::new(0, 1, 0));
     }
 
     #[test]

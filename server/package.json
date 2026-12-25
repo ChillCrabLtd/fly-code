@@ -4,11 +4,13 @@
 	"type": "module",
 	"scripts": {
 		"dev": "cf dev",
+		"build": "cf build",
+		"preview": "cf build && vp preview",
 		"check": "cf workers types && vp check",
 		"format": "vp fmt",
 		"test": "vp test run",
-		"publish:local": "node scripts/publish.ts --local",
-		"release": "node scripts/publish.ts && cf deploy"
+		"publish:local": "bun scripts/publish.ts --local",
+		"release": "bun scripts/publish.ts && cf deploy"
 	},
 	"devDependencies": {
 		"@cloudflare/oxlint-config": "0.3.0",
@@ -17,7 +19,7 @@
 		"@fontsource/ibm-plex-sans": "^5.3.1",
 		"@fontsource/lilex": "^5.3.1",
 		"@types/node": "^24.19.5",
-		"cf": "^1.4.0",
+		"cf": "^1.2.0",
 		"typescript": "^7.0.2",
 		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
 		"vite-plus": "1.10.0",
@@ -30,5 +32,6 @@
 	},
 	"engines": {
 		"node": "^22.19.0 || ^24.11.0 || >=26.0.0"
-	}
+	},
+	"packageManager": "bun@1.4.5"
 }

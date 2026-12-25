@@ -7,7 +7,7 @@ const SWIFT: BuiltExtension = {
 	name: "Swift",
 	description: "Swift support.",
 	version: "0.1.0",
-	min_app_version: "1.35.0",
+	min_app_version: "0.1.0",
 	languages: ["Swift"],
 	suffixes: ["swift"],
 };
@@ -19,7 +19,7 @@ describe("publish", () => {
 		expect(once.extensions[0]?.versions).toEqual([
 			{
 				version: "0.1.0",
-				min_app_version: "1.35.0",
+				min_app_version: "0.1.0",
 				archive: "archives/swift/swift-0.1.0.tar.gz",
 				size: 8,
 				sha256: "a".repeat(64),

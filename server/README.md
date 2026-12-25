@@ -18,14 +18,16 @@ Static assets are free and without a limit, so the page and the daily look at th
 
 ## Develop
 
-Needs Node.js 22.19 or later. Everything runs on this computer, and no Cloudflare account is needed.
+Bun installs the packages and runs the scripts. The tools themselves (`cf`, Vite, Vitest, workerd) run on Node.js 22.19 or later, because `cf` does not support Bun. Everything runs on this computer, and no Cloudflare account is needed.
 
 ```sh
-npm install
-npm run dev            # website and API on http://localhost:5173
-npm test
-npm run check          # formatting, lint and types
+bun install
+bun run dev            # website and API on http://localhost:5173
+bun run test           # Vitest in workerd; `bun test` is another test runner
+bun run check          # formatting, lint and types
 ```
+
+`bun.lock` is the only lockfile, so use `bun add` and `bunx`, never npm or npx. Only packages listed in `package.json` can be imported, and new versions have to be at least 3 days old (`bunfig.toml`).
 
 `cloudflare.config.ts` and the Worker cannot import the same module, because the development server then fails to load it. Names that both need are in `bucket.ts`, which only the configuration and the scripts import.
 
@@ -42,10 +44,10 @@ npm run check          # formatting, lint and types
 `scripts/publish.ts` checks these folders, uploads the archives and adds them to `public/api/v1/extensions.json`. That file is the record of everything that was ever published, so commit it. A published version never changes: the script refuses different content for the same version, and the version has to be raised instead.
 
 ```sh
-npm run publish:local    # to try it with `npm run dev`; do not commit the changed catalog
-npm run release          # uploads to R2, then deploys the Worker with the new catalog
+bun run publish:local    # to try it with `bun run dev`; do not commit the changed catalog
+bun run release          # uploads to R2, then deploys the Worker with the new catalog
 ```
 
 The archives go first, so the catalog never names one that cannot be downloaded.
 
-Once before the first release: `npx cf auth login`, R2 switched on for the account, and `npx cf r2 buckets create --name fly-code-extensions`. The domain `chillcrab.com` has to be a zone of the same account.
+The bucket and the domain exist since the first release. To set up another account: `bunx cf auth login`, R2 switched on for the account, and `bunx cf r2 buckets create --name fly-code-extensions`. The domain `chillcrab.com` has to be a zone of the same account. The account is set in `cloudflare.config.ts`; the ID is not a secret.

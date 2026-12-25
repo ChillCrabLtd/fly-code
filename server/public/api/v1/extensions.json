@@ -1,4 +1,409 @@
 {
 	"format": 1,
-	"extensions": []
+	"extensions": [
+		{
+			"id": "c-cpp",
+			"name": "C/C++",
+			"description": "C and C++, with clangd.",
+			"languages": [
+				"C",
+				"C++"
+			],
+			"suffixes": [
+				"C",
+				"H",
+				"c",
+				"c++",
+				"c++m",
+				"cc",
+				"ccm",
+				"cpp",
+				"cppm",
+				"cu",
+				"cuh",
+				"cxx",
+				"cxxm",
+				"h",
+				"h++",
+				"hh",
+				"hip",
+				"hpp",
+				"hxx",
+				"inl",
+				"ino",
+				"ipp",
+				"ixx"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/c-cpp/c-cpp-0.1.0.tar.gz",
+					"size": 460993,
+					"sha256": "4cc8b141cd29a7e595cef2449d9bc97a92b832b98a467e790bc5096927c3c251"
+				}
+			]
+		},
+		{
+			"id": "css",
+			"name": "CSS",
+			"description": "CSS, with vscode-css-language-server.",
+			"languages": [
+				"CSS"
+			],
+			"suffixes": [
+				"css",
+				"pcss",
+				"postcss"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/css/css-0.1.0.tar.gz",
+					"size": 107845,
+					"sha256": "fe000fd28b241d4bd4f2fc1dbdc8039260874896d10f07f30dcc1d04e3fa1ad8"
+				}
+			]
+		},
+		{
+			"id": "glsl",
+			"name": "GLSL",
+			"description": "OpenGL shaders, with glsl_analyzer.",
+			"languages": [
+				"GLSL"
+			],
+			"suffixes": [
+				"comp",
+				"frag",
+				"geom",
+				"glsl",
+				"mesh",
+				"rahit",
+				"rcall",
+				"rchit",
+				"rgen",
+				"rint",
+				"rmiss",
+				"task",
+				"tesc",
+				"tese",
+				"vert"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/glsl/glsl-0.1.0.tar.gz",
+					"size": 192988,
+					"sha256": "99d4d25a20ff37c2d58e3894a0515c54850a42e1fd879175ad52d62bb0e0a39d"
+				}
+			]
+		},
+		{
+			"id": "go",
+			"name": "Go",
+			"description": "Go, go.mod and go.work, with gopls.",
+			"languages": [
+				"Go",
+				"Go Mod",
+				"Go Work"
+			],
+			"suffixes": [
+				"go",
+				"mod",
+				"work"
+			],
+			"icon": "icons/go.svg",
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/go/go-0.1.0.tar.gz",
+					"size": 126078,
+					"sha256": "1a2d522620d06447c57b004def3bc459bc63eb28cef3dbb3d9ceba5ffe8fafcd"
+				}
+			]
+		},
+		{
+			"id": "html",
+			"name": "HTML",
+			"description": "HTML, with vscode-html-language-server.",
+			"languages": [
+				"HTML"
+			],
+			"suffixes": [
+				"htm",
+				"html",
+				"shtml"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/html/html-0.1.0.tar.gz",
+					"size": 86477,
+					"sha256": "d8ce3b110d1257114883341381c837c4c1fc670154dda5e067e1e8691fe39478"
+				}
+			]
+		},
+		{
+			"id": "java",
+			"name": "Java",
+			"description": "Java, with the Eclipse JDT language server.",
+			"languages": [
+				"Java"
+			],
+			"suffixes": [
+				"java"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/java/java-0.1.0.tar.gz",
+					"size": 144675,
+					"sha256": "9b5520aa4d2d95e44f311a6f8753be7886eaa0c7eea4b3b6649e5c64cbe32cdc"
+				}
+			]
+		},
+		{
+			"id": "kotlin",
+			"name": "Kotlin",
+			"description": "Kotlin, with Kotlin LSP.",
+			"languages": [
+				"Kotlin"
+			],
+			"suffixes": [
+				"kt",
+				"kts"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/kotlin/kotlin-0.1.0.tar.gz",
+					"size": 415261,
+					"sha256": "6bc9e6e48e0dceae61be8ee1f2404113271eee20cd2b197a32f5ae877ce0dd62"
+				}
+			]
+		},
+		{
+			"id": "proto",
+			"name": "Proto",
+			"description": "Protocol Buffers, with Buf or Protols.",
+			"languages": [
+				"Proto"
+			],
+			"suffixes": [
+				"proto"
+			],
+			"icon": "icons/proto.svg",
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/proto/proto-0.1.0.tar.gz",
+					"size": 104539,
+					"sha256": "b08b09957e53774a82b58f54db17c60eb60229cf81b365640530c431ceff2a34"
+				}
+			]
+		},
+		{
+			"id": "python",
+			"name": "Python",
+			"description": "Python, with basedpyright.",
+			"languages": [
+				"Python"
+			],
+			"suffixes": [
+				"mpy",
+				"py",
+				"pyi"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/python/python-0.1.0.tar.gz",
+					"size": 147223,
+					"sha256": "1b672f5c8c082470144db1666b74e2ca4ab3d27c29f22a25618fa13e6491e478"
+				}
+			]
+		},
+		{
+			"id": "rust",
+			"name": "Rust",
+			"description": "Rust, with rust-analyzer.",
+			"languages": [
+				"Rust"
+			],
+			"suffixes": [
+				"rs"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/rust/rust-0.1.0.tar.gz",
+					"size": 209751,
+					"sha256": "e9585ad0aa9e61e733b825100c3ce1e042be286e2e3366dae9a952a45183f829"
+				}
+			]
+		},
+		{
+			"id": "bash",
+			"name": "Shell Script",
+			"description": "Shell scripts and .env files, with bash-language-server.",
+			"languages": [
+				"Shell Script",
+				"Env"
+			],
+			"suffixes": [
+				"APKBUILD",
+				"PKGBUILD",
+				"bash",
+				"bash_aliases",
+				"bash_login",
+				"bash_logout",
+				"bash_profile",
+				"bashrc",
+				"bats",
+				"brushrc",
+				"ebuild",
+				"env",
+				"envrc",
+				"profile",
+				"sh",
+				"zlogin",
+				"zprofile",
+				"zsh",
+				"zsh_aliases",
+				"zsh_histfile",
+				"zsh_profile",
+				"zshenv",
+				"zshrc"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/bash/bash-0.1.0.tar.gz",
+					"size": 262338,
+					"sha256": "6873b10b38c5bc9fd7906268aba5c0fc5caaeaa10574fd9dc8d2b3daaadd6181"
+				}
+			]
+		},
+		{
+			"id": "sql",
+			"name": "SQL",
+			"description": "SQL, with sqls.",
+			"languages": [
+				"SQL"
+			],
+			"suffixes": [
+				"ddl",
+				"dml",
+				"pgsql",
+				"sql"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/sql/sql-0.1.0.tar.gz",
+					"size": 1028855,
+					"sha256": "d118084e849aded47fa0c062f15f7f2042067d37c3e9b082e5ac0b81d47e2aae"
+				}
+			]
+		},
+		{
+			"id": "swift",
+			"name": "Swift",
+			"description": "Swift, with SourceKit-LSP.",
+			"languages": [
+				"Swift"
+			],
+			"suffixes": [
+				"swift",
+				"swiftinterface"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/swift/swift-0.1.0.tar.gz",
+					"size": 442685,
+					"sha256": "08fb7ac3c5535ecab896730424402c2ae3fb539d02d9019224596112ba860243"
+				}
+			]
+		},
+		{
+			"id": "typescript",
+			"name": "TypeScript & JavaScript",
+			"description": "TypeScript, TSX, JavaScript and JSDoc, with vtsls.",
+			"languages": [
+				"JavaScript",
+				"TSX",
+				"TypeScript"
+			],
+			"suffixes": [
+				"cjs",
+				"cts",
+				"js",
+				"jsx",
+				"mjs",
+				"mts",
+				"ts",
+				"tsx"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/typescript/typescript-0.1.0.tar.gz",
+					"size": 376080,
+					"sha256": "d5f0f731dbfcd8613663fd74ecd1b2b90f23d29cd2093051a7897e20cf6e5204"
+				}
+			]
+		},
+		{
+			"id": "yaml",
+			"name": "YAML",
+			"description": "YAML, with yaml-language-server.",
+			"languages": [
+				"YAML"
+			],
+			"suffixes": [
+				"bst",
+				"clang-format",
+				"clangd",
+				"pixi.lock",
+				"yaml",
+				"yml"
+			],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/yaml/yaml-0.1.0.tar.gz",
+					"size": 113823,
+					"sha256": "c48839caf31337653ddcfdfdf7a93627ae893881f1ae517558a7bc8f7d613b2f"
+				}
+			]
+		}
+	]
 }

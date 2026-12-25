@@ -53,7 +53,7 @@ cargo run -p flycode        # run the app from that same build
 
 ## Server
 
-`server/` is a separate TypeScript project with its own [`README.md`](./server/README.md): one Cloudflare Worker for the website and the API that official extensions are downloaded from. It uses the `cf` command line, not Wrangler. `npm run check` and `npm test` are quick, so run both after every change there. Deploy only when explicitly asked.
+`server/` is a separate TypeScript project with its own [`README.md`](./server/README.md): one Cloudflare Worker for the website and the API that official extensions are downloaded from. It uses Bun, not npm, and the `cf` command line, not Wrangler. `bun run check` and `bun run test` are quick, so run both after every change there. Deploy only when explicitly asked.
 
 ## Not verified yet
 

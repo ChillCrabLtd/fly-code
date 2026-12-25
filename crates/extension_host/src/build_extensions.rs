@@ -34,7 +34,7 @@ use crate::{
 
 /// The oldest version of Fly Code that runs the extensions as they are built now. Raise it when
 /// they start to use something that older versions cannot read.
-const MIN_APP_VERSION: &str = "1.35.0";
+const MIN_APP_VERSION: &str = "0.1.0";
 /// Changes when the same sources lead to different files.
 const BUILD_FORMAT: u32 = 1;
 
