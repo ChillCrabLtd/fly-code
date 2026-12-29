@@ -69,6 +69,23 @@
 			]
 		},
 		{
+			"id": "dependencies",
+			"name": "Dependencies",
+			"description": "Shows which dependencies have a newer version, in Cargo.toml, package.json, pyproject.toml, go.mod and Package.swift. It asks the public package registries about their names.",
+			"languages": [],
+			"suffixes": [],
+			"icon": null,
+			"versions": [
+				{
+					"version": "0.1.0",
+					"min_app_version": "0.1.0",
+					"archive": "archives/dependencies/dependencies-0.1.0.tar.gz",
+					"size": 92293,
+					"sha256": "53b8af197cdff53f4d33abaf4736057fdccf176cf5224b7a452f7cb4854b512e"
+				}
+			]
+		},
+		{
 			"id": "glsl",
 			"name": "GLSL",
 			"description": "OpenGL shaders, with glsl_analyzer.",
@@ -120,11 +137,18 @@
 			"icon": "icons/go.svg",
 			"versions": [
 				{
+					"version": "0.1.1",
+					"min_app_version": "0.1.0",
+					"archive": "archives/go/go-0.1.1.tar.gz",
+					"size": 126102,
+					"sha256": "14d741c6fb12e53f173149fdfdf1172f5598dd316d0d15ad8a6efa0dd727d49c"
+				},
+				{
+					"size": 126078,
+					"sha256": "1a2d522620d06447c57b004def3bc459bc63eb28cef3dbb3d9ceba5ffe8fafcd",
 					"version": "0.1.0",
 					"min_app_version": "0.1.0",
-					"archive": "archives/go/go-0.1.0.tar.gz",
-					"size": 126078,
-					"sha256": "1a2d522620d06447c57b004def3bc459bc63eb28cef3dbb3d9ceba5ffe8fafcd"
+					"archive": "archives/go/go-0.1.0.tar.gz"
 				}
 			]
 		},
