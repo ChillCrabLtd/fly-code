@@ -97,6 +97,7 @@ The core includes only the languages the editor itself needs: JSON/JSONC, Markdo
 | `bash` | Shell Script, .env | bash-language-server (npm) |
 | `c-cpp` | C, C++ | clangd (from PATH, otherwise downloaded) |
 | `css` | CSS | vscode-css-language-server (npm) |
+| `dependencies` | Cargo.toml, package.json, pyproject.toml, go.mod, Package.swift | Its own, which shows the dependencies that have a newer version |
 | `glsl` | GLSL | glsl_analyzer (from PATH, otherwise downloaded) |
 | `go` | Go, go.mod, go.work | gopls (must be in PATH) |
 | `html` | HTML | vscode-html-language-server (npm) |
@@ -111,7 +112,7 @@ The core includes only the languages the editor itself needs: JSON/JSONC, Markdo
 | `typescript` | TypeScript, TSX, JavaScript, JSDoc | vtsls (npm) |
 | `yaml` | YAML | yaml-language-server (npm) |
 
-They are downloaded from the project's own server when you install them, and updated quietly once a day. Fly Code checks the size and the SHA-256 sum of every extension, and its requests carry no personal data and no identifiers. Language servers that an extension downloads come from their own projects, over an encrypted connection but without such a check.
+They are downloaded from the project's own server when you install them, and updated quietly once a day. Fly Code checks the size and the SHA-256 sum of every extension, and its requests carry no personal data and no identifiers. Language servers that an extension downloads come from their own projects, over an encrypted connection but without such a check. The `dependencies` extension asks the public registry of each package for its newest version, but not for packages that your settings assign to a private one.
 
 For another language, write an extension or get one from somebody you trust. **Add Extension…** on the same page takes an archive (`.tar.gz`), a folder that Fly Code builds first, or an `https` address. [`extensions/README.md`](./extensions/README.md) describes how to write one.
 

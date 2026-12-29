@@ -9894,6 +9894,15 @@ impl Editor {
                     self.register_buffer(*buffer_id, cx);
                     self.invalidate_semantic_tokens(Some(*buffer_id));
                     self.update_lsp_data(Some(*buffer_id), window, cx);
+                    let inlay_hint_settings = inlay_hint_settings(
+                        self.selections.newest_anchor().head(),
+                        &multibuffer.read(cx).snapshot(cx),
+                        cx,
+                    );
+                    self.refresh_inlay_hints(
+                        InlayHintRefreshReason::SettingsChange(inlay_hint_settings),
+                        cx,
+                    );
                     self.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
                     self.refresh_document_highlights(cx);
                 }

@@ -2014,6 +2014,11 @@
       },
       "debuggers": ["Delve"],
     },
+    "Go Mod": {
+      "inlay_hints": {
+        "enabled": true,
+      },
+    },
     "GraphQL": {
       "format_on_save": "on",
       "prettier": {
@@ -2045,11 +2050,17 @@
       },
     },
     "JSON": {
+      "inlay_hints": {
+        "enabled": true,
+      },
       "prettier": {
         "allowed": true,
       },
     },
     "JSONC": {
+      "inlay_hints": {
+        "enabled": true,
+      },
       "prettier": {
         "allowed": true,
       },
@@ -2141,6 +2152,11 @@
       "prettier": {
         "allowed": true,
         "plugins": ["prettier-plugin-svelte"],
+      },
+    },
+    "TOML": {
+      "inlay_hints": {
+        "enabled": true,
       },
     },
     "TSX": {

@@ -1,0 +1,11 @@
+id = "dependencies"
+name = "Dependencies"
+description = "Shows which dependencies have a newer version, in Cargo.toml, package.json, pyproject.toml, go.mod and Package.swift. It asks the public package registries about their names."
+version = "0.1.0"
+schema_version = 1
+authors = ["Fly Code contributors"]
+repository = "https://github.com/ChillCrabLtd/fly-code"
+
+[language_servers.dependencies]
+name = "Dependencies"
+languages = ["TOML", "JSON", "Go Mod", "Swift"]

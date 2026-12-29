@@ -65,12 +65,17 @@ describe("parsing", () => {
 		expect(BuiltExtension.parse({ ...SWIFT, other: 1 })).toEqual(SWIFT);
 	});
 
+	it("accepts an extension that only has a language server", () => {
+		const serverOnly = { ...SWIFT, languages: [], suffixes: [] };
+		expect(BuiltExtension.parse(serverOnly)).toEqual(serverOnly);
+	});
+
 	it.each([
 		{ ...SWIFT, id: "../swift" },
 		{ ...SWIFT, id: "Swift" },
 		{ ...SWIFT, version: "0.1" },
 		{ ...SWIFT, min_app_version: "v1.0.0" },
-		{ ...SWIFT, languages: [] },
+		{ ...SWIFT, languages: [""] },
 		{ ...SWIFT, suffixes: "swift" },
 		{ ...SWIFT, name: " " },
 		[],

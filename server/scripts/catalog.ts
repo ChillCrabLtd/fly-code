@@ -11,7 +11,8 @@ const description = {
 	id: z.string().max(64).regex(EXTENSION_ID, "is not a valid extension id"),
 	name: text,
 	description: text,
-	languages: z.array(text).min(1),
+	/** Empty if the extension only adds a language server to languages of others. */
+	languages: z.array(text),
 	/** File suffixes without the leading dot. */
 	suffixes: z.array(text),
 };

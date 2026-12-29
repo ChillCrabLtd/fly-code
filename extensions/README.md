@@ -8,6 +8,8 @@ Fly Code ships no programming languages in its core. Every language is an extens
 
 Languages are the only thing an extension can add. Other keys of `extension.toml`, such as `themes` or `snippets`, are ignored, and an extension without a language, a grammar or a language server cannot be installed.
 
+An extension can also be only a language server for languages that others provide. [`dependencies`](./dependencies) is one, and its server is a part of the extension: a few files that run on the Node.js of Fly Code, without packages.
+
 Every folder is a Cargo workspace of its own, so it can be copied as the start of a new extension. The exception is `test-extension`, which is only for the tests of Fly Code.
 
 ## File icons
