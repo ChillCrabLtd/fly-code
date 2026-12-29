@@ -60,11 +60,11 @@
 			"icon": null,
 			"versions": [
 				{
-					"version": "0.1.0",
+					"version": "0.1.1",
 					"min_app_version": "0.1.0",
-					"archive": "archives/css/css-0.1.0.tar.gz",
-					"size": 107845,
-					"sha256": "fe000fd28b241d4bd4f2fc1dbdc8039260874896d10f07f30dcc1d04e3fa1ad8"
+					"archive": "archives/css/css-0.1.1.tar.gz",
+					"size": 98735,
+					"sha256": "e39bb9f50b796befc409654f28d285c689c52d22a1b3be7b65fa02535c860473"
 				}
 			]
 		},
@@ -142,13 +142,6 @@
 					"archive": "archives/go/go-0.1.1.tar.gz",
 					"size": 126102,
 					"sha256": "14d741c6fb12e53f173149fdfdf1172f5598dd316d0d15ad8a6efa0dd727d49c"
-				},
-				{
-					"size": 126078,
-					"sha256": "1a2d522620d06447c57b004def3bc459bc63eb28cef3dbb3d9ceba5ffe8fafcd",
-					"version": "0.1.0",
-					"min_app_version": "0.1.0",
-					"archive": "archives/go/go-0.1.0.tar.gz"
 				}
 			]
 		},

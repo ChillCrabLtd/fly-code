@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EXTENSION_ID, VERSION, archiveKey } from "../src/archives.ts";
+import { EXTENSION_ID, VERSION, archiveKey, archiveKeyFromPath } from "../src/archives.ts";
 
 /** The number that changes when older versions of the app could not read the catalog any more. */
 export const CATALOG_FORMAT = 1;
@@ -49,7 +49,7 @@ export const Catalog = z.object({
 		z.object({
 			...description,
 			icon: text.nullable(),
-			/** Every version that was ever published, the newest first. */
+			/** Only the newest version is kept. It is a list because the app reads one. */
 			versions: z.array(PublishedVersion).min(1),
 		}),
 	),
@@ -57,8 +57,9 @@ export const Catalog = z.object({
 export type Catalog = z.infer<typeof Catalog>;
 
 /**
- * Returns the catalog with a build added to it. Publishing the same archive again changes
- * nothing, and an archive that differs from the published one of its version is refused.
+ * Returns the catalog with a build as the only version of its extension. Publishing the same
+ * archive again changes nothing. An archive that differs from the published one of its version is
+ * refused, and so is an older version.
  */
 export function publish(
 	catalog: Catalog,
@@ -67,34 +68,48 @@ export function publish(
 	icon: string | null,
 ): Catalog {
 	const previous = catalog.extensions.find(({ id }) => id === built.id);
-	const published = previous?.versions.find((entry) => entry.version === built.version);
-	if (published && published.sha256 !== archive.sha256) {
-		throw new Error(
-			`${built.id} ${built.version} is already published with different content: raise its version`,
-		);
+	for (const published of previous?.versions ?? []) {
+		const order = compareVersions(built.version, published.version);
+		if (order < 0) {
+			throw new Error(
+				`${built.id} ${built.version} is older than the published ${published.version}`,
+			);
+		}
+		if (order === 0 && published.sha256 !== archive.sha256) {
+			throw new Error(
+				`${built.id} ${built.version} is already published with different content: raise its version`,
+			);
+		}
 	}
 
-	const versions = [
-		...(previous?.versions ?? []).filter((entry) => entry.version !== built.version),
-		{
-			version: built.version,
-			min_app_version: built.min_app_version,
-			archive: archiveKey(built.id, built.version),
-			size: archive.size,
-			sha256: archive.sha256,
-		},
-	].toSorted((a, b) => compareVersions(b.version, a.version));
-
-	const isNewest = versions[0]?.version === built.version;
-	const { version: _version, min_app_version: _minAppVersion, ...described } = built;
-	const extension =
-		previous && !isNewest ? { ...previous, versions } : { ...described, icon, versions };
+	const { version, min_app_version, ...described } = built;
+	const extension = {
+		...described,
+		icon,
+		versions: [
+			{
+				version,
+				min_app_version,
+				archive: archiveKey(built.id, version),
+				size: archive.size,
+				sha256: archive.sha256,
+			},
+		],
+	};
 	return {
 		format: CATALOG_FORMAT,
 		extensions: [...catalog.extensions.filter(({ id }) => id !== built.id), extension].toSorted(
 			(a, b) => a.name.localeCompare(b.name, "en"),
 		),
 	};
+}
+
+/** The keys of the archives that the catalog does not name. Everything else is left out. */
+export function outdatedArchives(catalog: Catalog, keys: Array<string>): Array<string> {
+	const current = new Set(
+		catalog.extensions.flatMap(({ versions }) => versions.map(({ archive }) => archive)),
+	);
+	return keys.filter((key) => archiveKeyFromPath(`/api/v1/${key}`) === key && !current.has(key));
 }
 
 function compareVersions(a: string, b: string): number {

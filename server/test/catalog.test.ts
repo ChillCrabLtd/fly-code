@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { BuiltExtension, Catalog, publish } from "../scripts/catalog.ts";
+import { BuiltExtension, Catalog, outdatedArchives, publish } from "../scripts/catalog.ts";
 
 const EMPTY: Catalog = { format: 1, extensions: [] };
 const SWIFT: BuiltExtension = {
@@ -29,27 +29,16 @@ describe("publish", () => {
 		expect(Catalog.parse(once)).toEqual(once);
 	});
 
-	it("keeps older versions and sorts by number, not by text", () => {
+	it("keeps only the newest version and compares by number, not by text", () => {
 		let catalog = EMPTY;
-		for (const version of ["0.9.0", "0.10.0", "0.2.0"]) {
-			catalog = publish(catalog, { ...SWIFT, version }, { size: 8, sha256: version }, null);
+		for (const version of ["0.2.0", "0.9.0", "0.10.0"]) {
+			catalog = publish(catalog, { ...SWIFT, version, name: version }, ARCHIVE, null);
 		}
-		expect(catalog.extensions[0]?.versions.map(({ version }) => version)).toEqual([
-			"0.10.0",
-			"0.9.0",
-			"0.2.0",
-		]);
-	});
-
-	it("describes an extension by its newest version", () => {
-		const newer = publish(EMPTY, { ...SWIFT, version: "0.2.0", name: "New" }, ARCHIVE, null);
-		const both = publish(
-			newer,
-			{ ...SWIFT, name: "Old" },
-			{ size: 8, sha256: "b".repeat(64) },
-			null,
+		expect(catalog.extensions[0]?.name).toBe("0.10.0");
+		expect(catalog.extensions[0]?.versions.map(({ version }) => version)).toEqual(["0.10.0"]);
+		expect(() => publish(catalog, { ...SWIFT, version: "0.9.0" }, ARCHIVE, null)).toThrow(
+			"older than the published 0.10.0",
 		);
-		expect(both.extensions[0]?.name).toBe("New");
 	});
 
 	it("refuses to change a published version", () => {
@@ -57,6 +46,15 @@ describe("publish", () => {
 		expect(() => publish(catalog, SWIFT, { size: 8, sha256: "b".repeat(64) }, null)).toThrow(
 			"raise its version",
 		);
+	});
+});
+
+describe("outdatedArchives", () => {
+	it("names old archives only, and nothing that is not an archive", () => {
+		const catalog = publish(EMPTY, { ...SWIFT, version: "0.2.0" }, ARCHIVE, null);
+		const old = "archives/swift/swift-0.1.0.tar.gz";
+		const keys = [old, "archives/swift/swift-0.2.0.tar.gz", "archives/notes.txt", "backup"];
+		expect(outdatedArchives(catalog, keys)).toEqual([old]);
 	});
 });
 

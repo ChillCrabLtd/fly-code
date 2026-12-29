@@ -10,6 +10,7 @@
 		"format": "vp fmt",
 		"test": "vp test run",
 		"publish:local": "bun scripts/publish.ts --local",
+		"prune": "bun scripts/prune.ts",
 		"release": "bun scripts/publish.ts && cf deploy"
 	},
 	"devDependencies": {

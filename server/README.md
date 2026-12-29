@@ -2,13 +2,13 @@
 
 One Cloudflare Worker for `flycode.chillcrab.com`: the website and the API that the editor downloads its official extensions from.
 
-| Address                                       | What it is                                                                           | Served by                                            |
-| --------------------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------- |
-| `/`                                           | The website                                                                          | Static asset                                         |
-| `/oauth/client-metadata.json`                 | Identifies the editor when somebody signs in to an MCP server                        | Static asset                                         |
-| `/api/v1/extensions.json`                     | The catalog: every extension with all its published versions, sizes and SHA-256 sums | Static asset                                         |
-| `/api/v1/icons/<id>.svg`                      | Icons                                                                                | Static asset                                         |
-| `/api/v1/archives/<id>/<id>-<version>.tar.gz` | The extensions themselves                                                            | The Worker, from the R2 bucket `fly-code-extensions` |
+| Address                                       | What it is                                                                 | Served by                                            |
+| --------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `/`                                           | The website                                                                | Static asset                                         |
+| `/oauth/client-metadata.json`                 | Identifies the editor when somebody signs in to an MCP server              | Static asset                                         |
+| `/api/v1/extensions.json`                     | The catalog: every extension with its newest version, size and SHA-256 sum | Static asset                                         |
+| `/api/v1/icons/<id>.svg`                      | Icons                                                                      | Static asset                                         |
+| `/api/v1/archives/<id>/<id>-<version>.tar.gz` | The extensions themselves                                                  | The Worker, from the R2 bucket `fly-code-extensions` |
 
 Paths in the catalog are relative to the catalog. Its `format` only changes when older versions of the editor could not read it any more, and then under a new `/api/v2/`.
 
@@ -41,13 +41,14 @@ bun run check          # formatting, lint and types
 <id>/icon.svg           optional
 ```
 
-`scripts/publish.ts` checks these folders, uploads the archives and adds them to `public/api/v1/extensions.json`. That file is the record of everything that was ever published, so commit it. A published version never changes: the script refuses different content for the same version, and the version has to be raised instead.
+`scripts/publish.ts` checks these folders, uploads the archives and adds them to `public/api/v1/extensions.json`. That file is the record of what is published, so commit it. Only the newest version of each extension is kept. A published version never changes: the script refuses different content for the same version, and the version has to be raised instead.
 
 ```sh
 bun run publish:local    # to try it with `bun run dev`; do not commit the changed catalog
 bun run release          # uploads to R2, then deploys the Worker with the new catalog
+bun run prune            # afterwards, deletes the archives of old versions from R2
 ```
 
-The archives go first, so the catalog never names one that cannot be downloaded.
+The archives go first and old ones are deleted last, so the catalog never names one that cannot be downloaded. `prune` stops if the published catalog is not the one in this folder.
 
 The bucket and the domain exist since the first release. To set up another account: `bunx cf auth login`, R2 switched on for the account, and `bunx cf r2 buckets create --name fly-code-extensions`. The domain `chillcrab.com` has to be a zone of the same account. The account is set in `cloudflare.config.ts`; the ID is not a secret.

@@ -32,7 +32,7 @@ use project::{
 };
 use settings::Settings as _;
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
-use theme_settings::ThemeSettings;
+use theme_settings::{ThemeSettings, adjusted_font_size};
 use ui::{Divider, TintColor, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
@@ -596,7 +596,7 @@ impl FileDiffPane {
         }
     }
 
-    fn shrink_editors(&self, cx: &mut Context<Self>) {
+    fn resize_code(&self, cx: &mut Context<Self>) {
         let editors = match (&self.content, &self.diff_editor) {
             (Content::File { editor, .. } | Content::Conflict { editor, .. }, _) => {
                 vec![editor.clone()]
@@ -610,7 +610,7 @@ impl FileDiffPane {
             _ => Vec::new(),
         };
         for editor in editors {
-            shrink_code(&editor, cx);
+            match_row_text_size(&editor, cx);
         }
     }
 
@@ -979,9 +979,12 @@ fn render_message(message: SharedString) -> AnyElement {
         .into_any_element()
 }
 
-/// Makes the code in an editor one pixel smaller than in tabs, as it is only a part of a view.
-fn shrink_code(editor: &Entity<Editor>, cx: &mut App) {
-    let font_size = ThemeSettings::get_global(cx).buffer_font_size(cx) - px(1.);
+/// Makes the code in an editor as large as the text of the rows around it. It still follows the
+/// zoom of code.
+fn match_row_text_size(editor: &Entity<Editor>, cx: &mut App) {
+    let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
+    let row_text_size = TextSize::Small.rems(cx).to_pixels(ui_font_size);
+    let font_size = adjusted_font_size(row_text_size, cx);
     let refinement = TextStyleRefinement {
         font_size: Some(font_size.into()),
         ..Default::default()
@@ -1255,7 +1258,7 @@ impl Focusable for FileDiffPane {
 
 impl Render for FileDiffPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.shrink_editors(cx);
+        self.resize_code(cx);
         let source = self.shown.clone();
         v_flex()
             .key_context("GitFileDiff")
