@@ -6,6 +6,9 @@ version = "0.1.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
 
+[package.metadata.cargo-shear]
+ignored = ["rust-embed"]
+
 [lints]
 workspace = true
 
@@ -104,6 +107,3 @@ zlog.workspace = true
 
 [build-dependencies]
 toml_edit.workspace = true
-
-[package.metadata.cargo-shear]
-ignored = ["rust-embed"]

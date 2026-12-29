@@ -953,7 +953,6 @@ mod tests {
     use collections::HashMap;
     use editor::test::editor_test_context::assert_state_with_diff;
     use git::status::{FileStatus, TrackedStatus, UnmergedStatus, UnmergedStatusCode};
-    use gpui::Action as _;
     use gpui::TestAppContext;
     use project::FakeFs;
     use serde_json::json;

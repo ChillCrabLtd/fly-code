@@ -1987,6 +1987,7 @@ mod tests {
             commit_timestamp: 0,
             author_email: "dino@zed.dev".into(),
             author_name: "dino".into(),
+            committer: Default::default(),
         };
 
         let make_file = |name: &str| {

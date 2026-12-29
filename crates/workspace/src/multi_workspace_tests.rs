@@ -6,7 +6,7 @@ use client::proto;
 use fs::{FakeFs, Fs};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
-use settings::{Settings, SettingsStore};
+use settings::SettingsStore;
 use util::path;
 
 fn init_test(cx: &mut TestAppContext) {

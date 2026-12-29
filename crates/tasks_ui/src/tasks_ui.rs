@@ -535,15 +535,13 @@ mod tests {
     };
 
     use editor::{Editor, MultiBufferOffset, SelectionEffects};
-    use gpui::{AppContext as _, Entity, TestAppContext, UpdateGlobal, VisualTestContext};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
     use language::{Language, LanguageConfig};
-    use managed_resources::ManagedResourceStore;
     use project::{
         BasicContextProvider, FakeFs, Inventory, Project, TaskContexts, TaskSourceKind, WorktreeId,
-        task_store::{TaskSettingsLocation, TaskStore},
+        task_store::TaskSettingsLocation,
     };
     use serde_json::json;
-    use settings::SettingsStore;
     use task::{ResolvedTask, TaskContext, TaskTemplate, TaskVariables, VariableName};
     use ui::VisualContext;
     use util::{path, rel_path::rel_path};

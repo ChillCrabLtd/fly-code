@@ -61,7 +61,7 @@ use project::{
     Event, TaskContexts,
     git_store::{GitStoreEvent, Repository, RepositoryEvent, StatusEntry, pending_op},
     search::{SearchQuery, SearchResult, SearchScope},
-    task_store::{TaskSettingsLocation, TaskStore},
+    task_store::TaskSettingsLocation,
     *,
 };
 use rand::{Rng as _, rngs::StdRng};

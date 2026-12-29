@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
 
+[package.metadata.cargo-shear]
+ignored = ["tracing"]
+
 [lints]
 workspace = true
 
@@ -72,11 +75,9 @@ project = { workspace = true, features = ["test-support"] }
 remote = { workspace = true, features = ["test-support"] }
 reqwest_client.workspace = true
 theme = { workspace = true, features = ["test-support"] }
+theme_settings.workspace = true
 zlog.workspace = true
 
 [[bench]]
 name = "extension_compilation_benchmark"
 harness = false
-
-[package.metadata.cargo-shear]
-ignored = ["tracing"]

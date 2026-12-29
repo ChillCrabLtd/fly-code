@@ -396,6 +396,20 @@ mod tests {
         }
     }
 
+    /// The first answer to `initialize`, unless its envelope is malformed.
+    fn initialization_response(
+        log: &AcpDebugLog,
+    ) -> Option<Result<Option<serde_json::Value>, Error>> {
+        let state = log.state.lock().unwrap();
+        let response = state.initialization.as_ref()?.response.as_ref()?;
+        match &response.message.message {
+            AcpDebugMessageContent::Response { result, .. } if response.valid_envelope => {
+                Some(result.clone())
+            }
+            _ => None,
+        }
+    }
+
     #[test]
     fn malformed_initialization_envelopes_never_become_fallback_evidence() {
         for response in [
@@ -411,13 +425,13 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":"initialize","method":"initialize","params":{"protocolVersion":2}}"#,
             );
             log.record_line(AcpDebugMessageDirection::Incoming, response);
-            assert!(log.initialization_response().is_none(), "{response}");
+            assert!(initialization_response(&log).is_none(), "{response}");
             log.record_line(
                 AcpDebugMessageDirection::Incoming,
                 r#"{"jsonrpc":"2.0","id":"initialize","result":{"protocolVersion":1}}"#,
             );
             assert!(
-                log.initialization_response().is_none(),
+                initialization_response(&log).is_none(),
                 "invalid first response must not be replaced"
             );
             assert_eq!(log.subscribe().0.len(), 3, "diagnostics remain visible");
@@ -435,7 +449,7 @@ mod tests {
             AcpDebugMessageDirection::Incoming,
             r#"{"jsonrpc":"2.0","id":"unrelated","result":{"protocolVersion":1}}"#,
         );
-        assert!(log.initialization_response().is_none());
+        assert!(initialization_response(&log).is_none());
         log.record_line(
             AcpDebugMessageDirection::Incoming,
             r#"{"jsonrpc":"2.0","id":"initialize","error":{"code":-32022,"message":"Unsupported","data":{"requested":2,"supported":[1]}}}"#,
@@ -450,8 +464,7 @@ mod tests {
                 r#"{"jsonrpc":"2.0","method":"_noise"}"#,
             );
         }
-        let error = log
-            .initialization_response()
+        let error = initialization_response(&log)
             .expect("retained initialization")
             .expect_err("first response wins");
         assert_eq!(error.code, Error::new(-32022, "").code);

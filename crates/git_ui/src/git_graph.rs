@@ -4887,7 +4887,6 @@ mod tests {
     use smallvec::{SmallVec, smallvec};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn fit_widths(
         widths: &[Pixels],

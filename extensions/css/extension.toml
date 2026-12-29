@@ -1,7 +1,7 @@
 id = "css"
 name = "CSS"
 description = "CSS, with vscode-css-language-server."
-version = "0.1.0"
+version = "0.1.1"
 schema_version = 1
 authors = ["Fly Code contributors"]
 repository = "https://github.com/ChillCrabLtd/fly-code"

@@ -329,9 +329,10 @@ mod tests {
             shown.extend(history.add_commits(std::slice::from_ref(commit), &folded));
         }
         let again = history.refold(&folded);
-        assert_eq!(shown, again);
         let index = |commit: &Arc<InitialGraphCommitData>| commit.sha.as_bytes()[0] as usize;
-        (history, shown.iter().map(index).collect())
+        let shown = shown.iter().map(index).collect::<Vec<_>>();
+        assert_eq!(again.iter().map(index).collect::<Vec<_>>(), shown);
+        (history, shown)
     }
 
     #[test]

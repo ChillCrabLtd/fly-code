@@ -7,6 +7,45 @@ publish.workspace = true
 license = "GPL-3.0-or-later"
 default-run = "flycode"
 
+[package.metadata.bundle-dev]
+icon = ["resources/app-icon-dev@2x.png", "resources/app-icon-dev.png"]
+identifier = "dev.flycode.FlyCode-Dev"
+name = "Fly Code Dev"
+category = "Developer Tool"
+osx_minimum_system_version = "12.0"
+osx_info_plist_exts = ["resources/info/*"]
+osx_url_schemes = ["flycode"]
+
+[package.metadata.bundle-nightly]
+icon = ["resources/app-icon-nightly@2x.png", "resources/app-icon-nightly.png"]
+identifier = "dev.flycode.FlyCode-Nightly"
+name = "Fly Code Nightly"
+category = "Developer Tool"
+osx_minimum_system_version = "12.0"
+osx_info_plist_exts = ["resources/info/*"]
+osx_url_schemes = ["flycode"]
+
+[package.metadata.bundle-preview]
+icon = ["resources/app-icon-preview@2x.png", "resources/app-icon-preview.png"]
+identifier = "dev.flycode.FlyCode-Preview"
+name = "Fly Code Preview"
+category = "Developer Tool"
+osx_minimum_system_version = "12.0"
+osx_info_plist_exts = ["resources/info/*"]
+osx_url_schemes = ["flycode"]
+
+[package.metadata.bundle-stable]
+icon = ["resources/app-icon@2x.png", "resources/app-icon.png"]
+identifier = "dev.flycode.FlyCode"
+name = "Fly Code"
+category = "Developer Tool"
+osx_minimum_system_version = "12.0"
+osx_info_plist_exts = ["resources/info/*"]
+osx_url_schemes = ["flycode"]
+
+[package.metadata.cargo-shear]
+ignored = ["profiling", "tracing"]
+
 [lints]
 workspace = true
 
@@ -174,6 +213,9 @@ windows_resources.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 sandbox_linux.workspace = true
 
+[target.'cfg(target_os = "linux")'.build-dependencies]
+pkg-config = "0.3.22"
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 gpui = { workspace = true, features = ["profiler", "wayland", "x11"] }
 ashpd = { workspace = true, features = ["notification"] }
@@ -181,10 +223,6 @@ image.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.build-dependencies]
 image.workspace = true
-
-
-[target.'cfg(target_os = "linux")'.build-dependencies]
-pkg-config = "0.3.22"
 
 [dev-dependencies]
 activity_indicator = { workspace = true, features = ["test-support"] }
@@ -206,43 +244,3 @@ workspace = { workspace = true, features = ["test-support"] }
 image.workspace = true
 search = { workspace = true, features = ["test-support"] }
 repl = { workspace = true, features = ["test-support"] }
-
-
-[package.metadata.bundle-dev]
-icon = ["resources/app-icon-dev@2x.png", "resources/app-icon-dev.png"]
-identifier = "dev.flycode.FlyCode-Dev"
-name = "Fly Code Dev"
-category = "Developer Tool"
-osx_minimum_system_version = "12.0"
-osx_info_plist_exts = ["resources/info/*"]
-osx_url_schemes = ["flycode"]
-
-[package.metadata.bundle-nightly]
-icon = ["resources/app-icon-nightly@2x.png", "resources/app-icon-nightly.png"]
-identifier = "dev.flycode.FlyCode-Nightly"
-name = "Fly Code Nightly"
-category = "Developer Tool"
-osx_minimum_system_version = "12.0"
-osx_info_plist_exts = ["resources/info/*"]
-osx_url_schemes = ["flycode"]
-
-[package.metadata.bundle-preview]
-icon = ["resources/app-icon-preview@2x.png", "resources/app-icon-preview.png"]
-identifier = "dev.flycode.FlyCode-Preview"
-name = "Fly Code Preview"
-category = "Developer Tool"
-osx_minimum_system_version = "12.0"
-osx_info_plist_exts = ["resources/info/*"]
-osx_url_schemes = ["flycode"]
-
-[package.metadata.bundle-stable]
-icon = ["resources/app-icon@2x.png", "resources/app-icon.png"]
-identifier = "dev.flycode.FlyCode"
-name = "Fly Code"
-category = "Developer Tool"
-osx_minimum_system_version = "12.0"
-osx_info_plist_exts = ["resources/info/*"]
-osx_url_schemes = ["flycode"]
-
-[package.metadata.cargo-shear]
-ignored = ["profiling", "tracing"]

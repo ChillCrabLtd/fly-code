@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
 
+[package.metadata.cargo-shear]
+ignored = ["tracing"]
+
 [lints]
 workspace = true
 
@@ -111,6 +114,3 @@ criterion.workspace = true
 [[bench]]
 name = "highlight_map"
 harness = false
-
-[package.metadata.cargo-shear]
-ignored = ["tracing"]

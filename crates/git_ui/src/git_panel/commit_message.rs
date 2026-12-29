@@ -83,7 +83,10 @@ impl GitPanel {
         });
     }
 
-    fn serialized_commit_messages(&self, cx: &App) -> BTreeMap<String, SerializedCommitMessage> {
+    pub(super) fn serialized_commit_messages(
+        &self,
+        cx: &App,
+    ) -> BTreeMap<String, SerializedCommitMessage> {
         let active_work_directory_abs_path = self.active_repository.as_ref().map(|repository| {
             repository
                 .read(cx)

@@ -3545,7 +3545,7 @@ async fn test_create_directory_during_initial_scan(cx: &mut TestAppContext) {
     let snapshot1 = tree.update(cx, |tree, cx| {
         let tree = tree.as_local_mut().unwrap();
         let snapshot = Arc::new(Mutex::new(tree.snapshot()));
-        tree.as_local_mut().unwrap().observe_updates(0, cx, {
+        tree.observe_updates(0, cx, {
             let snapshot = snapshot.clone();
             let settings = tree.settings();
             move |update| {

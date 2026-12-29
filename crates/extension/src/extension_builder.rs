@@ -237,6 +237,13 @@ impl ExtensionBuilder {
 
         log::info!("compiling Rust crate for extension {extension_dir:?}");
         let target_dir = self.cache_dir.join("target");
+        self.remove_compiled_crate(
+            extension_dir,
+            &cargo_toml.package.name,
+            &target_dir,
+            options,
+        )
+        .await?;
         let mut command = util::command::new_command("cargo");
         command
             .args(["build", "--target", RUST_TARGET])
@@ -288,6 +295,41 @@ impl ExtensionBuilder {
 
         log::info!("extension {extension_dir:?} written to {extension_file:?}");
 
+        Ok(())
+    }
+
+    /// Makes Cargo compile the crate of an extension from its own sources.
+    ///
+    /// Cargo identifies a crate by its name and its path in the workspace, so in the shared
+    /// directory it takes the result of another folder with the same crate for up to date.
+    async fn remove_compiled_crate(
+        &self,
+        extension_dir: &Path,
+        crate_name: &str,
+        target_dir: &Path,
+        options: &CompileExtensionOptions,
+    ) -> Result<()> {
+        if !target_dir.exists() {
+            return Ok(());
+        }
+        let mut command = util::command::new_command("cargo");
+        command
+            .args(["clean", "--package", crate_name, "--target", RUST_TARGET])
+            .arg("--target-dir")
+            .arg(target_dir);
+        if options.release {
+            command.arg("--release");
+        }
+        let output = command
+            .current_dir(extension_dir)
+            .output()
+            .await
+            .context("running `cargo clean`")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "failed to remove the previous build of {crate_name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 

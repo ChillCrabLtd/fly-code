@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
 
+[package.metadata.cargo-shear]
+ignored = ["tracing"]
+
 [lints]
 workspace = true
 
@@ -132,6 +135,3 @@ unindent.workspace = true
 util = { workspace = true, features = ["test-support"] }
 worktree = { workspace = true, features = ["test-support"] }
 remote = { workspace = true, features = ["test-support"] }
-
-[package.metadata.cargo-shear]
-ignored = ["tracing"]

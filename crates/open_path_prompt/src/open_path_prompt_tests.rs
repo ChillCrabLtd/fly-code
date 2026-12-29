@@ -8,7 +8,7 @@ use gpui::{AppContext, Entity, KeyBinding, PathPromptOptions, TestAppContext, Vi
 use picker::{Picker, PickerDelegate};
 use project::{DirectoryLister, Project};
 use serde_json::json;
-use settings::{Settings, SettingsStore};
+use settings::SettingsStore;
 use util::{path, paths::PathStyle};
 use workspace::{
     AppState, MultiWorkspace, OpenOptions, OpenPathPromptMode, Workspace, item::test::TestItem,

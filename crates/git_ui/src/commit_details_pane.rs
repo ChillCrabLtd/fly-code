@@ -1658,6 +1658,7 @@ mod tests {
                 ..Default::default()
             },
             files: files.into_iter().map(Arc::new).collect(),
+            old_paths: OldPaths::default(),
         }
     }
 
@@ -1874,12 +1875,6 @@ mod tests {
 
         show(None, &[], cx);
         assert_eq!(shown(cx), None);
-    }
-
-    #[test]
-    fn test_ref_label() {
-        let labels = ["HEAD -> main", "tag: v1.0", "origin/main"].map(|it| ref_label(&it.into()));
-        assert_eq!(labels, ["main", "v1.0", "origin/main"]);
     }
 
     #[gpui::test]

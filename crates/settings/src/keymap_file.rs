@@ -1383,7 +1383,6 @@ impl Action for ActionSequence {
 
 #[cfg(test)]
 mod tests {
-    use collections::HashMap;
     use gpui::{Action, App, DummyKeyboardMapper, KeybindingKeystroke, Keystroke, Unbind};
     use serde_json::Value;
     use unindent::Unindent;

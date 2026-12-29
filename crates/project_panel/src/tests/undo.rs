@@ -1,6 +1,5 @@
 #![cfg(test)]
 
-use client::proto;
 use collections::HashSet;
 use editor::Editor;
 use fs::{FakeFs, Fs};

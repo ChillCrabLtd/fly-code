@@ -6,7 +6,6 @@ use acp_thread::{
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result, anyhow};
 use futures::{FutureExt, StreamExt, channel::mpsc, channel::oneshot, select};
-use gpui::AppContext;
 use gpui::{Entity, Task, TestAppContext};
 use indoc::indoc;
 use project::{FakeFs, Project};

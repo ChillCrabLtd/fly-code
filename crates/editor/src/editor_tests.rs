@@ -23,7 +23,7 @@ use futures::{
 };
 use gpui::{
     BackgroundExecutor, DismissEvent, Task, TaskExt, TestAppContext, UpdateGlobal,
-    VisualTestContext, WindowBounds, WindowOptions, div,
+    VisualTestContext, div,
 };
 use indoc::{formatdoc, indoc};
 use language::{

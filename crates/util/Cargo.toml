@@ -6,7 +6,6 @@ publish = false
 license = "Apache-2.0"
 description = "A collection of utility structs and functions used by Fly Code and GPUI"
 
-
 [lints]
 workspace = true
 
@@ -58,6 +57,9 @@ libc.workspace = true
 nix = { workspace = true, features = ["resource", "user"] }
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+which.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2.workspace = true
 which.workspace = true
@@ -71,6 +73,3 @@ rand.workspace = true
 tempfile.workspace = true
 util_macros.workspace = true
 path = { workspace = true, features = ["test-support"] }
-
-[target.'cfg(unix)'.dev-dependencies]
-which.workspace = true

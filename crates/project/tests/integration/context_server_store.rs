@@ -202,7 +202,7 @@ async fn test_context_server_maintain_servers_loop(cx: &mut TestAppContext) {
 
     let executor = cx.executor();
     let store = project.read_with(cx, |project, _| project.context_server_store());
-    store.update(cx, |store, cx| {
+    store.update(cx, |store, _| {
         store.set_context_server_factory(Box::new(move |id, _| {
             Arc::new(ContextServer::new(
                 id.clone(),
@@ -1132,7 +1132,7 @@ fn set_http_context_server_configuration(server_id: &ContextServerId, cx: &mut T
 /// to `respond_to_mcp_message` by the JSON-RPC message in the request body.
 fn set_fake_mcp_http_client(
     cx: &mut TestAppContext,
-    respond_to_mcp_message: impl Fn(&str) -> Result<Response<http_client::AsyncBody>>
+    respond_to_mcp_message: impl Fn(&str) -> anyhow::Result<Response<http_client::AsyncBody>>
     + Send
     + Sync
     + 'static,

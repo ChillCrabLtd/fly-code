@@ -3761,6 +3761,7 @@ dependencies = [
  "task",
  "tempfile",
  "theme",
+ "theme_settings",
  "thiserror 2.0.21",
  "toml",
  "tracing",

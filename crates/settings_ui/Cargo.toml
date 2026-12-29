@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
 
+[package.metadata.cargo-shear]
+ignored = ["component"]
+
 [lints]
 workspace = true
 
@@ -65,6 +68,3 @@ project = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 workspace = { workspace = true, features = ["test-support"] }
-
-[package.metadata.cargo-shear]
-ignored = ["component"]

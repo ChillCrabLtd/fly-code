@@ -6,7 +6,7 @@ use notifications::status_toast::StatusToast;
 use project::git_store::GitStore;
 use serde_json::json;
 use settings::SettingsStore;
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
 use theme::LoadThemes;
 use util::path;
 use workspace::MultiWorkspace;

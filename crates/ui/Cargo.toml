@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
 
+[package.metadata.cargo-shear]
+ignored = ["log"]
+
 [lints]
 workspace = true
 
@@ -35,9 +38,6 @@ gpui_util.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
 theme_settings.workspace = true
-
-[package.metadata.cargo-shear]
-ignored = ["log"]
 
 [features]
 default = []

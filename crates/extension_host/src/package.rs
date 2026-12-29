@@ -206,7 +206,7 @@ mod tests {
     #[gpui::test]
     async fn test_loading_checks_the_extension(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
-        let fs: Arc<dyn Fs> = Arc::new(RealFs::new(None, cx.executor()));
+        let fs: Arc<dyn Fs> = RealFs::new(None, cx.executor());
         let load = async |manifest: &str| {
             let directory = tempfile::tempdir().unwrap();
             let language = directory.path().join("languages/test");

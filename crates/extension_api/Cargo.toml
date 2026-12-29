@@ -9,6 +9,12 @@ edition.workspace = true
 publish = false
 license = "Apache-2.0"
 
+[package.metadata.component]
+target = { path = "wit" }
+
+[package.metadata.cargo-shear]
+ignored-paths = ["wit/since_v*/settings.rs"]
+
 [lints]
 workspace = true
 
@@ -21,9 +27,3 @@ doctest = false
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 wit-bindgen = "0.41"
-
-[package.metadata.component]
-target = { path = "wit" }
-
-[package.metadata.cargo-shear]
-ignored-paths = ["wit/since_v*/settings.rs"]
