@@ -1,11 +1,12 @@
 //! Finds the skills that agents can read from disk: folders with a `SKILL.md`.
 
-use crate::Scope;
+use crate::{Scope, claude_plugins, owners};
 use anyhow::{Context as _, Result, bail};
 use collections::HashMap;
 use fs::{CopyOptions, Fs};
 use futures::StreamExt as _;
 use gpui::SharedString;
+use project::AgentId;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use util::paths::PathExt as _;
@@ -13,6 +14,8 @@ use util::paths::PathExt as _;
 pub const SKILL_FILE: &str = "SKILL.md";
 /// Where Fly Code creates skills, below a project or the home directory.
 pub const SKILLS_DIR: &str = ".agents/skills";
+/// Where Claude keeps the skills of a claude.ai account, in one folder for each account.
+const CLAUDE_SYNCED_DIR: &str = "synced";
 const MAX_NAME_LENGTH: usize = 64;
 const MAX_DESCRIPTION_LENGTH: usize = 1024;
 
@@ -58,6 +61,10 @@ pub struct Skill {
     pub folder: PathBuf,
     /// The skills directories that lead to this folder. All but the first are links to it.
     pub locations: Vec<PathBuf>,
+    /// Whose directories the locations are in.
+    owners: Vec<String>,
+    /// Where an agent got the skill from, if it installs and updates the skill by itself.
+    pub source: Option<SharedString>,
     pub problems: Vec<Problem>,
     /// The folder is only a link to the real one.
     pub is_link: bool,
@@ -79,9 +86,31 @@ impl Skill {
             .any(|problem| matches!(problem, Problem::Error(_)))
     }
 
+    /// Whether the agent looks for skills in one of the locations. What an agent installs by
+    /// itself is only for that agent.
+    pub fn is_for(&self, agent: &AgentId) -> bool {
+        self.owners.iter().any(|owner| {
+            if self.source.is_some() {
+                owners::owns(agent, owner)
+            } else {
+                owners::reads(agent, owner, self.scope)
+            }
+        })
+    }
+
     pub fn folder_name(&self) -> String {
         file_name(&self.folder)
     }
+}
+
+/// A directory with a folder for every skill.
+struct SkillDirectory {
+    scope: Scope,
+    path: PathBuf,
+    owner: String,
+    /// The name that the agent puts before the names of the skills.
+    prefix: Option<String>,
+    source: Option<SharedString>,
 }
 
 /// What a scan found, and the directories to watch for changes.
@@ -93,14 +122,25 @@ pub struct SkillScan {
 
 pub async fn scan(fs: &dyn Fs, roots: &Roots) -> SkillScan {
     let mut scan = SkillScan::default();
+    let mut directories = Vec::new();
     for (scope, root) in roots.iter() {
-        for directory in skill_directories(fs, root, scope).await {
-            for folder in skill_folders(fs, &directory).await {
-                let skill = load_skill(fs, scope, folder, &directory).await;
-                add_skill(&mut scan.skills, skill);
-            }
-            scan.directories.push(directory);
+        directories.extend(skill_directories(fs, root, scope).await);
+    }
+    for plugin in claude_plugins::find(fs, roots).await {
+        directories.push(SkillDirectory {
+            scope: plugin.scope,
+            path: plugin.skills,
+            owner: owners::CLAUDE.into(),
+            prefix: Some(plugin.name),
+            source: Some(format!("Plugin {}", plugin.id).into()),
+        });
+    }
+    for directory in directories {
+        for folder in skill_folders(fs, &directory).await {
+            let skill = load_skill(fs, folder, &directory).await;
+            add_skill(&mut scan.skills, skill);
         }
+        scan.directories.push(directory.path);
     }
     find_same_names(&mut scan.skills);
     scan.skills
@@ -110,7 +150,7 @@ pub async fn scan(fs: &dyn Fs, roots: &Roots) -> SkillScan {
 
 /// Every agent keeps its skills in a `skills` folder of its own dot directory, so all of
 /// them are searched. The shared location comes first.
-async fn skill_directories(fs: &dyn Fs, root: &Path, scope: Scope) -> Vec<PathBuf> {
+async fn skill_directories(fs: &dyn Fs, root: &Path, scope: Scope) -> Vec<SkillDirectory> {
     let mut parents = child_directories(fs, root, |name| {
         name.starts_with('.') && name != ".Trash" && name != ".git"
     })
@@ -127,7 +167,36 @@ async fn skill_directories(fs: &dyn Fs, root: &Path, scope: Scope) -> Vec<PathBu
         }
     }
     directories.sort_by_key(|directory| (*directory != shared, directory.clone()));
-    directories
+
+    let mut found = Vec::new();
+    for path in directories {
+        let owner = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(owners::owner)
+            .unwrap_or_default()
+            .to_string();
+        let synced = if owner == owners::CLAUDE {
+            child_directories(fs, &path.join(CLAUDE_SYNCED_DIR), |_| true).await
+        } else {
+            Vec::new()
+        };
+        found.push(SkillDirectory {
+            scope,
+            path,
+            owner: owner.clone(),
+            prefix: None,
+            source: None,
+        });
+        found.extend(synced.into_iter().map(|path| SkillDirectory {
+            scope,
+            path,
+            owner: owner.clone(),
+            prefix: None,
+            source: Some("Synced from claude.ai".into()),
+        }));
+    }
+    found
 }
 
 async fn child_directories(
@@ -152,16 +221,18 @@ async fn child_directories(
 }
 
 /// The folders in a skills directory that are, or should be, skills. A folder without a
-/// `SKILL.md` can also group skills one level below it.
-async fn skill_folders(fs: &dyn Fs, directory: &Path) -> Vec<PathBuf> {
+/// `SKILL.md` can also group skills one level below it, except for Claude, which ignores them.
+async fn skill_folders(fs: &dyn Fs, directory: &SkillDirectory) -> Vec<PathBuf> {
+    let is_claude = directory.owner == owners::CLAUDE;
     let mut folders = Vec::new();
-    for folder in child_directories(fs, directory, |_| true).await {
+    let is_included = |name: &str| !is_claude || name != CLAUDE_SYNCED_DIR;
+    for folder in child_directories(fs, &directory.path, is_included).await {
         if fs.is_file(&folder.join(SKILL_FILE)).await {
             folders.push(folder);
             continue;
         }
         let mut nested = Vec::new();
-        for child in child_directories(fs, &folder, |_| true).await {
+        for child in child_directories(fs, &folder, |_| !is_claude).await {
             if fs.is_file(&child.join(SKILL_FILE)).await {
                 nested.push(child);
             }
@@ -176,7 +247,7 @@ async fn skill_folders(fs: &dyn Fs, directory: &Path) -> Vec<PathBuf> {
     folders
 }
 
-async fn load_skill(fs: &dyn Fs, scope: Scope, folder: PathBuf, directory: &Path) -> Skill {
+async fn load_skill(fs: &dyn Fs, folder: PathBuf, directory: &SkillDirectory) -> Skill {
     let folder_name = file_name(&folder);
     let real_folder = fs
         .canonicalize(&folder)
@@ -202,20 +273,25 @@ async fn load_skill(fs: &dyn Fs, scope: Scope, folder: PathBuf, directory: &Path
             }
         }
     };
+    let name = front_matter
+        .name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(folder_name);
     Skill {
-        scope,
-        name: front_matter
-            .name
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or(folder_name)
-            .into(),
+        scope: directory.scope,
+        name: match &directory.prefix {
+            Some(prefix) => format!("{prefix}:{name}").into(),
+            None => name.into(),
+        },
         description: front_matter
             .description
             .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|text| !text.is_empty())
             .map(Into::into),
         folder,
-        locations: vec![directory.to_path_buf()],
+        locations: vec![directory.path.clone()],
+        owners: vec![directory.owner.clone()],
+        source: directory.source.clone(),
         problems,
         is_link,
         same_name: Vec::new(),
@@ -236,6 +312,7 @@ fn add_skill(skills: &mut Vec<Skill>, mut skill: Skill) {
         std::mem::swap(known, &mut skill);
     }
     known.locations.append(&mut skill.locations);
+    known.owners.append(&mut skill.owners);
 }
 
 fn find_same_names(skills: &mut [Skill]) {
@@ -458,6 +535,21 @@ mod tests {
             json!({
                 ".agents": { "skills": { "review": { "SKILL.md": VALID } } },
                 ".tool": { "skills": { ".system": { "built-in": { "SKILL.md": VALID } } } },
+                ".claude": {
+                    "skills": {
+                        "group": { "nested": { "SKILL.md": VALID } },
+                        "synced": { "account": { "review": { "SKILL.md": VALID } } },
+                    },
+                    "settings.json": r#"{ "enabledPlugins": { "a@market": true, "b@market": false } }"#,
+                    "plugins": {
+                        "installed_plugins.json": r#"{ "plugins": {
+                            "a@market": [{ "installPath": "/home/.claude/plugins/a" }],
+                            "b@market": [{ "installPath": "/home/.claude/plugins/b" }]
+                        } }"#,
+                        "a": { "skills": { "review": { "SKILL.md": VALID } } },
+                        "b": { "skills": { "review": { "SKILL.md": VALID } } },
+                    },
+                },
                 ".config": { "other": { "skills": {} } },
             }),
         )
@@ -480,8 +572,11 @@ mod tests {
             [
                 "/project/.agents/skills",
                 "/home/.agents/skills",
+                "/home/.claude/skills",
+                "/home/.claude/skills/synced/account",
                 "/home/.config/other/skills",
                 "/home/.tool/skills",
+                "/home/.claude/plugins/a/skills",
             ]
             .map(PathBuf::from)
         );
@@ -496,12 +591,40 @@ mod tests {
                 "/project/.agents/skills/empty",
                 "/project/.agents/skills/group/nested",
                 "/project/.agents/skills/review",
+                "/home/.claude/plugins/a/skills/review",
+                "/home/.claude/skills/group",
                 "/home/.agents/skills/review",
+                "/home/.claude/skills/synced/account/review",
                 "/home/.tool/skills/.system/built-in",
             ]
         );
         assert!(!scan.skills[0].is_usable());
-        assert_eq!(scan.skills[3].locations.len(), 2);
+        assert_eq!(scan.skills[3].name.as_ref(), "a:review");
+        assert_eq!(scan.skills[5].locations.len(), 2);
+        let usable_by = |agent: &str| {
+            let agent = AgentId::new(agent.to_string());
+            scan.skills
+                .iter()
+                .filter(|skill| skill.is_usable() && skill.is_for(&agent))
+                .map(|skill| skill.folder.to_str().expect("path"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            usable_by("claude-acp"),
+            [
+                "/home/.claude/plugins/a/skills/review",
+                "/home/.claude/skills/synced/account/review",
+            ]
+        );
+        assert_eq!(
+            usable_by("tool-acp"),
+            [
+                "/project/.agents/skills/group/nested",
+                "/project/.agents/skills/review",
+                "/home/.agents/skills/review",
+                "/home/.tool/skills/.system/built-in",
+            ]
+        );
         assert!(
             scan.skills[2]
                 .same_name

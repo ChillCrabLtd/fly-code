@@ -83,9 +83,9 @@ impl AgentManager {
         let row = RowId::Skill(skill.folder.clone());
         let roots = self.context.read(cx).roots(cx);
         let location = skill
-            .locations
-            .first()
-            .map(|location| display_path(location, &roots))
+            .source
+            .clone()
+            .or_else(|| Some(display_path(skill.locations.first()?, &roots)))
             .unwrap_or_default();
         let (icon, color) = if skill.is_usable() {
             (IconName::Book, Color::Muted)
@@ -168,7 +168,9 @@ impl AgentManager {
                                     .size(LabelSize::XSmall)
                                     .color(Color::Muted),
                             )
-                            .tooltip(Tooltip::text(tooltip))
+                        })
+                        .when(other_locations > 0 || skill.source.is_some(), |this| {
+                            this.tooltip(Tooltip::text(tooltip))
                         }),
                 )
             })
@@ -205,6 +207,7 @@ impl AgentManager {
         let delete = self.menu_handler(&row, cx, |this, window, cx| {
             this.remove(&Remove, window, cx);
         });
+        let can_delete = skill.source.is_none();
         let path = skill.folder.to_string_lossy().into_owned();
         let focus_handle = self.list_focus.clone();
         Some(ContextMenu::build(window, cx, move |menu, _, _| {
@@ -230,8 +233,10 @@ impl AgentManager {
                         copy,
                     )
                 })
-                .separator()
-                .entry("Move to Trash…", Some(Box::new(Remove)), delete)
+                .when(can_delete, |menu| {
+                    menu.separator()
+                        .entry("Move to Trash…", Some(Box::new(Remove)), delete)
+                })
         }))
     }
 
@@ -270,6 +275,9 @@ impl AgentManager {
         let Some(skill) = self.skill(&folder, cx) else {
             return;
         };
+        if skill.source.is_some() {
+            return;
+        }
         let roots = self.context.read(cx).roots(cx);
         let shown_folder = display_path(&folder, &roots);
         let (message, mut detail) = if skill.is_link {

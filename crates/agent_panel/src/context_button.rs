@@ -7,7 +7,7 @@ use agent_servers::AcpConnection;
 use collections::HashSet;
 use flycode_actions::agent_manager::{Open, Section};
 use gpui::{Anchor, Context, Entity, SharedString, WeakEntity, Window, px};
-use project::Project;
+use project::{AgentId, Project};
 use std::{path::PathBuf, rc::Rc};
 use ui::{ButtonLike, ContextMenu, ContextMenuEntry, PopoverMenu, Tooltip, prelude::*};
 use util::ResultExt as _;
@@ -19,6 +19,7 @@ const MENU_WIDTH: Pixels = px(280.);
 
 pub(crate) struct ContextButton {
     context: Entity<AgentContext>,
+    agent: AgentId,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     /// Whether the agent accepts servers that are reached by URL.
@@ -42,15 +43,15 @@ impl ContextButton {
     ) -> Self {
         let context = AgentContext::for_project(project, cx);
         cx.observe(&context, |_, _, cx| cx.notify()).detach();
-        let supports_http = thread
-            .read(cx)
-            .connection()
-            .clone()
+        let connection = thread.read(cx).connection().clone();
+        let agent = connection.agent_id();
+        let supports_http = connection
             .downcast::<AcpConnection>()
             .is_none_or(|connection| connection.supports_http_mcp_servers());
         Self {
             servers_at_start: context.read(cx).passed_servers(cx),
             context,
+            agent,
             project: project.clone(),
             workspace: workspace.clone(),
             supports_http,
@@ -61,14 +62,16 @@ impl ContextButton {
         self.supports_http || !server.is_http()
     }
 
-    /// The skills that an agent can use, where the ones of the project come first.
+    /// The skills that the agent of the session can use, where the ones of the project come first.
     fn skills(&self, cx: &App) -> Vec<FileEntry> {
         let mut names = HashSet::default();
         self.context
             .read(cx)
             .skills()
             .iter()
-            .filter(|skill| skill.is_usable() && names.insert(skill.name.clone()))
+            .filter(|skill| {
+                skill.is_usable() && skill.is_for(&self.agent) && names.insert(skill.name.clone())
+            })
             .map(|skill| FileEntry {
                 name: skill.name.clone(),
                 path: skill.file(),
@@ -81,7 +84,7 @@ impl ContextButton {
             .read(cx)
             .instructions()
             .iter()
-            .filter(|file| file.contents.is_some())
+            .filter(|file| file.contents.is_some() && file.is_for(&self.agent))
             .map(|file| FileEntry {
                 name: match file.scope {
                     Scope::Project => file.name.clone(),

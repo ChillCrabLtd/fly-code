@@ -1,9 +1,10 @@
 //! Finds the instruction files that agents read at the start of a session.
 
-use crate::{Scope, skills::Roots};
+use crate::{Scope, owners, skills::Roots};
 use fs::Fs;
 use gpui::SharedString;
-use std::path::PathBuf;
+use project::AgentId;
+use std::path::{Path, PathBuf};
 
 pub const SHARED_FILE: &str = "AGENTS.md";
 
@@ -50,6 +51,14 @@ pub struct InstructionFile {
     pub name: SharedString,
     /// `None` if the file does not exist and can be created.
     pub contents: Option<Contents>,
+}
+
+impl InstructionFile {
+    /// Whether the file is not in the directory of another agent.
+    pub fn is_for(&self, agent: &AgentId) -> bool {
+        owners::owner(Path::new(self.name.as_ref()))
+            .is_none_or(|owner| owners::reads(agent, owner, self.scope))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +114,7 @@ pub async fn scan(fs: &dyn Fs, roots: &Roots) -> Vec<InstructionFile> {
     files
 }
 
-async fn read(fs: &dyn Fs, path: &std::path::Path) -> Contents {
+async fn read(fs: &dyn Fs, path: &Path) -> Contents {
     let text = fs.load(path).await.unwrap_or_default();
     let link_target = match fs.is_symlink(path).await {
         Ok(true) => fs.read_link(path).await.ok(),

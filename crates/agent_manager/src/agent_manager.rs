@@ -4,10 +4,12 @@
 
 mod agent_form;
 mod agents_section;
+mod claude_plugins;
 mod context;
 mod form;
 mod instructions;
 mod instructions_section;
+mod owners;
 mod server_form;
 mod servers;
 mod servers_section;
