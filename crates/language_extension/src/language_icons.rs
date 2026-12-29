@@ -16,6 +16,7 @@ impl ExtensionLanguageIconProxy for LanguageIconProxy {
             .flat_map(|icon| {
                 let definition = IconDefinition {
                     path: icon.path.to_string_lossy().into_owned().into(),
+                    dark_path: None,
                     color: icon.color.and_then(|color| {
                         IconColorContent {
                             dark: color.dark,

@@ -53,8 +53,20 @@ pub struct ChevronIcons {
 pub struct IconDefinition {
     /// The path to the icon file.
     pub path: SharedString,
-    /// The color the icon is painted in.
+    /// The path to the icon file for dark themes, if they need another one.
+    pub dark_path: Option<SharedString>,
+    /// The color the icon is painted in. Icons without one can have several colors of their own.
     pub color: Option<IconColor>,
+}
+
+impl IconDefinition {
+    /// Returns the path to the icon file to use on a theme of the given appearance.
+    pub fn path_for_appearance(&self, appearance: Appearance) -> &SharedString {
+        match (appearance, &self.dark_path) {
+            (Appearance::Dark, Some(dark_path)) => dark_path,
+            _ => &self.path,
+        }
+    }
 }
 
 /// The color of an icon, which has to be readable on dark and on light themes.
@@ -99,6 +111,20 @@ const FILE_SUFFIXES_BY_ICON_KEY: &[(&str, &[&str])] = &[
     ),
     ("backup", &["bak"]),
     ("ballerina", &["bal"]),
+    (
+        "bash",
+        &[
+            "bash",
+            "bash_aliases",
+            "bash_login",
+            "bash_logout",
+            "bash_profile",
+            "bashrc",
+            "brushrc",
+            "profile",
+            "sh",
+        ],
+    ),
     ("bicep", &["bicep"]),
     ("bun", &["lockb"]),
     ("c", &["c", "h"]),
@@ -164,6 +190,7 @@ const FILE_SUFFIXES_BY_ICON_KEY: &[(&str, &[&str])] = &[
             "eslintrc.json",
         ],
     ),
+    ("fish", &["fish"]),
     ("font", &["otf", "ttf", "woff", "woff2"]),
     ("fsharp", &["fs"]),
     ("fsproj", &["fsproj"]),
@@ -211,10 +238,12 @@ const FILE_SUFFIXES_BY_ICON_KEY: &[(&str, &[&str])] = &[
     ("metal", &["metal"]),
     ("nim", &["nim", "nims", "nimble"]),
     ("nix", &["nix"]),
+    ("nushell", &["nu"]),
     ("ocaml", &["ml", "mli", "mlx"]),
     ("odin", &["odin"]),
     ("php", &["php"]),
     ("plist", &["plist"]),
+    ("powershell", &["ps1", "psd1", "psm1"]),
     (
         "prettier",
         &[
@@ -274,32 +303,6 @@ const FILE_SUFFIXES_BY_ICON_KEY: &[(&str, &[&str])] = &[
     ("swift", &["swift"]),
     ("tcl", &["tcl"]),
     ("template", &["hbs", "xml"]),
-    (
-        "terminal",
-        &[
-            "bash",
-            "bash_aliases",
-            "bash_login",
-            "bash_logout",
-            "bash_profile",
-            "bashrc",
-            "brushrc",
-            "fish",
-            "nu",
-            "profile",
-            "ps1",
-            "sh",
-            "zlogin",
-            "zlogout",
-            "zprofile",
-            "zsh",
-            "zsh_aliases",
-            "zsh_histfile",
-            "zsh_history",
-            "zshenv",
-            "zshrc",
-        ],
-    ),
     ("terraform", &["tf", "tfvars"]),
     ("toml", &["toml"]),
     ("typescript", &["cts", "mts", "ts"]),
@@ -327,103 +330,145 @@ const FILE_SUFFIXES_BY_ICON_KEY: &[(&str, &[&str])] = &[
     ("wgsl", &["wgsl"]),
     ("yaml", &["yaml", "yml"]),
     ("zig", &["zig"]),
+    (
+        "zsh",
+        &[
+            "zlogin",
+            "zlogout",
+            "zprofile",
+            "zsh",
+            "zsh_aliases",
+            "zsh_histfile",
+            "zsh_history",
+            "zshenv",
+            "zshrc",
+        ],
+    ),
 ];
 
-/// A mapping of a file type identifier to its corresponding icon.
+/// A mapping of a file type identifier to the logo of its project, which keeps its own colors.
+const FILE_LOGOS: &[(&str, &str)] = &[
+    ("astro", "astro"),
+    ("ballerina", "ballerina"),
+    ("bash", "bash"),
+    ("bicep", "bicep"),
+    ("bun", "bun"),
+    ("c", "c"),
+    ("cairo", "cairo"),
+    ("coffeescript", "coffeescript"),
+    ("cpp", "cpp"),
+    ("crystal", "crystal"),
+    ("csharp", "csharp"),
+    ("csproj", "csharp"),
+    ("css", "css"),
+    ("cue", "cue"),
+    ("dart", "dart"),
+    ("docker", "docker"),
+    ("editorconfig", "editorconfig"),
+    ("elixir", "elixir"),
+    ("elm", "elm"),
+    ("erlang", "erlang"),
+    ("eslint", "eslint"),
+    ("fish", "fish"),
+    ("fsharp", "fsharp"),
+    ("fsproj", "fsharp"),
+    ("gitlab", "gitlab"),
+    ("gleam", "gleam"),
+    ("go", "go"),
+    ("graphql", "graphql"),
+    ("haskell", "haskell"),
+    ("hcl", "hashicorp"),
+    ("helm", "helm"),
+    ("heroku", "heroku"),
+    ("html", "html"),
+    ("ipynb", "jupyter"),
+    ("java", "java"),
+    ("javascript", "javascript"),
+    ("json", "json"),
+    ("julia", "julia"),
+    ("kdl", "kdl"),
+    ("kotlin", "kotlin"),
+    ("lua", "lua"),
+    ("luau", "luau"),
+    ("markdown", "markdown"),
+    ("nim", "nim"),
+    ("nix", "nix"),
+    ("nushell", "nushell"),
+    ("ocaml", "ocaml"),
+    ("odin", "odin"),
+    ("phoenix", "phoenix"),
+    ("php", "php"),
+    ("powershell", "powershell"),
+    ("prettier", "prettier"),
+    ("prisma", "prisma"),
+    ("puppet", "puppet"),
+    ("python", "python"),
+    ("r", "r"),
+    ("react", "react"),
+    ("roc", "roc"),
+    ("ruby", "ruby"),
+    ("rust", "rust"),
+    ("sass", "sass"),
+    ("scala", "scala"),
+    ("solidity", "solidity"),
+    ("stylelint", "stylelint"),
+    ("surrealql", "surrealdb"),
+    ("svelte", "svelte"),
+    ("swift", "swift"),
+    ("terraform", "terraform"),
+    ("toml", "toml"),
+    ("typescript", "typescript"),
+    ("v", "v"),
+    ("vbproj", "visual-studio"),
+    ("vcs", "git"),
+    ("vs_sln", "visual-studio"),
+    ("vs_suo", "visual-studio"),
+    ("vue", "vue"),
+    ("vyper", "vyper"),
+    ("wgsl", "webgpu"),
+    ("yaml", "yaml"),
+    ("zig", "zig"),
+    ("zsh", "zsh"),
+];
+
+/// The logos that are too dark for dark themes, where `<name>-dark.svg` replaces them.
+const LOGOS_WITH_DARK_VARIANT: &[&str] = &[
+    "astro",
+    "coffeescript",
+    "crystal",
+    "cue",
+    "hashicorp",
+    "helm",
+    "json",
+    "markdown",
+    "prisma",
+    "rust",
+    "solidity",
+    "stylelint",
+    "toml",
+    "yaml",
+    "zsh",
+];
+
+/// A mapping of a file type identifier to its icon, for types without a logo.
 const FILE_ICONS: &[(&str, &str)] = &[
-    ("astro", "icons/file_icons/astro.svg"),
     ("audio", "icons/file_icons/audio.svg"),
-    ("ballerina", "icons/file_icons/ballerina.svg"),
-    ("bicep", "icons/file_icons/file.svg"),
-    ("bun", "icons/file_icons/bun.svg"),
-    ("c", "icons/file_icons/c.svg"),
-    ("cairo", "icons/file_icons/cairo.svg"),
     ("code", "icons/file_icons/code.svg"),
-    ("coffeescript", "icons/file_icons/coffeescript.svg"),
-    ("cpp", "icons/file_icons/cpp.svg"),
-    ("crystal", "icons/file_icons/file.svg"),
-    ("csharp", "icons/file_icons/file.svg"),
-    ("csproj", "icons/file_icons/file.svg"),
-    ("css", "icons/file_icons/css.svg"),
-    ("cue", "icons/file_icons/file.svg"),
-    ("dart", "icons/file_icons/dart.svg"),
     ("default", "icons/file_icons/file.svg"),
     ("diff", "icons/file_icons/diff.svg"),
-    ("docker", "icons/file_icons/docker.svg"),
     ("document", "icons/file_icons/book.svg"),
-    ("editorconfig", "icons/file_icons/editorconfig.svg"),
-    ("elixir", "icons/file_icons/elixir.svg"),
-    ("elm", "icons/file_icons/elm.svg"),
-    ("erlang", "icons/file_icons/erlang.svg"),
-    ("eslint", "icons/file_icons/eslint.svg"),
     ("font", "icons/file_icons/font.svg"),
-    ("fsharp", "icons/file_icons/fsharp.svg"),
-    ("fsproj", "icons/file_icons/file.svg"),
-    ("gitlab", "icons/file_icons/gitlab.svg"),
-    ("gleam", "icons/file_icons/gleam.svg"),
-    ("go", "icons/file_icons/go.svg"),
-    ("graphql", "icons/file_icons/graphql.svg"),
-    ("haskell", "icons/file_icons/haskell.svg"),
-    ("hcl", "icons/file_icons/hcl.svg"),
-    ("helm", "icons/file_icons/helm.svg"),
-    ("heroku", "icons/file_icons/heroku.svg"),
-    ("html", "icons/file_icons/html.svg"),
     ("image", "icons/file_icons/image.svg"),
-    ("ipynb", "icons/file_icons/jupyter.svg"),
-    ("java", "icons/file_icons/java.svg"),
-    ("javascript", "icons/file_icons/javascript.svg"),
-    ("json", "icons/file_icons/json.svg"),
-    ("julia", "icons/file_icons/julia.svg"),
-    ("kdl", "icons/file_icons/kdl.svg"),
-    ("kotlin", "icons/file_icons/kotlin.svg"),
     ("lock", "icons/file_icons/lock.svg"),
     ("log", "icons/file_icons/info.svg"),
-    ("lua", "icons/file_icons/lua.svg"),
-    ("luau", "icons/file_icons/luau.svg"),
-    ("markdown", "icons/file_icons/markdown.svg"),
-    ("metal", "icons/file_icons/metal.svg"),
-    ("nim", "icons/file_icons/nim.svg"),
-    ("nix", "icons/file_icons/nix.svg"),
-    ("ocaml", "icons/file_icons/ocaml.svg"),
-    ("odin", "icons/file_icons/odin.svg"),
-    ("phoenix", "icons/file_icons/phoenix.svg"),
-    ("php", "icons/file_icons/php.svg"),
+    ("metal", "icons/file_icons/code.svg"),
     ("plist", "icons/file_icons/table.svg"),
-    ("prettier", "icons/file_icons/prettier.svg"),
-    ("prisma", "icons/file_icons/prisma.svg"),
-    ("puppet", "icons/file_icons/puppet.svg"),
-    ("python", "icons/file_icons/python.svg"),
-    ("r", "icons/file_icons/r.svg"),
-    ("react", "icons/file_icons/react.svg"),
-    ("roc", "icons/file_icons/roc.svg"),
-    ("ruby", "icons/file_icons/ruby.svg"),
-    ("rust", "icons/file_icons/rust.svg"),
-    ("sass", "icons/file_icons/sass.svg"),
-    ("scala", "icons/file_icons/scala.svg"),
     ("settings", "icons/file_icons/settings.svg"),
-    ("solidity", "icons/file_icons/file.svg"),
     ("storage", "icons/file_icons/database.svg"),
-    ("stylelint", "icons/file_icons/javascript.svg"),
-    ("surrealql", "icons/file_icons/surrealql.svg"),
-    ("svelte", "icons/file_icons/html.svg"),
-    ("swift", "icons/file_icons/swift.svg"),
-    ("tcl", "icons/file_icons/tcl.svg"),
-    ("template", "icons/file_icons/html.svg"),
+    ("tcl", "icons/file_icons/code.svg"),
+    ("template", "icons/file_icons/code.svg"),
     ("terminal", "icons/file_icons/terminal.svg"),
-    ("terraform", "icons/file_icons/terraform.svg"),
-    ("toml", "icons/file_icons/toml.svg"),
-    ("typescript", "icons/file_icons/typescript.svg"),
-    ("v", "icons/file_icons/v.svg"),
-    ("vbproj", "icons/file_icons/file.svg"),
-    ("vcs", "icons/file_icons/git.svg"),
     ("video", "icons/file_icons/video.svg"),
-    ("vs_sln", "icons/file_icons/file.svg"),
-    ("vs_suo", "icons/file_icons/file.svg"),
-    ("vue", "icons/file_icons/vue.svg"),
-    ("vyper", "icons/file_icons/vyper.svg"),
-    ("wgsl", "icons/file_icons/wgsl.svg"),
-    ("yaml", "icons/file_icons/yaml.svg"),
-    ("zig", "icons/file_icons/zig.svg"),
 ];
 
 /// The color of the folder icons, on dark and on light themes.
@@ -432,102 +477,16 @@ const FOLDER_COLOR: (u32, u32) = (0x3fb0ff, 0x1a86ec);
 /// The colors of the file icons, on dark and on light themes. Icons that are not listed
 /// are painted in the muted color of the theme.
 const ICON_KEYS_BY_COLOR: &[((u32, u32), &[&str])] = &[
-    (
-        (0xff5f57, 0xd92d20),
-        &["erlang", "gitlab", "puppet", "ruby", "sass", "scala"],
-    ),
-    (
-        (0xff8a3d, 0xdd5a00),
-        &[
-            "astro", "html", "ipynb", "java", "svelte", "swift", "vcs", "zig",
-        ],
-    ),
-    (
-        (0xf0925c, 0xb5521a),
-        &["ballerina", "rust", "settings", "toml"],
-    ),
-    (
-        (0xffd23f, 0xb07d00),
-        &[
-            "eslint",
-            "javascript",
-            "json",
-            "julia",
-            "lock",
-            "nim",
-            "stylelint",
-        ],
-    ),
-    (
-        (0x5bd75b, 0x1f9431),
-        &[
-            "bun", "crystal", "csharp", "csproj", "storage", "terminal", "vs_sln", "vue",
-        ],
-    ),
+    ((0xf0925c, 0xb5521a), &["settings"]),
+    ((0xffd23f, 0xb07d00), &["lock"]),
+    ((0x5bd75b, 0x1f9431), &["storage", "terminal"]),
     (
         (0x36dcc0, 0x058f7c),
-        &[
-            "audio", "diff", "image", "plist", "prettier", "prisma", "template", "video",
-        ],
+        &["audio", "diff", "image", "plist", "template", "video"],
     ),
-    (
-        (0x32d3f5, 0x0688ac),
-        &["cue", "dart", "docker", "elm", "go", "react", "tcl", "v"],
-    ),
-    (
-        (0x4aa3ff, 0x1467dc),
-        &[
-            "c",
-            "cairo",
-            "cpp",
-            "css",
-            "fsharp",
-            "fsproj",
-            "helm",
-            "lua",
-            "luau",
-            "markdown",
-            "metal",
-            "nix",
-            "odin",
-            "python",
-            "r",
-            "typescript",
-            "vbproj",
-            "wgsl",
-        ],
-    ),
-    (
-        (0x8f8cff, 0x5b50e0),
-        &[
-            "bicep",
-            "hcl",
-            "php",
-            "roc",
-            "solidity",
-            "terraform",
-            "vs_suo",
-        ],
-    ),
-    (
-        (0xd07bff, 0x9632d6),
-        &[
-            "coffeescript",
-            "elixir",
-            "haskell",
-            "heroku",
-            "kdl",
-            "kotlin",
-            "ocaml",
-            "phoenix",
-            "vyper",
-            "yaml",
-        ],
-    ),
-    (
-        (0xff70b5, 0xd42a7c),
-        &["font", "gleam", "graphql", "surrealql"],
-    ),
+    ((0x32d3f5, 0x0688ac), &["tcl"]),
+    ((0x4aa3ff, 0x1467dc), &["metal"]),
+    ((0xff70b5, 0xd42a7c), &["font"]),
 ];
 
 /// Returns a mapping of file associations to icon keys.
@@ -542,6 +501,16 @@ fn icon_keys_by_association(
     }
 
     icon_keys_by_association
+}
+
+fn logo(name: &str) -> IconDefinition {
+    IconDefinition {
+        path: format!("icons/logos/{name}.svg").into(),
+        dark_path: LOGOS_WITH_DARK_VARIANT
+            .contains(&name)
+            .then(|| format!("icons/logos/{name}-dark.svg").into()),
+        color: None,
+    }
 }
 
 /// The name of the default icon theme.
@@ -564,18 +533,21 @@ static DEFAULT_ICON_THEME: LazyLock<Arc<IconTheme>> = LazyLock::new(|| {
         },
         file_stems: icon_keys_by_association(FILE_STEMS_BY_ICON_KEY),
         file_suffixes: icon_keys_by_association(FILE_SUFFIXES_BY_ICON_KEY),
-        file_icons: HashMap::from_iter(FILE_ICONS.iter().map(|(ty, path)| {
-            (
-                ty.to_string(),
-                IconDefinition {
+        file_icons: FILE_LOGOS
+            .iter()
+            .map(|(icon_key, name)| (icon_key.to_string(), logo(name)))
+            .chain(FILE_ICONS.iter().map(|(icon_key, path)| {
+                let icon = IconDefinition {
                     path: (*path).into(),
+                    dark_path: None,
                     color: ICON_KEYS_BY_COLOR
                         .iter()
-                        .find(|(_, icon_keys)| icon_keys.contains(ty))
+                        .find(|(_, icon_keys)| icon_keys.contains(icon_key))
                         .map(|(color, _)| IconColor::from_hex(*color)),
-                },
-            )
-        })),
+                };
+                (icon_key.to_string(), icon)
+            }))
+            .collect(),
     })
 });
 
@@ -595,11 +567,12 @@ mod tests {
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
 
         for (icon_key, icon) in &icon_theme.file_icons {
-            assert!(
-                assets.join(icon.path.as_ref()).is_file(),
-                "missing icon for {icon_key}: {}",
-                icon.path
-            );
+            for path in std::iter::once(&icon.path).chain(&icon.dark_path) {
+                assert!(
+                    assets.join(path.as_ref()).is_file(),
+                    "missing icon for {icon_key}: {path}"
+                );
+            }
         }
         let mut colored = HashSet::default();
         for (_, icon_keys) in ICON_KEYS_BY_COLOR {

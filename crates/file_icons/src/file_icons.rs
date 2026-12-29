@@ -23,20 +23,31 @@ pub struct FileIcon {
     /// The color of the icon on the active theme. Icons without one are drawn in the color
     /// that the place showing them chooses.
     pub color: Option<Hsla>,
+    is_dimmed: bool,
 }
+
+/// How much of an icon is left when it is dimmed.
+const DIMMED_OPACITY: f32 = 0.5;
 
 impl FileIcon {
     fn new(path: SharedString, color: Option<IconColor>, cx: &App) -> Self {
         Self {
             path,
             color: color.map(|color| color.for_appearance(cx.theme().appearance())),
+            is_dimmed: false,
         }
     }
 
-    /// Fades the color of the icon if `dimmed` is set, such as for gitignored files.
+    fn from_definition(definition: &IconDefinition, cx: &App) -> Self {
+        let path = definition.path_for_appearance(cx.theme().appearance());
+        Self::new(path.clone(), definition.color, cx)
+    }
+
+    /// Fades the icon if `dimmed` is set, such as for gitignored files.
     pub fn dimmed(mut self, dimmed: bool) -> Self {
         if dimmed {
-            self.color = self.color.map(|color| color.opacity(0.5));
+            self.color = self.color.map(|color| color.opacity(DIMMED_OPACITY));
+            self.is_dimmed = true;
         }
         self
     }
@@ -52,6 +63,7 @@ impl From<FileIcon> for Icon {
             color => Icon::from_path(icon.path).tint(color.map(Color::Custom)),
         }
         .color(Color::Muted)
+        .image_opacity(if icon.is_dimmed { DIMMED_OPACITY } else { 1. })
     }
 }
 
@@ -82,13 +94,13 @@ impl FileIcons {
 
         let matched = file_name.and_then(|file_name| this.find_by_file_name(file_name));
         if let Some((definition, true)) = matched {
-            return Some(FileIcon::new(definition.path.clone(), definition.color, cx));
+            return Some(FileIcon::from_definition(definition, cx));
         }
 
         file_name
             .and_then(|file_name| ThemeRegistry::global(cx).language_icon(file_name))
             .or_else(|| matched.map(|(definition, _)| definition.clone()))
-            .map(|definition| FileIcon::new(definition.path, definition.color, cx))
+            .map(|definition| FileIcon::from_definition(&definition, cx))
             .or_else(|| this.get_icon_for_type("default", cx))
     }
 
@@ -121,7 +133,7 @@ impl FileIcons {
 
     pub fn get_icon_for_type(&self, icon_key: &str, cx: &App) -> Option<FileIcon> {
         self.find_by_type(icon_key)
-            .map(|(definition, _)| FileIcon::new(definition.path.clone(), definition.color, cx))
+            .map(|(definition, _)| FileIcon::from_definition(definition, cx))
     }
 
     pub fn get_folder_icon(expanded: bool, path: &Path, cx: &App) -> Option<FileIcon> {
@@ -309,15 +321,15 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(
                 icon_path(FileIcons::get_icon("mod.rs".as_ref(), cx)),
-                Some("icons/file_icons/rust.svg".into())
+                Some("icons/logos/rust-dark.svg".into())
             );
             assert_eq!(
                 icon_path(FileIcons::get_icon("Dockerfile.rs".as_ref(), cx)),
-                Some("icons/file_icons/rust.svg".into())
+                Some("icons/logos/rust-dark.svg".into())
             );
             assert_eq!(
                 icon_path(FileIcons::get_icon("go.mod".as_ref(), cx)),
-                Some("icons/file_icons/go.svg".into())
+                Some("icons/logos/go.svg".into())
             );
         });
     }
@@ -327,18 +339,18 @@ mod tests {
             theme::init(theme::LoadThemes::JustBase, cx);
 
             for (file_name, icon) in [
-                ("eslint.config.js", "eslint"),
-                (".eslintrc.json", "eslint"),
-                (".gitignore", "git"),
-                ("Dockerfile.prod", "docker"),
-                (".data.json", "json"),
-                ("Component.stories.tsx", "react"),
-                ("no_extension", "file"),
-                ("file.unknown", "file"),
+                ("eslint.config.js", "logos/eslint"),
+                (".eslintrc.json", "logos/eslint"),
+                (".gitignore", "logos/git"),
+                ("Dockerfile.prod", "logos/docker"),
+                (".data.json", "logos/json-dark"),
+                ("Component.stories.tsx", "logos/react"),
+                ("no_extension", "file_icons/file"),
+                ("file.unknown", "file_icons/file"),
             ] {
                 assert_eq!(
                     icon_path(FileIcons::get_icon(file_name.as_ref(), cx)),
-                    Some(format!("icons/file_icons/{icon}.svg").into()),
+                    Some(format!("icons/{icon}.svg").into()),
                     "{file_name}"
                 );
             }
@@ -350,19 +362,23 @@ mod tests {
         cx.update(|cx| {
             theme::init(theme::LoadThemes::JustBase, cx);
 
-            let swift = theme::default_icon_theme().file_icons["swift"]
+            let image = theme::default_icon_theme().file_icons["image"]
                 .color
-                .expect("Swift files are colored");
-            assert_ne!(swift.dark, swift.light);
-            for (appearance, color) in [
-                (Appearance::Dark, swift.dark),
-                (Appearance::Light, swift.light),
+                .expect("images are colored");
+            assert_ne!(image.dark, image.light);
+            for (appearance, color, rust_logo) in [
+                (Appearance::Dark, image.dark, "icons/logos/rust-dark.svg"),
+                (Appearance::Light, image.light, "icons/logos/rust.svg"),
             ] {
                 let mut theme = GlobalTheme::theme(cx).as_ref().clone();
                 theme.appearance = appearance;
                 GlobalTheme::update_theme(cx, Arc::new(theme));
-                let icon = FileIcons::get_icon("main.swift".as_ref(), cx).unwrap();
+                let icon = FileIcons::get_icon("photo.png".as_ref(), cx).unwrap();
                 assert_eq!(icon.color, Some(color));
+                assert_eq!(
+                    icon_path(FileIcons::get_icon("main.rs".as_ref(), cx)),
+                    Some(rust_logo.into())
+                );
                 assert_eq!(icon.dimmed(false).color, Some(color));
             }
 
@@ -392,6 +408,7 @@ mod tests {
                         suffix.into(),
                         IconDefinition {
                             path: format!("/extension/{suffix}.svg").into(),
+                            dark_path: None,
                             color: Some(color),
                         },
                     )
@@ -406,7 +423,7 @@ mod tests {
             );
             assert_eq!(
                 icon("main.rs", cx),
-                Some("icons/file_icons/rust.svg".into())
+                Some("icons/logos/rust-dark.svg".into())
             );
             assert_eq!(
                 FileIcons::get_icon("main.go".as_ref(), cx).unwrap().color,
@@ -416,6 +433,7 @@ mod tests {
             let default = theme::default_icon_theme();
             let definition = |path: &str| IconDefinition {
                 path: path.to_string().into(),
+                dark_path: None,
                 color: None,
             };
             GlobalTheme::update_icon_theme(
@@ -447,7 +465,7 @@ mod tests {
             assert_eq!(icon("main.new", cx), Some("/extension/new.svg".into()));
             assert_eq!(
                 icon("main.rs", cx),
-                Some("icons/file_icons/rust.svg".into())
+                Some("icons/logos/rust-dark.svg".into())
             );
             assert_eq!(icon("file.unknown", cx), Some("/theme/default.svg".into()));
             assert_eq!(
@@ -455,6 +473,7 @@ mod tests {
                 Some(FileIcon {
                     path: "icons/file_icons/folder.svg".into(),
                     color: default.directory_icons.color.map(|color| color.dark),
+                    is_dimmed: false,
                 })
             );
         });

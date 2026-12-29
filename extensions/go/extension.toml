@@ -1,7 +1,7 @@
 id = "go"
 name = "Go"
 description = "Go, go.mod and go.work, with gopls."
-version = "0.1.0"
+version = "0.1.1"
 schema_version = 1
 authors = ["Fly Code contributors"]
 repository = "https://github.com/ChillCrabLtd/fly-code"

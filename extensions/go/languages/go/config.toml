@@ -1,7 +1,7 @@
 name = "Go"
 grammar = "go"
 path_suffixes = ["go"]
-icon = { path = "icon.svg", color = { dark = "#4cc5de", light = "#0b7791" } }
+icon = { path = "icon.svg" }
 modeline_aliases = ["golang"]
 line_comments = ["// "]
 first_line_pattern = '^//.*\bgo run\b'

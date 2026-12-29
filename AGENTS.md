@@ -44,6 +44,7 @@ cargo run -p flycode        # run the app from that same build
 - `agent_manager` is the only place to manage agents, MCP servers, skills and instruction files. Fly Code passes MCP servers to an agent when a session starts, while agents read skills and instructions from the disk by themselves, so the interface must not suggest that it can switch those off.
 - Keep settings few and easy to understand. When unsure about one, leave it in `settings.json` only.
 - Themes are clearly black or clearly white, and icons have color.
+- Files of a known project show its official logo from `assets/icons/logos`, never a drawing of our own. If a logo cannot be seen on a dark background, `<name>-dark.svg` replaces it there. Without an official SVG, use a general icon.
 - Text has one scale: 12 px for rows, trees, tabs, menus and tooltips, 13 px for reading text and dialogs, `buffer_font_size` for code, and one pixel less for code inside git panes.
 - Trees show their levels with the same indentation and guide lines everywhere.
 - The status bar only shows state. Buttons that switch panels are at the top of their dock, and the title bar shows and hides the docks.

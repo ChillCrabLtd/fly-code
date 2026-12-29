@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub use decorated_icon::*;
 use gpui::{
-    AnimationElement, AnyElement, Hsla, ImgResourceLoader, IntoElement, Rems, Resource,
+    AnimationElement, AnyElement, Hsla, Img, ImgResourceLoader, IntoElement, Rems, Resource,
     TimedTransformation, Transformation, img, svg,
 };
 pub use icon_decoration::*;
@@ -132,8 +132,10 @@ pub fn git_hosting_provider_icon(provider_name: &str) -> IconName {
 /// The source of an icon.
 #[derive(Clone)]
 enum IconSource {
-    /// An SVG embedded in the Fly Code binary.
+    /// An SVG embedded in the Fly Code binary, painted in one color.
     Embedded(SharedString),
+    /// An SVG embedded in the Fly Code binary, with its own colors.
+    EmbeddedImage(SharedString),
     /// An image file located at the specified path.
     ///
     /// Currently our SVG renderer is missing support for rendering polychrome SVGs.
@@ -153,7 +155,11 @@ pub struct Icon {
     size: Rems,
     transformation: Transformation,
     rotation_period: Option<Duration>,
+    image_opacity: f32,
 }
+
+/// Where the embedded SVGs are that keep their own colors.
+const LOGO_DIRECTORY: &str = "icons/logos/";
 
 impl Icon {
     pub fn new(icon: IconName) -> Self {
@@ -165,15 +171,19 @@ impl Icon {
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
             rotation_period: None,
+            image_opacity: 1.,
         }
     }
 
     /// Create an icon from a path. Uses a heuristic to determine if it's embedded or external:
-    /// - Paths starting with "icons/" are treated as embedded SVGs
+    /// - Paths starting with "icons/logos/" are embedded SVGs that keep their own colors
+    /// - Other paths starting with "icons/" are treated as embedded SVGs
     /// - Other paths are treated as external raster images (from icon themes)
     pub fn from_path(path: impl Into<SharedString>) -> Self {
         let path = path.into();
-        let source = if path.starts_with("icons/") {
+        let source = if path.starts_with(LOGO_DIRECTORY) {
+            IconSource::EmbeddedImage(path)
+        } else if path.starts_with("icons/") {
             IconSource::Embedded(path)
         } else {
             IconSource::External(Arc::from(PathBuf::from(path.as_ref())))
@@ -186,6 +196,7 @@ impl Icon {
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
             rotation_period: None,
+            image_opacity: 1.,
         }
     }
 
@@ -198,13 +209,24 @@ impl Icon {
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
             rotation_period: None,
+            image_opacity: 1.,
         }
     }
 
     pub fn preload(&self, cx: &mut App) {
-        if let IconSource::External(path) = &self.source {
-            drop(cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.clone())));
-        }
+        let resource = match &self.source {
+            IconSource::External(path) => Resource::Path(path.clone()),
+            IconSource::EmbeddedImage(path) => Resource::Embedded(path.clone()),
+            IconSource::Embedded(_) | IconSource::ExternalSvg(_) => return,
+        };
+        drop(cx.fetch_asset::<ImgResourceLoader>(&resource));
+    }
+
+    /// Fades an icon that keeps its own colors. It has no effect on icons that are painted in
+    /// one color, whose color can be faded instead.
+    pub fn image_opacity(mut self, opacity: f32) -> Self {
+        self.image_opacity = opacity;
+        self
     }
 
     pub fn color(mut self, color: Color) -> Self {
@@ -260,16 +282,19 @@ impl Transformable for Icon {
 impl RenderOnce for Icon {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let color = self.tint.unwrap_or(self.color).color(cx);
+        let image = |image: Img| {
+            image
+                .size(self.size)
+                .flex_none()
+                .text_color(color)
+                .opacity(self.image_opacity)
+                .into_any_element()
+        };
         let svg = match self.source {
             IconSource::Embedded(path) => svg().path(path),
             IconSource::ExternalSvg(path) => svg().external_path(path),
-            IconSource::External(path) => {
-                return img(path)
-                    .size(self.size)
-                    .flex_none()
-                    .text_color(color)
-                    .into_any_element();
-            }
+            IconSource::External(path) => return image(img(path)),
+            IconSource::EmbeddedImage(path) => return image(img(path)),
         };
         let group_hover_color = self
             .group_hover_color

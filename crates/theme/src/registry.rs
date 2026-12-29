@@ -253,6 +253,7 @@ mod tests {
         let registry = ThemeRegistry::new(Box::new(()));
         let icon = |path: &str| IconDefinition {
             path: path.to_string().into(),
+            dark_path: None,
             color: None,
         };
         registry.set_language_icons(HashMap::from_iter([

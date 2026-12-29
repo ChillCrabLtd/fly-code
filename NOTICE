@@ -84,6 +84,19 @@ crates/sandbox/src/macos_seatbelt.rs
     The list of allowed services was curated from the Seatbelt policies of Codex
     and Chromium.
 
+assets/icons/logos
+    The logos of the projects whose files they mark. They are trademarks of
+    their owners, who do not endorse Fly Code. Only their size was changed, and
+    the parts that cannot be seen on a dark background are white in the files
+    that end in "-dark". Their sources are:
+    https://git-scm.com/community/logos, by Jason Long, CC BY 3.0
+    https://www.rust-lang.org, a trademark of the Rust Foundation
+    https://github.com/Azure/bicep, https://github.com/cue-lang/cuelang.org,
+    https://github.com/kdl-org/kdl and https://github.com/roc-lang/roc
+    https://github.com/devicons/devicon, MIT License, Copyright (c) 2015 konpa
+    https://github.com/gilbarbara/logos and
+    https://github.com/simple-icons/simple-icons, CC0 1.0
+
 extensions/{glsl,html,proto}
     Extensions originally written by Mikayla Maki (glsl), Isaac Clayton (html)
     and Zed Industries (proto), Apache License 2.0.
