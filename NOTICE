@@ -88,13 +88,14 @@ extensions/{glsl,html,proto}
     Extensions originally written by Mikayla Maki (glsl), Isaac Clayton (html)
     and Zed Industries (proto), Apache License 2.0.
 
-extensions/{java,kotlin,sql,swift}/languages
+extensions/{java,kotlin,sql,swift,toml}/languages
     Parts of the highlight queries, adapted from the queries of the grammars
     that these extensions use, all under the MIT License:
     https://github.com/tree-sitter/tree-sitter-java
     https://github.com/fwcd/tree-sitter-kotlin
     https://github.com/DerekStride/tree-sitter-sql
     https://github.com/alex-pinkus/tree-sitter-swift
+    https://github.com/tree-sitter-grammars/tree-sitter-toml
 
 
 Fonts

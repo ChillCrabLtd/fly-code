@@ -107,6 +107,7 @@ The core includes only the languages the editor itself needs: JSON/JSONC, Markdo
 | `rust` | Rust | rust-analyzer (from PATH, otherwise downloaded) |
 | `sql` | SQL | sqls (from PATH, otherwise downloaded) |
 | `swift` | Swift | SourceKit-LSP (comes with the Swift toolchain) |
+| `toml` | TOML | Tombi (from PATH, otherwise downloaded) |
 | `typescript` | TypeScript, TSX, JavaScript, JSDoc | vtsls (npm) |
 | `yaml` | YAML | yaml-language-server (npm) |
 
