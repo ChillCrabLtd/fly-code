@@ -7,7 +7,7 @@ use std::ops::Range;
 use ui::{IndentGuideColors, IndentGuideLayout, IndentGuides, RenderedIndentGuide, prelude::*};
 
 /// All rows have the same height, as `uniform_list` needs.
-pub(crate) const ROW_HEIGHT: Pixels = px(24.);
+pub(crate) const ROW_HEIGHT: Pixels = px(22.);
 /// How much further to the right each level starts.
 const INDENT: Pixels = px(16.);
 const PADDING: Pixels = px(8.);

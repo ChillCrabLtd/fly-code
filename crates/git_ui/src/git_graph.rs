@@ -36,7 +36,7 @@ use git::{
     repository::{InitialGraphCommitData, LogOrder, LogSource, SearchCommitArgs},
 };
 use gpui::{
-    Action, Anchor, AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem,
+    Action, Anchor, AnyElement, App, AvailableSpace, Axis, Bounds, ClickEvent, ClipboardItem,
     DefiniteLength, DevicePixels, DismissEvent, Div, DragMoveEvent, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent,
     PathBuilder, Pixels, Point, ScrollStrategy, SharedString, Subscription, Task,
@@ -79,10 +79,14 @@ use workspace::{
     item::{Item, ItemEvent, TabTooltipContent},
 };
 
-const LANE_WIDTH: Pixels = px(14.0);
+const LANE_WIDTH: Pixels = px(11.0);
 const LEFT_PADDING: Pixels = px(4.0);
-const LINE_WIDTH: Pixels = px(2.0);
-const CORNER_RADIUS: Pixels = px(6.0);
+const LINE_WIDTH: Pixels = px(1.5);
+/// How much of the height of a row a line takes to turn into another lane.
+const TURN_FRACTION: f32 = 0.6;
+/// How far the control points of a turn are from its ends. A quarter of an ellipse has 0.55, and
+/// more makes the line leave its direction more slowly.
+const TURN_SMOOTHNESS: f32 = 0.62;
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
 const COMMIT_TAG_LIST_WIDTH_IN_REMS: Rems = rems(10.);
 const COLUMN_COUNT: usize = 4;
@@ -93,7 +97,7 @@ const COLUMN_LABELS: [&str; COLUMN_COUNT] = ["Description", "Author", "Commit", 
 const MAX_GRAPH_FRACTION: f32 = 0.6;
 const DEFAULT_DETAILS_FRACTION: f32 = 0.45;
 const DETAILS_HIDDEN_KEY: &str = "git_graph_details_hidden";
-const ROW_HEIGHT: Rems = rems(1.5);
+const ROW_HEIGHT: Rems = rems(1.375);
 
 const REF_CHIP_GAP: Rems = rems(0.25);
 /// How many references a tooltip lists.
@@ -534,9 +538,6 @@ impl LaneState {
                                 to_column,
                                 curve_kind,
                             }) if *on_row == usize::MAX => {
-                                if *to_column == usize::MAX {
-                                    *to_column = final_destination;
-                                }
                                 if matches!(curve_kind, CurveKind::Merge) {
                                     *on_row = starting_row + 1;
                                     if *on_row < ending_row {
@@ -621,6 +622,13 @@ impl LaneState {
 
     fn is_stash(&self) -> bool {
         matches!(self, LaneState::Active { is_stash: true, .. })
+    }
+
+    fn color(&self) -> Option<BranchColor> {
+        match self {
+            LaneState::Active { color, .. } => *color,
+            LaneState::Empty => None,
+        }
     }
 }
 
@@ -729,6 +737,7 @@ impl CommitLine {
         let is_from_start = start_row == self.full_interval.start;
         let mut x = lane_x(start_lane);
         let mut y = row_y(start_row);
+        let turn_height = (row_y(start_row + 1) - y) * TURN_FRACTION;
 
         let mut builder = PathBuilder::stroke(LINE_WIDTH);
         let mut starts_at_node = is_from_start && first_segment == 0;
@@ -754,36 +763,45 @@ impl CommitLine {
                     let to_y = row_y(*on_row);
                     let is_to_right = to_x > x;
                     let toward = |distance: Pixels| if is_to_right { distance } else { -distance };
-                    let radius = CORNER_RADIUS.min((to_x - x).abs());
-                    let radii = point(radius, radius);
+                    let turn = point(toward(LANE_WIDTH.min((to_x - x).abs())), turn_height);
+                    let start = point(x, y);
+                    let end = point(to_x, to_y);
                     match curve_kind {
                         CurveKind::Merge => {
-                            if starts_at_node {
-                                builder.move_to(point(x + toward(start_radius), y));
-                            }
-                            builder.line_to(point(to_x - toward(radius), y));
-                            builder.arc_to(
-                                radii,
-                                px(0.),
-                                false,
-                                is_to_right,
-                                point(to_x, y + radius),
+                            let mut curve = Turn::new(
+                                point(to_x - turn.x, y),
+                                point(to_x, y + turn.y),
+                                Axis::Horizontal,
                             );
+                            if starts_at_node {
+                                if (curve.start.x - x).abs() < start_radius {
+                                    curve = curve.outside(start, start_radius);
+                                    builder.move_to(curve.start);
+                                } else {
+                                    builder.move_to(point(x + toward(start_radius), y));
+                                }
+                            }
+                            builder.line_to(curve.start);
+                            curve.draw(&mut builder);
                             builder.line_to(point(to_x, to_y - end_gap));
                         }
                         CurveKind::Checkout => {
                             if starts_at_node {
                                 builder.move_to(point(x, y + start_radius));
                             }
-                            builder.line_to(point(x, to_y - radius));
-                            builder.arc_to(
-                                radii,
-                                px(0.),
-                                false,
-                                !is_to_right,
-                                point(x + toward(radius), to_y),
+                            let mut curve = Turn::new(
+                                point(x, to_y - turn.y),
+                                point(x + turn.x, to_y),
+                                Axis::Vertical,
                             );
-                            builder.line_to(point(to_x - toward(end_gap), to_y));
+                            builder.line_to(curve.start);
+                            if (to_x - curve.end.x).abs() < end_gap {
+                                curve = curve.reversed().outside(end, end_gap).reversed();
+                                curve.draw(&mut builder);
+                            } else {
+                                curve.draw(&mut builder);
+                                builder.line_to(point(to_x - toward(end_gap), to_y));
+                            }
                         }
                     }
                     x = to_x;
@@ -796,12 +814,85 @@ impl CommitLine {
     }
 }
 
+/// The curve between a vertical and a horizontal part of a line.
+#[derive(Clone, Copy)]
+struct Turn {
+    start: Point<Pixels>,
+    start_control: Point<Pixels>,
+    end_control: Point<Pixels>,
+    end: Point<Pixels>,
+}
+
+impl Turn {
+    /// Creates a curve that starts along an axis and ends along the other one.
+    fn new(start: Point<Pixels>, end: Point<Pixels>, axis: Axis) -> Self {
+        let distance = (end - start) * TURN_SMOOTHNESS;
+        let (along_x, along_y) = (point(distance.x, px(0.)), point(px(0.), distance.y));
+        let (from_start, to_end) = match axis {
+            Axis::Horizontal => (along_x, along_y),
+            Axis::Vertical => (along_y, along_x),
+        };
+        Self {
+            start,
+            start_control: start + from_start,
+            end_control: end - to_end,
+            end,
+        }
+    }
+
+    fn reversed(self) -> Self {
+        Self {
+            start: self.end,
+            start_control: self.end_control,
+            end_control: self.start_control,
+            end: self.start,
+        }
+    }
+
+    /// Returns the part from a position between 0 and 1 to the end.
+    fn after(self, position: f32) -> Self {
+        let between = |from: Point<Pixels>, to: Point<Pixels>| from + (to - from) * position;
+        let first = between(self.start, self.start_control);
+        let middle = between(self.start_control, self.end_control);
+        let last = between(self.end_control, self.end);
+        let end_control = between(middle, last);
+        Self {
+            start: between(between(first, middle), end_control),
+            start_control: end_control,
+            end_control: last,
+            end: self.end,
+        }
+    }
+
+    /// Returns the part outside of the node that the curve starts in.
+    fn outside(self, center: Point<Pixels>, radius: Pixels) -> Self {
+        let (mut inside, mut outside) = (0., 1.);
+        for _ in 0..12 {
+            let position = (inside + outside) / 2.;
+            let distance = self.after(position).start - center;
+            if distance.x.as_f32().hypot(distance.y.as_f32()) < radius.as_f32() {
+                inside = position;
+            } else {
+                outside = position;
+            }
+        }
+        self.after(outside)
+    }
+
+    fn draw(self, builder: &mut PathBuilder) {
+        builder.cubic_bezier_to(self.end, self.start_control, self.end_control);
+    }
+}
+
 /// How many rows share a list of the lines that cross them.
 const LINE_BLOCK_SIZE: usize = 64;
 
 struct GraphData {
     lane_states: SmallVec<[LaneState; 8]>,
     parent_to_lanes: HashMap<Oid, SmallVec<[usize; 1]>>,
+    /// The lines of merges that run along a lane that already led to the same commit, so that
+    /// they need no lane of their own.
+    joined_lines: HashMap<Oid, Vec<(ActiveLaneIdx, LaneState)>>,
     commits: Vec<Rc<CommitEntry>>,
     max_commit_count: AllCommitCount,
     max_lanes: usize,
@@ -815,6 +906,7 @@ impl GraphData {
         GraphData {
             lane_states: SmallVec::default(),
             parent_to_lanes: HashMap::default(),
+            joined_lines: HashMap::default(),
             commits: Vec::default(),
             max_commit_count: AllCommitCount::NotLoaded,
             max_lanes: 0,
@@ -826,6 +918,7 @@ impl GraphData {
     fn clear(&mut self) {
         self.lane_states.clear();
         self.parent_to_lanes.clear();
+        self.joined_lines.clear();
         self.commits.clear();
         self.lines.clear();
         self.line_blocks.clear();
@@ -844,6 +937,14 @@ impl GraphData {
             self.lane_states.resize_with(lane + 1, || LaneState::Empty);
             lane
         })
+    }
+
+    /// Returns the leftmost lane that already leads to a commit that is still to come.
+    fn lane_to(&self, commit: Oid) -> Option<ActiveLaneIdx> {
+        let lanes = self.parent_to_lanes.get(&commit)?.iter().copied();
+        lanes
+            .filter(|lane| !self.lane_states[*lane].is_stash())
+            .min()
     }
 
     fn add_line(&mut self, line: CommitLine) {
@@ -884,14 +985,8 @@ impl GraphData {
             let commit_row = self.commits.len();
 
             let is_stash = is_stash(&commit.ref_names);
-            let commit_lane = self.parent_to_lanes.get(&commit.sha).and_then(|lanes| {
-                let lanes = lanes.iter().copied();
-                lanes
-                    .filter(|lane| !self.lane_states[*lane].is_stash())
-                    .min()
-            });
-
-            let commit_lane = commit_lane
+            let commit_lane = self
+                .lane_to(commit.sha)
                 .unwrap_or_else(|| self.first_empty_lane_from(if is_stash { 1 } else { 0 }));
 
             let commit_color = colors.get(commit.sha);
@@ -899,40 +994,18 @@ impl GraphData {
             if let Some(lanes) = self.parent_to_lanes.remove(&commit.sha) {
                 for lane_column in lanes {
                     let state = &mut self.lane_states[lane_column];
-
-                    if let LaneState::Active {
-                        starting_row,
-                        segments,
-                        ..
-                    } = state
-                    {
-                        if let Some(CommitLineSegment::Curve {
-                            to_column,
-                            curve_kind: CurveKind::Merge,
-                            ..
-                        }) = segments.first_mut()
-                        {
-                            let curve_row = *starting_row + 1;
-                            let would_overlap =
-                                if lane_column != commit_lane && curve_row < commit_row {
-                                    self.commits[curve_row..commit_row]
-                                        .iter()
-                                        .any(|c| c.lane == commit_lane)
-                                } else {
-                                    false
-                                };
-
-                            if would_overlap {
-                                *to_column = lane_column;
-                            }
-                        }
-                    }
-
                     if let Some(commit_line) =
                         state.to_commit_lines(commit_row, lane_column, commit_lane, commit_color)
                     {
                         self.add_line(commit_line);
                     }
+                }
+            }
+            for (lane, mut line) in self.joined_lines.remove(&commit.sha).unwrap_or_default() {
+                if let Some(commit_line) =
+                    line.to_commit_lines(commit_row, lane, commit_lane, commit_color)
+                {
+                    self.add_line(commit_line);
                 }
             }
 
@@ -957,27 +1030,33 @@ impl GraphData {
                             .entry(*parent)
                             .or_default()
                             .push(commit_lane);
-                    } else {
-                        let new_lane = self.first_empty_lane_idx();
-                        self.lane_states[new_lane] = LaneState::Active {
+                    } else if !commit.parents[..parent_idx].contains(parent) {
+                        let shared_lane = self.lane_to(*parent);
+                        let lane = shared_lane.unwrap_or_else(|| self.first_empty_lane_idx());
+                        let line = LaneState::Active {
                             parent: *parent,
                             child: commit.sha,
-                            color: None,
+                            color: shared_lane.and_then(|lane| self.lane_states[lane].color()),
                             starting_col: commit_lane,
                             starting_row: commit_row,
                             destination_column: None,
                             segments: smallvec![CommitLineSegment::Curve {
-                                to_column: usize::MAX,
+                                to_column: lane,
                                 on_row: usize::MAX,
                                 curve_kind: CurveKind::Merge,
                             },],
                             is_stash: false,
                         };
 
-                        self.parent_to_lanes
-                            .entry(*parent)
-                            .or_default()
-                            .push(new_lane);
+                        if shared_lane.is_some() {
+                            self.joined_lines
+                                .entry(*parent)
+                                .or_default()
+                                .push((lane, line));
+                        } else {
+                            self.lane_states[lane] = line;
+                            self.parent_to_lanes.entry(*parent).or_default().push(lane);
+                        }
                     }
                 });
 
@@ -1208,10 +1287,10 @@ impl NodeKind {
     /// How far from its center lines end.
     fn radius(self) -> Pixels {
         match self {
-            Self::Commit => px(3.),
-            Self::Head => px(5.),
-            Self::Merge => px(7.),
-            Self::Stash => px(4.),
+            Self::Commit => px(2.5),
+            Self::Head => px(4.5),
+            Self::Merge => px(6.),
+            Self::Stash => px(3.5),
         }
     }
 
@@ -1225,7 +1304,7 @@ impl NodeKind {
             Self::Commit => paint(radius, radius, color),
             Self::Head => {
                 paint(radius, radius, color);
-                paint(radius - px(2.), radius - px(2.), background);
+                paint(radius - LINE_WIDTH, radius - LINE_WIDTH, background);
             }
             Self::Merge => {}
             Self::Stash => {
@@ -4115,7 +4194,7 @@ fn render_fold_chevron(is_folded: bool, color: Hsla) -> impl IntoElement {
         |_, _, _| {},
         move |bounds, _, window, _| {
             let center = bounds.center();
-            let points = [(-2.5, -1.25), (0., 1.25), (2.5, -1.25)].map(|(along, across)| {
+            let points = [(-2.25, -1.), (0., 1.25), (2.25, -1.)].map(|(along, across)| {
                 let (x, y) = if is_folded {
                     (across, along)
                 } else {
@@ -4123,7 +4202,7 @@ fn render_fold_chevron(is_folded: bool, color: Hsla) -> impl IntoElement {
                 };
                 center + point(px(x), px(y))
             });
-            let mut builder = PathBuilder::stroke(px(1.5));
+            let mut builder = PathBuilder::stroke(px(1.25));
             builder.add_polygon(&points, false);
             if let Ok(path) = builder.build() {
                 window.paint_path(path, color);
@@ -5443,6 +5522,9 @@ mod tests {
             }
 
             for (parent_index, parent) in entry.data.parents.iter().enumerate() {
+                if parent_index > 0 && parent_to_lanes.contains_key(parent) {
+                    continue;
+                }
                 let lane = if parent_index == 0 {
                     entry.lane
                 } else if let Some(empty_lane) =
